@@ -1,10 +1,21 @@
 import type { ChangedSpan } from "../diff/model.ts";
 export interface DisplayCell { readonly text: string; readonly spans: readonly ChangedSpan[] }
 const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : undefined;
+const nonPrintableAscii = /[^\x20-\x7e]/;
+
+function graphemeBoundary(text: string): (offset: number) => boolean {
+  if (!segmenter) return () => true;
+  if (!nonPrintableAscii.test(text)) return offset => Number.isInteger(offset) && offset >= 0 && offset <= text.length;
+
+  const boundaries = new Set([text.length]);
+  for (const part of segmenter.segment(text)) boundaries.add(part.index);
+  return offset => boundaries.has(offset);
+}
 
 function nearby(text: string, start: number, end: number, maximumGap: number): boolean {
   const gap = text.slice(start, end);
   if (!segmenter || gap.includes("\n")) return false;
+  if (!nonPrintableAscii.test(gap)) return gap.length <= maximumGap;
   let distance = 0;
   for (const _ of segmenter.segment(gap)) if (++distance > maximumGap) return false;
   return true;
@@ -27,18 +38,18 @@ export function pairedEmphasis(before: DisplayCell, after: DisplayCell, maximumG
   const full = (cell: DisplayCell): readonly ChangedSpan[] => cell.text.length ? [{ startUtf16: 0, endUtf16: cell.text.length }] : [];
   const coarse = () => ({ before: full(before), after: full(after) });
   const partition = (cell: DisplayCell) => {
-    const boundaries = segmenter ? new Set([0, cell.text.length, ...Array.from(segmenter.segment(cell.text), part => part.index)]) : undefined;
+    const isBoundary = graphemeBoundary(cell.text);
     const chunks: string[] = [], anchors: number[] = [];
     let previous = 0, removed = 0;
     for (const span of cell.spans) {
-      if (span.startUtf16 < previous || (boundaries && (!boundaries.has(span.startUtf16) || !boundaries.has(span.endUtf16)))) return undefined;
+      if (span.startUtf16 < previous || !isBoundary(span.startUtf16) || !isBoundary(span.endUtf16)) return undefined;
       chunks.push(cell.text.slice(previous, span.startUtf16));
       anchors.push(span.startUtf16 - removed);
       removed += span.endUtf16 - span.startUtf16;
       previous = span.endUtf16;
     }
     chunks.push(cell.text.slice(previous));
-    return { common: chunks.join(""), anchors, boundaries };
+    return { common: chunks.join(""), anchors, isBoundary };
   };
   const old = partition(before), updated = partition(after);
   if (!old || !updated || old.common !== updated.common) return coarse();
@@ -71,7 +82,7 @@ export function pairedEmphasis(before: DisplayCell, after: DisplayCell, maximumG
     return spans;
   };
   const result = { before: project(before), after: project(after) };
-  if (result.before.some(span => !old.boundaries?.has(span.startUtf16) || !old.boundaries?.has(span.endUtf16))
-    || result.after.some(span => !updated.boundaries?.has(span.startUtf16) || !updated.boundaries?.has(span.endUtf16))) return coarse();
+  if (result.before.some(span => !old.isBoundary(span.startUtf16) || !old.isBoundary(span.endUtf16))
+    || result.after.some(span => !updated.isBoundary(span.startUtf16) || !updated.isBoundary(span.endUtf16))) return coarse();
   return result;
 }
