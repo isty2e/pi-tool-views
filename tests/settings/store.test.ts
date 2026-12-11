@@ -20,11 +20,15 @@ test("settings layer inheritance distinguishes missing, unlimited and zero", asy
   const f = await fixture();
   try {
     assert.deepEqual(f.store.effective, defaults);
-    await writeFile(f.personal, JSON.stringify({ resultRows: null, diffContext: 5 }));
+    assert.equal(f.store.effective.diffSplitDivider, "line");
+    await writeFile(f.personal, JSON.stringify({ resultRows: null, diffContext: 5, diffSplitDivider: "ascii" }));
     await writeFile(f.project, JSON.stringify({ diffContext: 0 }));
     f.store.reload();
     assert.equal(f.store.effective.resultRows, null);
     assert.equal(f.store.effective.diffContext, 0);
+    assert.equal(f.store.effective.diffSplitDivider, "ascii");
+    assert.deepEqual(validateSettings({ diffSplitDivider: "band" }), { ok: true, value: { diffSplitDivider: "band" } });
+    assert.equal(validateSettings({ diffSplitDivider: true }).ok, false);
     assert.equal(validateSettings({ resultRows: -1 }).ok, false);
     assert.equal(validateSettings({ diffContext: 0.5 }).ok, false);
     assert.equal(validateSettings({ unknown: true }).ok, false);

@@ -91,6 +91,10 @@ interface Facts {
   readonly committed?: CommittedPresentation;
 }
 
+function diffLayoutKey(settings: Settings): string {
+  return `${settings.diffMode}:${settings.diffSplitDivider}:${settings.diffContext}:${settings.diffEmphasisGap}:${settings.lineNumbers}:${settings.diffRowBackground}`;
+}
+
 export class ToolViewRow {
   readonly name: string;
   readonly id: string;
@@ -387,7 +391,7 @@ export class ToolViewRow {
         output.lines.push(...structuralRequestLines(request, width, theme));
       }
       if (knownDiff || facts.operations.items.length) {
-        const key = `${settings.diffMode}:${settings.diffContext}:${settings.diffEmphasisGap}:${settings.lineNumbers}:${settings.diffRowBackground}:${settings.resultRows}:${this.choices.resultFull}`;
+        const key = `${diffLayoutKey(settings)}:${settings.resultRows}:${this.choices.resultFull}`;
         if (this.diffCache?.facts !== facts || this.diffCache.width !== width || this.diffCache.key !== key || this.diffCache.theme !== theme) {
           this.diffCache = { facts, width, key, theme, ...(facts.operations.items.length
             ? this.operationLines(facts, width, settings, this.choices.resultFull)
@@ -414,7 +418,7 @@ export class ToolViewRow {
           && (facts.request.kind === "change.structural" || facts.request.kind === "search.ast")) output.lines.push("");
         if (facts.operations.items.length && clipped.lines.length && !nativeMode) {
           if (part === "result") {
-            const key = `${settings.diffMode}:${settings.diffContext}:${settings.diffEmphasisGap}:${settings.lineNumbers}:${settings.diffRowBackground}:${settings.resultRows}:${this.choices.resultFull}`;
+            const key = `${diffLayoutKey(settings)}:${settings.resultRows}:${this.choices.resultFull}`;
             const preceding = this.diffCache?.facts === facts && this.diffCache.width === width && this.diffCache.key === key && this.diffCache.theme === theme
               ? this.diffCache : this.operationLines(facts, width, settings, this.choices.resultFull);
             const hasButton = preceding.omitted > 0 || (this.choices.resultFull && settings.resultRows !== null && preceding.resultRows > settings.resultRows);
@@ -448,7 +452,7 @@ export class ToolViewRow {
     this.refreshPaintTheme();
     const facts = this.interpret();
     const settings = this.services.settings();
-    const key = `${view}:${settings.diffMode}:${settings.diffContext}:${settings.diffEmphasisGap}:${settings.lineNumbers}:${settings.diffRowBackground}`;
+    const key = `${view}:${diffLayoutKey(settings)}`;
     if (this.inspectionCache?.facts === facts && this.inspectionCache.width === width
       && this.inspectionCache.key === key && this.inspectionCache.theme === this.theme) return this.inspectionCache.lines;
 
@@ -620,7 +624,7 @@ export class ToolViewRow {
 
   private resultLines(facts: Facts, width: number, settings: Settings, nativeMode: boolean, combined: boolean): string[] {
     const settled = this.resultSettled(facts.result);
-    const key = `${settings.diffMode}:${settings.diffContext}:${settings.diffEmphasisGap}:${settings.lineNumbers}:${settings.diffRowBackground}:${nativeMode}:${combined}:${this.context.isPartial}:${settled}:${this.choices.resultFull}`;
+    const key = `${diffLayoutKey(settings)}:${nativeMode}:${combined}:${this.context.isPartial}:${settled}:${this.choices.resultFull}`;
 
     if (this.bodyCache?.facts === facts && this.bodyCache.width === width && this.bodyCache.key === key && this.bodyCache.theme === this.theme) {
       return this.bodyCache.lines;

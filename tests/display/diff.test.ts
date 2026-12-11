@@ -69,6 +69,37 @@ test("split syntax cannot color separators or the next pane's gutter, including 
   }
 });
 
+test("split dividers occupy the same terminal cell without changing source, wrapping or unified output", async () => {
+  const diff = plan("const result = left | right;", "const result = left | fallback;");
+  const painted = { ...theme, colors: { ...theme.colors, borderMuted: parseColor("#495259") } } as Theme;
+
+  for (const [diffMode, width, split] of [["split", 28, true], ["auto", 100, true], ["auto", 28, false], ["unified", 100, false]] as const) {
+    const settings = { ...defaults, diffMode, diffRowBackground: true };
+    const original = renderToolDiff(diff, width, settings, painted);
+    const plain = original.map(stripTerminalSequences);
+    assert.equal(plain.some(line => line.includes("│")), split);
+
+    for (const [diffSplitDivider, glyph] of [["ascii", "|"], ["band", " "]] as const) {
+      const rows = renderToolDiff(diff, width, { ...settings, diffSplitDivider }, painted);
+      if (!split) { assert.deepEqual(rows, original); continue; }
+      assert.deepEqual(rows.map(stripTerminalSequences), plain.map(line => line.replace("│", glyph)));
+
+      if (diffSplitDivider !== "band") continue;
+      const terminal = await terminalRows(rows, width);
+      try {
+        for (const [i, line] of plain.entries()) {
+          const divider = line.indexOf("│");
+          if (divider < 0) continue;
+          const row = terminal.buffer.active.getLine(i)!;
+          assert.equal(row.getCell(divider)!.getBgColor(), 0x495259);
+          assert.notEqual(row.getCell(divider - 1)!.getBgColor(), 0x495259);
+          assert.notEqual(row.getCell(divider + 1)!.getBgColor(), 0x495259);
+        }
+      } finally { terminal.dispose(); }
+    }
+  }
+});
+
 test("gutter tint does not enable whole-row tint, and numbering can be hidden", async () => {
   const presentation = plan("const value = 1;", "const value = 2;");
   for (const diffMode of ["unified", "split"] as const) {

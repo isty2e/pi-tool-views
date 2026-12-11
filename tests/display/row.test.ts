@@ -874,10 +874,20 @@ test("reported edit keeps its diff and warnings without the model-facing anchor 
     { ...f.services, compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff }, undefined, "edit-fallback");
   row.parts.admitNested({ identity: "owner/anchor", arguments: args, complete: true, declaration, result });
 
-  for (const settings of [{ diffMode: "split" as const, diffContext: 3, lineNumbers: true },
-    { diffMode: "unified" as const, diffContext: 0, lineNumbers: false }]) {
+  for (const [settings, divider] of [
+    [{ diffMode: "split", diffContext: 3, lineNumbers: true }, "│"],
+    [{ diffSplitDivider: "ascii" }, "|"],
+    [{ diffSplitDivider: "band" }, undefined],
+    [{ diffSplitDivider: "line" }, "│"],
+    [{ diffMode: "unified", diffContext: 0, lineNumbers: false }, undefined],
+  ] as const) {
     f.setSettings(settings);
     const displayed = [...row.callComponent.render(120), ...row.resultComponent.render(120)].map(stripTerminalSequences).join("\n");
+    const inspected = row.inspectionLines("source", 120).map(stripTerminalSequences).join("\n");
+    for (const output of [displayed, inspected]) {
+      assert.equal(output.includes("│"), divider === "│");
+      assert.equal(output.includes("|"), divider === "|");
+    }
     assert.ok(displayed.includes("old") && displayed.includes("new"));
     assert.ok(displayed.includes("Warnings:") && displayed.includes("changed elsewhere"));
     assert.ok(!displayed.includes("--- Anchors 1-4 ---"));

@@ -64,7 +64,16 @@ function emphasize(syntax: string, spans: readonly ChangedSpan[], open: string):
   return text + (active ? "\x1b[49m" : "");
 }
 
+function dividerBand(theme: Theme): string {
+  const border = theme.colors?.borderMuted;
+  return border && typeof theme.getColorMode === "function"
+    ? `${backgroundAnsi(border, theme.getColorMode())} \x1b[49m`
+    : theme.fg("borderMuted", "\x1b[7m \x1b[27m");
+}
+
 export function renderToolDiff(plan: DiffPresentation, width: number, settings: Settings, theme: Theme, captionedPath?: string, operationCard = false, hideReportedHeading = false, observed?: ObservedHunks): string[] {
+  const splitDivider = settings.diffSplitDivider === "ascii" ? "|"
+    : settings.diffSplitDivider === "band" ? dividerBand(theme) : undefined;
   const pairedSpans = new WeakMap<ChangedLinePair, ReturnType<typeof pairedEmphasis>>();
   let backgrounds: Readonly<Record<DiffSide, string>> | undefined;
   let subtleBackgrounds: Readonly<Record<DiffSide, string>> | undefined;
@@ -91,6 +100,7 @@ export function renderToolDiff(plan: DiffPresentation, width: number, settings: 
         && section.target?.moveTo === undefined && (unit.scope.kind !== "file" || unit.scope.moveTo === undefined)
         && (section.activity === undefined || section.activity === "updated");
       const paint = {
+        splitDivider,
         highlightFlow(cells: readonly DiffCell[]) {
           const source = cells.map(cell => displayCell(cell).text);
           if (!language) return source.map(isolateStyles);

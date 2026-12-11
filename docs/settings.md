@@ -46,6 +46,7 @@ earlier ones. For example:
 | `shellSourceInitiallyVisible` | `false` | Boolean |
 | `codeInitiallyVisible` | `false` | Boolean |
 | `diffMode` | `"auto"` | `"native"`, `"unified"`, `"split"`, `"auto"` |
+| `diffSplitDivider` | `"line"` | `"line"`, `"ascii"`, `"band"` |
 | `diffContext` | `3` | Nonnegative safe integer |
 | `diffEmphasisGap` | `2` | Nonnegative safe integer; `0` disables emphasis grouping |
 | `diffRowBackground` | `false` | Boolean |
@@ -60,6 +61,11 @@ Select Native, Unified, Split or Auto in `/tool-views`; there is no per-card lay
 toolbar. Auto chooses a layout per supplied file or report region. Split requires
 enough room and a paired before/after change; other regions use Unified. An explicit
 Split choice also falls back to Unified if the terminal cannot fit both columns.
+
+In Split, `diffSplitDivider` selects the column divider: `"line"` draws the usual
+`│`, `"ascii"` draws `|`, and `"band"` shades a single space using the theme’s muted
+border color. The ASCII pipe and band can speed up fullscreen transcript searches
+when the diff lines otherwise contain only ASCII.
 
 Native uses the tool's original change renderer when available. Otherwise, Tool
 Views shows supplied changes in Unified layout with an availability notice. Native
