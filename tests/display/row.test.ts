@@ -518,7 +518,7 @@ test("streaming output renders without final metadata and replaces the previous 
     { ...f.services, compile: compileProjection }, undefined, "stream-fallback");
   row.bind({ key: "session/entry/0", entryId: "entry", ordinal: 0, eligible: true,
     call: { type: "toolCall", id: "stream", name: "execute", arguments: args },
-    result: undefined, resultEntryId: undefined, declaration: {
+    resultEntryId: undefined, declaration: {
       description: "Execute a shell command.", input: { kind: "json", schema: {
         type: "object", required: ["command"], properties: {
           command: { type: "string", description: "Shell command to execute." },
@@ -543,6 +543,18 @@ test("streaming output renders without final metadata and replaces the previous 
   assert.ok(plain(row.resultComponent.render(100)).includes("final failure"));
   assert.ok(!plain(row.resultComponent.render(100)).includes("second wave"));
   row.retire();
+});
+
+test("an unreadable committed result never promotes an earlier partial payload", () => {
+  const args = { command: "sample" };
+  const ctx = { ...context(args), isPartial: true };
+  const row = new ToolViewRow("execute", "call", args, ctx, theme, fixture().services, undefined, "test");
+  row.capture(args, ctx, theme, { content: [{ kind: "text", text: "partial payload" }], isError: false });
+  assert.ok(row.resultComponent.render(80).some(line => line.includes("partial payload")));
+
+  row.bind({ key: "session/entry/0", entryId: "entry", ordinal: 0, eligible: true, declaration: undefined,
+    call: { type: "toolCall", id: "call", name: "execute", arguments: args }, resultEntryId: "final" });
+  assert.ok(!row.resultComponent.render(80).some(line => line.includes("partial payload")));
 });
 
 test("a returned persistent process is not titled as exited when its exit code is absent", () => {

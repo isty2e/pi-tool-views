@@ -1,5 +1,5 @@
 import { toJson } from "../json.ts";
-import type { EffectiveDeclaration, FamilyProjection, Json, RequestView, ResultPart, ResultView } from "../presentation.ts";
+import type { EffectiveDeclaration, FamilyProjection, Json, RequestView, ResultPart, ResultView, SuppliedToolResult } from "../presentation.ts";
 import type { DiffPresentation } from "../diff/model.ts";
 import type { CallSource } from "./source.ts";
 import { prepareRequestedChanges } from "../diff/requested.ts";
@@ -19,6 +19,7 @@ export interface PreparedRequest {
 }
 
 export interface CommittedPresentation extends PreparedRequest {
+  readonly result: SuppliedToolResult;
   readonly resultView: ResultView;
   readonly plan: DiffPresentation;
   readonly inline: ReadonlyMap<ResultPart, DiffPresentation>;
@@ -43,19 +44,22 @@ export class CallPreparations {
     return prepared;
   }
 
-  committed(source: CallSource): CommittedPresentation | undefined {
-    if (!source.result) return undefined;
+  committed(source: CallSource, readResult: (source: CallSource) => SuppliedToolResult | undefined): CommittedPresentation | undefined {
+    if (source.resultEntryId === undefined) return undefined;
     let frame = this.frames.get(source)?.deref();
     if (!frame) {
+      const result = readResult(source);
+      if (!result) return undefined;
+
       const request = this.request(source);
-      const resultView = request.projection.result(source.result, request.request);
+      const resultView = request.projection.result(result, request.request);
       const inline = new Map<ResultPart, DiffPresentation>();
       for (const part of resultView.parts) {
         if (part.kind !== "diff" || part.placement !== "inline") continue;
         const { placement: _placement, ...detached } = part;
         inline.set(part, this.engine.compare({ kind: "uninterpreted" }, { parts: [detached] }));
       }
-      frame = { ...request, resultView, plan: this.engine.compare(request.request, resultView, request.changes ? { prepared: request.changes } : {}), inline };
+      frame = { ...request, result, resultView, plan: this.engine.compare(request.request, resultView, request.changes ? { prepared: request.changes } : {}), inline };
       this.frames.set(source, new WeakRef(frame));
     }
     return frame;
