@@ -6,7 +6,7 @@ import type { ChangedSpan, DiffCell, DiffPresentation, DiffSide } from "../diff/
 import type { ChangedLinePair } from "../diff/model.ts";
 import type { ObservedHunks } from "../diff/observed-context.ts";
 import type { Settings } from "../settings/model.ts";
-import { isolateStyles, safeText } from "./text.ts";
+import { isolateStyles, safeText, singleCellLineWidth } from "./text.ts";
 import { coalescedEmphasis, pairedEmphasis } from "./emphasis.ts";
 import type { DisplayCell } from "./emphasis.ts";
 import { wrapPaintedColumns } from "./column-wrap.ts";
@@ -129,7 +129,8 @@ export function renderToolDiff(plan: DiffPresentation, width: number, settings: 
         context: settings.diffContext, lineNumbers: settings.lineNumbers,
         showHeadings: !operationCard && !redundantCaption,
         hideReportedHeading: hideReportedHeading || omitReportedHeading || (sectionRendered && unit.origin === "reported"),
-        wholeRowHighlight: settings.diffRowBackground, visibleWidth,
+        wholeRowHighlight: settings.diffRowBackground,
+        visibleWidth: (line: string) => singleCellLineWidth(line) ?? visibleWidth(line),
         wrapVisible: wrapPaintedColumns,
         ...(observed ? { observed } : {}),
       };
@@ -151,5 +152,10 @@ export function renderToolDiff(plan: DiffPresentation, width: number, settings: 
       }
     }
   }
-  return rows.map(line => truncateToWidth(safeText(line).replace(/\n/g, " "), Math.max(1, width)));
+  const limit = Math.max(1, width);
+  return rows.map(line => {
+    const columns = singleCellLineWidth(line);
+    if (columns !== undefined && columns <= limit) return line;
+    return truncateToWidth(safeText(line).replace(/\n/g, " "), limit);
+  });
 }

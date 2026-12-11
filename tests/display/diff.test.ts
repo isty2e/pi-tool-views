@@ -3,7 +3,7 @@ import test from "node:test";
 import { createRequire } from "node:module";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { parseColor, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { parseColor, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { buildDiffPresentation } from "../../src/diff/index.ts";
 import type { DiffPresentation } from "../../src/diff/index.ts";
 import { renderToolDiff } from "../../src/display/diff.ts";
@@ -27,6 +27,19 @@ async function terminalRows(lines: readonly string[], width: number) {
   await new Promise<void>(resolve => terminal.write(lines.join("\r\n"), resolve));
   return terminal;
 }
+
+test("raw diff lines keep fitting colors and fit the width after terminal controls are normalized", () => {
+  const colored = "\x1b[31mabc│def\x1b[0m";
+  const diff: DiffPresentation = {
+    units: [{ origin: "reported", scope: { kind: "call" }, sections: [
+      { kind: "raw", sources: [{ text: [colored, "ab\tcd", "\x1b[2Kvisible"].join("\n") }] },
+    ] }],
+    context: [], applicationReports: [],
+  };
+
+  const rows = renderToolDiff(diff, 7, defaults, theme, undefined, true);
+  assert.deepEqual(rows, [colored, truncateToWidth("ab    cd", 7), "visible"]);
+});
 
 test("split syntax cannot color separators or the next pane's gutter, including narrow wraps", async () => {
   const presentation = plan('const 界 = "a very long string value";', 'const 界 = "a changed string value";');

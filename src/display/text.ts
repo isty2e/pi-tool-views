@@ -70,6 +70,14 @@ export function previewJson(value: Json, limit: number): { readonly text: string
   return { text: text + (clipped ? "…" : ""), clipped };
 }
 
+const nonSingleCell = visibleWidth("│") === 1 ? /[^\x20-\x7e│]/ : /[^\x20-\x7e]/;
+
+/** Exact width for printable single-cell text with optional SGR; other input needs the host's text handling. */
+export function singleCellLineWidth(text: string): number | undefined {
+  const plain = text.includes("\x1b") ? text.replace(/\x1b\[[0-9;]*m/g, "") : text;
+  return nonSingleCell.test(plain) ? undefined : plain.length;
+}
+
 export function safeText(text: string, keepColor = true): string {
   const parts: string[] = [];
   let previous = 0;
@@ -130,10 +138,13 @@ export function sourceLines(source: SourceText, path: string | undefined, width:
   const labels = numbered && start !== undefined ? highlighted.map((_, index) => locationLabel(start + index, identifiers?.[index])) : [];
   const digits = labels.reduce((max, label) => Math.max(max, visibleWidth(label)), labels.length ? minimumLabelWidth : 0);
   const gutter = digits ? digits + 1 : 0;
-  if (width <= gutter) return highlighted.flatMap(line => wrapTextWithAnsi(line, Math.max(1, width)).map(isolateStyles));
+  const contentWidth = Math.max(1, width <= gutter ? width : width - gutter);
 
   return highlighted.flatMap((line, index) => {
-    const rows = line ? wrapTextWithAnsi(line, Math.max(1, width - gutter)) : [""];
+    const columns = singleCellLineWidth(line);
+    const rows = columns !== undefined && columns <= contentWidth ? [line] : wrapTextWithAnsi(line, contentWidth);
+    if (width <= gutter) return rows.map(isolateStyles);
+
     return rows.map((row, continuation) => {
       const label = labels[index] ?? "";
       const prefix = digits ? continuation === 0 ? `${" ".repeat(Math.max(0, digits - visibleWidth(label)))}${label} ` : " ".repeat(gutter) : "";
