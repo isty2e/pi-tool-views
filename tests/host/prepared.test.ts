@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CallPreparations } from "../../src/host/prepared.ts";
+import { compileProjection } from "../../src/projection/index.ts";
 import { buildDiffPresentation } from "../../src/diff/compose.ts";
 import { observeDiffContext } from "../../src/diff/observed-context.ts";
 import type { CallSource } from "../../src/host/source.ts";
@@ -58,4 +59,28 @@ test("replacement frames, branch resets and reused call IDs do not reuse prepare
   const fresh = preparations.committed(call, read)!;
   preparations.reset();
   assert.notEqual(preparations.committed(call, read), fresh);
+});
+
+test("calls share the schema interpretation, not arguments, and use a replacement declaration immediately", () => {
+  let compilations = 0;
+  const prepare = new CallPreparations({
+    compile: declaration => { compilations++; return compileProjection(declaration); },
+    compare: buildDiffPresentation,
+  });
+  const read = {
+    description: "Read the contents of a file.",
+    input: { kind: "json", schema: { type: "object", required: ["path"],
+      properties: { path: { type: "string", description: "Path to the file to read" } } } },
+  } as const;
+  const call = source();
+  for (const path of ["one.ts", "two.ts"]) {
+    const { request } = prepare.request({ ...call, key: path, declaration: read, call: { ...call.call, arguments: { path } } });
+    assert.equal(request.kind, "source.lines");
+    assert.equal(request.path, path);
+  }
+  assert.equal(compilations, 1);
+
+  const other = { description: "Record a value.", input: { kind: "json", schema: { type: "object" } } } as const;
+  assert.equal(prepare.request({ ...call, declaration: other }).request.kind, "uninterpreted");
+  assert.equal(compilations, 2);
 });

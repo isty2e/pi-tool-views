@@ -28,6 +28,7 @@ export interface CommittedPresentation extends PreparedRequest {
 /** Share source-frame preparation until a host transition invalidates it. */
 export class CallPreparations {
   private readonly engine: PreparationEngine;
+  private projections = new WeakMap<EffectiveDeclaration, FamilyProjection>();
   private requests = new WeakMap<CallSource, WeakRef<PreparedRequest>>();
   private frames = new WeakMap<CallSource, WeakRef<CommittedPresentation>>();
 
@@ -65,7 +66,11 @@ export class CallPreparations {
     return frame;
   }
 
-  reset(): void { this.requests = new WeakMap(); this.frames = new WeakMap(); }
+  reset(): void {
+    this.projections = new WeakMap();
+    this.requests = new WeakMap();
+    this.frames = new WeakMap();
+  }
 
   invalidate(source: CallSource): void { this.requests.delete(source); this.frames.delete(source); }
 
@@ -75,7 +80,12 @@ export class CallPreparations {
 
   prepare(declaration: EffectiveDeclaration | undefined, input: unknown, eligible = true, compiled?: FamilyProjection): PreparedRequest {
     const args = toJson(input);
-    const projection = compiled ?? this.engine.compile(declaration);
+    let projection = compiled ?? (declaration && this.projections.get(declaration));
+    if (!projection) {
+      projection = this.engine.compile(declaration);
+      if (declaration) this.projections.set(declaration, projection);
+    }
+
     const request: RequestView = eligible && args !== undefined ? projection.request(args) : { kind: "uninterpreted" };
     const changes = prepareRequestedChanges(request);
     return { args, projection, request, ...(changes ? { changes } : {}) };
