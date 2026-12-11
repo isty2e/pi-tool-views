@@ -41,6 +41,19 @@ test("raw diff lines keep fitting colors and fit the width after terminal contro
   assert.deepEqual(rows, [colored, truncateToWidth("ab    cd", 7), "visible"]);
 });
 
+test("Split falls back only when a grapheme cannot fit its own pane", () => {
+  const settings = { ...defaults, lineNumbers: false };
+  const render = (before: string, after: string, diffMode: "split" | "unified") =>
+    renderToolDiff(plan(before, after), 4, { ...settings, diffMode }, theme, undefined, true).map(stripTerminalSequences);
+
+  for (const [before, after] of [["a한", "bX"], ["bX", "a한"]] as const) {
+    const unified = render(before, after, "unified");
+    assert.ok(unified.some(row => row.includes("한")));
+    assert.deepEqual(render(before, after, "split").slice(0, unified.length), unified);
+  }
+  assert.deepEqual(render("ab", "cd", "split"), ["a│c", "b│d"]);
+});
+
 test("split syntax cannot color separators or the next pane's gutter, including narrow wraps", async () => {
   const presentation = plan('const 界 = "a very long string value";', 'const 界 = "a changed string value";');
   for (const width of [28, 60, 100]) {

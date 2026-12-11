@@ -61,6 +61,19 @@ test("Auto chooses independently for supplied sections, but stays consistent acr
   assert.ok(mixedRows.find(row => row.includes("added value"))!.includes("│"));
 });
 
+test("Auto retries only the section whose split pane cannot fit a grapheme", () => {
+  assert.ok(paired.kind === "hunks");
+  const mixed: DiffSection = { ...paired, target: { path: "wide.ts" }, hunks: [...paired.hunks, { blocks: [
+    { kind: "change", pairs: [{ before: { text: "a한", emphasis: [] }, after: { text: "bX", emphasis: [] } }] },
+  ] }] };
+  const options = { lineNumbers: false, autoSplitMinContentWidth: 1, showHeadings: false };
+
+  const fitting = renderDiffPresentation(plan(paired), 8, { ...options, layout: "auto" });
+  const fallback = renderDiffPresentation(plan(mixed), 8, { ...options, layout: "unified" });
+  assert.ok(fitting.some(row => row.includes("│")));
+  assert.deepEqual(renderDiffPresentation(plan(mixed, paired), 8, { ...options, layout: "auto" }), [...fallback, ...fitting]);
+});
+
 test("Auto retains supplied positions, width limits and path-only outcomes", () => {
   const wide = renderDiffPresentation(plan(added, deleted), 120, { layout: "auto", showHeadings: false });
   assert.ok(wide.some(row => /\b1\s+\+\s+added value/.test(row)));
