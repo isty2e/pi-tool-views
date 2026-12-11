@@ -122,24 +122,37 @@ test("historical declarations replay before each assistant; context edits do not
 test("final results stay within their assistant occurrence despite reused call IDs", () => {
   const reader = new MemorySession();
   const old = call("reused");
+  let oldBodyReads = 0;
+  const details = new Proxy({ marker: "older metadata" }, {
+    ownKeys(target) { oldBodyReads++; return Reflect.ownKeys(target); },
+  });
   reader.append(message([old]));
-  reader.append({ role: "toolResult", toolCallId: "reused", toolName: "renamed", content: [{ type: "text", text: "old result" }], isError: false, timestamp: 1 });
+  reader.append({ role: "toolResult", toolCallId: "reused", toolName: "renamed", content: [{ type: "text", text: "old result" }], details, isError: false, timestamp: 1 });
   const latest = call("reused");
   reader.append(message([latest]));
   const index = new SourceIndex();
   index.refresh(reader);
-  assert.equal(index.associate({ id: "reused", name: "renamed", args: latest.arguments }, false)?.result, undefined);
+  assert.equal(index.associate({ id: "reused", name: "renamed", args: latest.arguments }, false)?.resultEntryId, undefined);
   reader.append({ role: "toolResult", toolCallId: "reused", toolName: "renamed", content: [{ type: "text", text: "redacted final" }], details: { marker: "final" }, isError: true, timestamp: 2 });
   index.refresh(reader);
   const source = index.associate({ id: "reused", name: "renamed", args: latest.arguments }, false);
-  assert.deepEqual(source?.result?.content, [{ kind: "text", text: "redacted final" }]);
-  assert.equal(source?.result?.isError, true);
-  assert.deepEqual(index.associate({ id: "reused", name: "renamed", args: old.arguments }, false)?.result?.content, [{ kind: "text", text: "old result" }]);
+  assert.ok(source);
+  const result = index.readResult(source);
+  assert.deepEqual(result?.content, [{ kind: "text", text: "redacted final" }]);
+  assert.equal(result?.isError, true);
+  const older = index.associate({ id: "reused", name: "renamed", args: old.arguments }, false)!;
+  assert.equal(oldBodyReads, 0, "indexing and reading the newer call do not traverse the older result");
+  const oldResult = index.readResult(older);
+  assert.deepEqual(oldResult?.content, [{ kind: "text", text: "old result" }]);
+  assert.deepEqual(oldResult?.details, { marker: "older metadata" });
 
   const reads = reader.branchReads + reader.entryReads;
   index.refresh(reader);
-  index.source(source!.key);
+  index.source(source.key);
   assert.equal(reader.branchReads + reader.entryReads, reads);
+
+  index.refresh(reader, true);
+  assert.equal(index.readResult(source), undefined);
 });
 
 test("compaction checkpoints restore declarations without replacing visible original calls", () => {

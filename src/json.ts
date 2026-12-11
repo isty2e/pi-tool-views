@@ -30,13 +30,15 @@ export function toJson(value: unknown): Json | undefined {
       }
 
       const result: Record<string, Json> = {};
-      for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(input))) {
-        if (!descriptor.enumerable) continue;
+      for (const key of Object.keys(input)) {
+        const descriptor = Object.getOwnPropertyDescriptor(input, key);
+        if (!descriptor?.enumerable) continue;
         if (!Object.hasOwn(descriptor, "value")) return undefined;
         if (descriptor.value === undefined) continue;
         const converted = visit(descriptor.value);
         if (converted === undefined) return undefined;
-        Object.defineProperty(result, key, { value: converted, enumerable: true, writable: true, configurable: true });
+        if (key in result) Object.defineProperty(result, key, { value: converted, enumerable: true, writable: true, configurable: true });
+        else result[key] = converted;
       }
       return result;
     } finally {

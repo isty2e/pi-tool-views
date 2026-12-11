@@ -15,14 +15,18 @@ const theme = { colors: { toolDiffRemoved: parseColor("#ee5555"), toolDiffAdded:
   fg: (_role: string, value: string) => value } as unknown as Theme;
 
 function compared(before: string, after: string): DiffPresentation {
-  const clock = mock.method(performance, "now", () => 0);
+  const budgetClock = mock.method(performance, "now", () => 0);
+  const diffClock = mock.method(Date, "now", () => 0);
   try {
     const comparison = compareText(before, after, createComparisonBudget());
     assert.equal(comparison.coarse, false);
     assert.ok(comparison.hunk);
     return { units: [{ scope: { kind: "file", path: "a.opaque" }, origin: "reported",
       sections: [{ kind: "hunks", hunks: [comparison.hunk] }] }], context: [], applicationReports: [] };
-  } finally { clock.mock.restore(); }
+  } finally {
+    diffClock.mock.restore();
+    budgetClock.mock.restore();
+  }
 }
 
 async function remaining(value: DiffPresentation, samples: readonly string[], gap: number, mode: "unified" | "split") {

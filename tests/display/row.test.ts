@@ -518,7 +518,7 @@ test("streaming output renders without final metadata and replaces the previous 
     { ...f.services, compile: compileProjection }, undefined, "stream-fallback");
   row.bind({ key: "session/entry/0", entryId: "entry", ordinal: 0, eligible: true,
     call: { type: "toolCall", id: "stream", name: "execute", arguments: args },
-    result: undefined, resultEntryId: undefined, declaration: {
+    resultEntryId: undefined, declaration: {
       description: "Execute a shell command.", input: { kind: "json", schema: {
         type: "object", required: ["command"], properties: {
           command: { type: "string", description: "Shell command to execute." },
@@ -543,6 +543,18 @@ test("streaming output renders without final metadata and replaces the previous 
   assert.ok(plain(row.resultComponent.render(100)).includes("final failure"));
   assert.ok(!plain(row.resultComponent.render(100)).includes("second wave"));
   row.retire();
+});
+
+test("an unreadable committed result never promotes an earlier partial payload", () => {
+  const args = { command: "sample" };
+  const ctx = { ...context(args), isPartial: true };
+  const row = new ToolViewRow("execute", "call", args, ctx, theme, fixture().services, undefined, "test");
+  row.capture(args, ctx, theme, { content: [{ kind: "text", text: "partial payload" }], isError: false });
+  assert.ok(row.resultComponent.render(80).some(line => line.includes("partial payload")));
+
+  row.bind({ key: "session/entry/0", entryId: "entry", ordinal: 0, eligible: true, declaration: undefined,
+    call: { type: "toolCall", id: "call", name: "execute", arguments: args }, resultEntryId: "final" });
+  assert.ok(!row.resultComponent.render(80).some(line => line.includes("partial payload")));
 });
 
 test("a returned persistent process is not titled as exited when its exit code is absent", () => {
@@ -862,10 +874,20 @@ test("reported edit keeps its diff and warnings without the model-facing anchor 
     { ...f.services, compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff }, undefined, "edit-fallback");
   row.parts.admitNested({ identity: "owner/anchor", arguments: args, complete: true, declaration, result });
 
-  for (const settings of [{ diffMode: "split" as const, diffContext: 3, lineNumbers: true },
-    { diffMode: "unified" as const, diffContext: 0, lineNumbers: false }]) {
+  for (const [settings, divider] of [
+    [{ diffMode: "split", diffContext: 3, lineNumbers: true }, "│"],
+    [{ diffSplitDivider: "ascii" }, "|"],
+    [{ diffSplitDivider: "band" }, undefined],
+    [{ diffSplitDivider: "line" }, "│"],
+    [{ diffMode: "unified", diffContext: 0, lineNumbers: false }, undefined],
+  ] as const) {
     f.setSettings(settings);
     const displayed = [...row.callComponent.render(120), ...row.resultComponent.render(120)].map(stripTerminalSequences).join("\n");
+    const inspected = row.inspectionLines("source", 120).map(stripTerminalSequences).join("\n");
+    for (const output of [displayed, inspected]) {
+      assert.equal(output.includes("│"), divider === "│");
+      assert.equal(output.includes("|"), divider === "|");
+    }
     assert.ok(displayed.includes("old") && displayed.includes("new"));
     assert.ok(displayed.includes("Warnings:") && displayed.includes("changed elsewhere"));
     assert.ok(!displayed.includes("--- Anchors 1-4 ---"));

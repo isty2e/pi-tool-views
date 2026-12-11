@@ -21,7 +21,6 @@ export interface CallSource {
   readonly eligible: boolean;
   readonly declaration: EffectiveDeclaration | undefined;
   readonly declarations?: ReadonlyMap<string, EffectiveDeclaration | undefined>;
-  readonly result: SuppliedToolResult | undefined;
   readonly resultEntryId: string | undefined;
 }
 
@@ -63,8 +62,8 @@ function assistant(entry: SessionEntry | undefined): entry is SessionMessageEntr
 export class SourceIndex {
   private session = "";
   private leaf: string | null = null;
-  private entries: SessionEntry[] = [];
-  private byId = new Map<string, SessionEntry>();
+  private reader: SessionReader | undefined;
+  private readonly resultEntries = new WeakMap<CallSource, WeakRef<SessionEntry>>();
   private calls = new Map<string, CallSource>();
   private references = new WeakMap<object, string[]>();
   private currentCalls: string[] = [];
@@ -88,7 +87,8 @@ export class SourceIndex {
     if (typeof session !== "string" || (leaf !== null && typeof leaf !== "string")) {
       throw new Error("Synchronous session source lookup is unavailable.");
     }
-    if (!force && session === this.session && leaf === this.leaf) return false;
+    this.reader = reader;
+    if (!force && sameSession && leaf === this.leaf) return false;
 
     let appended: SessionEntry[] = [];
     let parent = leaf;
@@ -105,9 +105,8 @@ export class SourceIndex {
 
     const extendsBranch = !force && session === this.session && parent === this.leaf;
     if (!extendsBranch) {
-      const oldCalls = this.calls, oldEntries = this.byId, oldChildren = this.activeChildren, oldOccurrence = this.occurrence;
-      this.entries = reader.getBranch();
-      this.byId = new Map(this.entries.map(entry => [entry.id, entry]));
+      const oldCalls = this.calls, oldChildren = this.activeChildren, oldOccurrence = this.occurrence;
+      appended = reader.getBranch();
       this.session = session;
       this.occurrence = undefined;
       this.calls = new Map();
@@ -123,15 +122,15 @@ export class SourceIndex {
       this.activeChildren = new Map();
       this.declarationsDirty = true;
       this.generation++;
-      appended = this.entries;
       this.leaf = leaf;
-      this.indexSources(appended);
+      this.indexSources(appended, reader, appended);
       if (force && sameSession) for (const [id, child] of oldChildren) {
         if (!child) { this.activeChildren.set(id, undefined); continue; }
         const oldParent = oldCalls.get(child.parentKey), parent = this.calls.get(child.parentKey);
-        const oldResult = oldParent?.resultEntryId ? oldEntries.get(oldParent.resultEntryId) : undefined;
-        const result = parent?.resultEntryId ? this.byId.get(parent.resultEntryId) : undefined;
-        if (oldParent && parent && oldParent.call === parent.call && oldResult === result) {
+        const oldResult = oldParent && this.resultEntries.get(oldParent)?.deref();
+        const result = parent && this.resultEntries.get(parent)?.deref();
+        if (oldParent && parent && oldParent.call === parent.call && oldParent.resultEntryId === parent.resultEntryId
+          && (parent.resultEntryId === undefined || (oldResult !== undefined && oldResult === result))) {
           this.activeChildren.set(id, child);
           this.childParentIds.add(parent.call.id);
         }
@@ -142,14 +141,10 @@ export class SourceIndex {
       })) this.occurrence = oldOccurrence;
       this.revision++;
       return true;
-    } else {
-      appended = appended.reverse();
-      this.entries.push(...appended);
-      for (const entry of appended) this.byId.set(entry.id, entry);
     }
 
     this.leaf = leaf;
-    this.indexSources(appended);
+    this.indexSources(appended.reverse(), reader);
     this.revision++;
     return true;
   }
@@ -169,7 +164,7 @@ export class SourceIndex {
     const suffix: SessionEntry[] = [];
     let current = this.leaf;
     while (current !== occurrence.anchor && current !== null) {
-      const entry = this.byId.get(current);
+      const entry = this.lookupEntry(current);
       if (!entry) return;
       suffix.push(entry);
       current = entry.parentId;
@@ -186,6 +181,25 @@ export class SourceIndex {
   source(key: string): CallSource | undefined {
     return this.calls.get(key);
   }
+
+  private lookupEntry(id: string): SessionEntry | undefined {
+    const reader = this.reader;
+    try {
+      if (reader?.getSessionId() !== this.session) return undefined;
+      const entry = reader.getEntry(id);
+      return entry?.id === id ? entry : undefined;
+    } catch { return undefined; }
+  }
+
+  readonly readResult = (source: CallSource): SuppliedToolResult | undefined => {
+    const id = source.resultEntryId;
+    if (id === undefined || this.calls.get(source.key) !== source) return undefined;
+    const entry = this.resultEntries.get(source)?.deref() ?? this.lookupEntry(id);
+    if (entry?.id !== id || entry.type !== "message" || entry.message.role !== "toolResult") return undefined;
+    const message = entry.message;
+    if (message.toolCallId !== source.call.id || message.toolName !== source.call.name) return undefined;
+    return suppliedResult(message, message.isError, message.durationMs);
+  };
 
   observed(row: RowIdentity): boolean {
     return this.occurrence?.calls.some(slot => slot.id === row.id && slot.name === row.name && slot.args === row.args) ?? false;
@@ -216,8 +230,7 @@ export class SourceIndex {
   reset(): void {
     this.session = "";
     this.leaf = null;
-    this.entries = [];
-    this.byId.clear();
+    this.reader = undefined;
     this.calls.clear();
     this.references = new WeakMap();
     this.currentCalls = [];
@@ -293,13 +306,14 @@ export class SourceIndex {
 
   parentIncomplete(key: string | undefined): boolean { return key !== undefined && this.incompleteParents.has(key); }
 
-  private indexSources(added: readonly SessionEntry[]): void {
-    const firstPosition = this.entries.length - added.length;
+  private indexSources(added: readonly SessionEntry[], reader: SessionReader, branch?: readonly SessionEntry[]): void {
     for (const [offset, entry] of added.entries()) {
-      const position = firstPosition + offset;
       if (assistant(entry)) {
         if (this.declarationsDirty) {
-          const prefix = this.entries.slice(0, position);
+          branch ??= reader.getBranch();
+          const position = branch.length - added.length + offset;
+          if (branch[position]?.id !== entry.id) throw new Error("The active branch changed during declaration lookup.");
+          const prefix = branch.slice(0, position);
           this.declarations = new Map(getCurrentTools(buildSessionProjection(prefix).messages)
             .map(tool => [tool.name, effectiveDeclaration(tool)]));
           this.declarationsDirty = false;
@@ -314,7 +328,7 @@ export class SourceIndex {
               && part.argumentsError === undefined,
             declaration: this.declarations.get(part.name),
             declarations: this.declarations,
-            result: undefined, resultEntryId: undefined,
+            resultEntryId: undefined,
           };
           this.currentCalls.push(source.key);
           this.calls.set(source.key, source);
@@ -331,7 +345,8 @@ export class SourceIndex {
         });
         if (candidates.length !== 1) continue;
         const previous = candidates[0]!;
-        const source = { ...previous, result: suppliedResult(message, message.isError, message.durationMs), resultEntryId: entry.id };
+        const source = { ...previous, resultEntryId: entry.id };
+        this.resultEntries.set(source, new WeakRef(entry));
         this.calls.set(source.key, source);
         for (const id of this.storedChildIdsByParent.get(source.key) ?? []) {
           const children = this.storedChildren.get(id) ?? [];

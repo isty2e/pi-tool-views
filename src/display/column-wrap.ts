@@ -1,7 +1,7 @@
 import { sliceByColumn, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { wrapColumnUnits, wrapSlicedColumns } from "../diff/column-wrap.ts";
 import type { ColumnUnit } from "../diff/column-wrap.ts";
-import { isolateStyles } from "./text.ts";
+import { isolateStyles, singleCellLineWidth } from "./text.ts";
 
 const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : undefined;
 const styles = /\x1b(?:\[[0-9;]*m|\]8;[^\x07\x1b]*(?:\x07|\x1b\\))/g;
@@ -31,7 +31,7 @@ function canReopenStyle(style: string): boolean {
   return true;
 }
 
-function paintedUnits(text: string): Iterable<ColumnUnit> | undefined {
+function wrapStyledRuns(text: string, width: number, singleCell: boolean): string[] | undefined {
   if (!segmenter) return undefined;
   const chunks: string[] = [];
   const escapes: { readonly at: number; readonly length: number }[] = [];
@@ -39,28 +39,39 @@ function paintedUnits(text: string): Iterable<ColumnUnit> | undefined {
   for (const match of text.matchAll(styles)) {
     const plain = text.slice(at, match.index);
     if (unsupportedText.test(plain) || !canReopenStyle(match[0])) return undefined;
-    chunks.push(plain);
+    if (!singleCell) chunks.push(plain);
     plainLength += plain.length;
     escapes.push({ at: plainLength, length: match[0].length });
     at = match.index + match[0].length;
   }
   const tail = text.slice(at);
   if (unsupportedText.test(tail)) return undefined;
-  chunks.push(tail);
-  const plain = chunks.join("");
-  const graphemes = segmenter.segment(plain);
+  let cursor = 0, removed = 0, index = 0;
+  const takeThrough = (end: number): string => {
+    while (index < escapes.length && escapes[index]!.at < end) removed += escapes[index++]!.length;
+    const next = end + removed;
+    const part = text.slice(cursor, next);
+    cursor = next;
+    return part;
+  };
 
-  return (function* (): Iterable<ColumnUnit> {
-    let cursor = 0, removed = 0, index = 0;
+  if (singleCell) {
+    const rows: string[] = [];
+    const length = plainLength + tail.length;
+    for (let end = width; end < length; end += width) rows.push(takeThrough(end));
+    rows.push(text.slice(cursor));
+    return rows;
+  }
+
+  chunks.push(tail);
+  const graphemes = segmenter.segment(chunks.join(""));
+  function* units(): Iterable<ColumnUnit> {
     for (const part of graphemes) {
-      const end = part.index + part.segment.length;
-      while (index < escapes.length && escapes[index]!.at < end) removed += escapes[index++]!.length;
-      const rawEnd = end + removed;
-      yield { text: text.slice(cursor, rawEnd), columns: visibleWidth(part.segment) };
-      cursor = rawEnd;
+      yield { text: takeThrough(part.index + part.segment.length), columns: visibleWidth(part.segment) };
     }
     if (cursor < text.length) yield { text: text.slice(cursor), columns: 0 };
-  })();
+  }
+  return wrapColumnUnits(units(), width);
 }
 
 function closeLink(row: string): string {
@@ -73,13 +84,15 @@ function closeLink(row: string): string {
 
 export function wrapPaintedColumns(text: string, width: number): readonly string[] {
   if (width <= 0) return [""];
-  if (visibleWidth(text) <= width) return [text];
-  const units = paintedUnits(text);
+  const columns = singleCellLineWidth(text);
+  if ((columns ?? visibleWidth(text)) <= width) return [text];
+
+  const rows = wrapStyledRuns(text, width, columns !== undefined);
   // SDK 1.4 cannot reopen every SGR variant; preserve opaque styles through the existing slicer.
-  if (!units) return wrapSlicedColumns(text, width, visibleWidth,
+  if (!rows) return wrapSlicedColumns(text, width, visibleWidth,
     (value, start, end) => isolateStyles(sliceByColumn(value, start, end - start, true)));
 
-  const rows = wrapColumnUnits(units, width);
+  if (columns !== undefined) return wrapTextWithAnsi(rows.join("\n"), width).map(isolateStyles);
   const styleWidth = rows.reduce((maximum, row) => Math.max(maximum, visibleWidth(row)), width);
   return wrapTextWithAnsi(rows.join("\n"), styleWidth).map(row => isolateStyles(row + closeLink(row)));
 }

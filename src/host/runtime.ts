@@ -314,7 +314,7 @@ export class ToolViewsRuntime {
     const row = new ToolViewRow(name, context.toolCallId, args, context, theme, {
       ...this.engine, settings, initialSettings: () => this.store?.committed ?? defaults,
       prepared: source => this.preparations.request(source),
-      committed: source => this.preparations.committed(source),
+      committed: source => this.preparations.committed(source, this.source.readResult),
       choices: (key, fallback) => {
         if (key.startsWith("unbound-")) return fallback;
         let choice = this.localChoices.get(key);

@@ -3,7 +3,7 @@ import test from "node:test";
 import { createRequire } from "node:module";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { parseColor, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { parseColor, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { buildDiffPresentation } from "../../src/diff/index.ts";
 import type { DiffPresentation } from "../../src/diff/index.ts";
 import { renderToolDiff } from "../../src/display/diff.ts";
@@ -27,6 +27,32 @@ async function terminalRows(lines: readonly string[], width: number) {
   await new Promise<void>(resolve => terminal.write(lines.join("\r\n"), resolve));
   return terminal;
 }
+
+test("raw diff lines keep fitting colors and fit the width after terminal controls are normalized", () => {
+  const colored = "\x1b[31mabc│def\x1b[0m";
+  const diff: DiffPresentation = {
+    units: [{ origin: "reported", scope: { kind: "call" }, sections: [
+      { kind: "raw", sources: [{ text: [colored, "ab\tcd", "\x1b[2Kvisible"].join("\n") }] },
+    ] }],
+    context: [], applicationReports: [],
+  };
+
+  const rows = renderToolDiff(diff, 7, defaults, theme, undefined, true);
+  assert.deepEqual(rows, [colored, truncateToWidth("ab    cd", 7), "visible"]);
+});
+
+test("Split falls back only when a grapheme cannot fit its own pane", () => {
+  const settings = { ...defaults, lineNumbers: false };
+  const render = (before: string, after: string, diffMode: "split" | "unified") =>
+    renderToolDiff(plan(before, after), 4, { ...settings, diffMode }, theme, undefined, true).map(stripTerminalSequences);
+
+  for (const [before, after] of [["a한", "bX"], ["bX", "a한"]] as const) {
+    const unified = render(before, after, "unified");
+    assert.ok(unified.some(row => row.includes("한")));
+    assert.deepEqual(render(before, after, "split").slice(0, unified.length), unified);
+  }
+  assert.deepEqual(render("ab", "cd", "split"), ["a│c", "b│d"]);
+});
 
 test("split syntax cannot color separators or the next pane's gutter, including narrow wraps", async () => {
   const presentation = plan('const 界 = "a very long string value";', 'const 界 = "a changed string value";');
@@ -53,6 +79,37 @@ test("split syntax cannot color separators or the next pane's gutter, including 
         }
       }
     } finally { terminal.dispose(); }
+  }
+});
+
+test("split dividers occupy the same terminal cell without changing source, wrapping or unified output", async () => {
+  const diff = plan("const result = left | right;", "const result = left | fallback;");
+  const painted = { ...theme, colors: { ...theme.colors, borderMuted: parseColor("#495259") } } as Theme;
+
+  for (const [diffMode, width, split] of [["split", 28, true], ["auto", 100, true], ["auto", 28, false], ["unified", 100, false]] as const) {
+    const settings = { ...defaults, diffMode, diffRowBackground: true };
+    const original = renderToolDiff(diff, width, settings, painted);
+    const plain = original.map(stripTerminalSequences);
+    assert.equal(plain.some(line => line.includes("│")), split);
+
+    for (const [diffSplitDivider, glyph] of [["ascii", "|"], ["band", " "]] as const) {
+      const rows = renderToolDiff(diff, width, { ...settings, diffSplitDivider }, painted);
+      if (!split) { assert.deepEqual(rows, original); continue; }
+      assert.deepEqual(rows.map(stripTerminalSequences), plain.map(line => line.replace("│", glyph)));
+
+      if (diffSplitDivider !== "band") continue;
+      const terminal = await terminalRows(rows, width);
+      try {
+        for (const [i, line] of plain.entries()) {
+          const divider = line.indexOf("│");
+          if (divider < 0) continue;
+          const row = terminal.buffer.active.getLine(i)!;
+          assert.equal(row.getCell(divider)!.getBgColor(), 0x495259);
+          assert.notEqual(row.getCell(divider - 1)!.getBgColor(), 0x495259);
+          assert.notEqual(row.getCell(divider + 1)!.getBgColor(), 0x495259);
+        }
+      } finally { terminal.dispose(); }
+    }
   }
 });
 

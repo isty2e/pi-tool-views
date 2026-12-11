@@ -30,6 +30,8 @@ export interface DiffLayoutOptions {
 }
 
 export interface DiffPaint {
+  /** A single painted terminal cell between split panes; defaults to │. */
+  readonly splitDivider?: string | undefined;
   /** Highlights each independent old or new source stream, returning one painted string per input cell. */
   readonly highlightFlow?: (cells: readonly DiffCell[], side: DiffSide) => readonly string[];
   /** Applies backgrounds after syntax highlighting and before padding or wrapping.
@@ -392,11 +394,19 @@ function renderUnifiedHunk(
   return rows;
 }
 
+class SplitDoesNotFit extends RangeError {}
+
+interface SplitColumns {
+  readonly gutter: number;
+  readonly contentWidth: number;
+  readonly divider: string;
+}
+
 function renderSplitHunk(
   hunk: DiffHunk,
   radius: number,
   width: number,
-  gutter: number,
+  { gutter, contentWidth, divider }: SplitColumns,
   measure: (text: string) => number,
   wrap: ColumnWrapper,
   wholeRow: boolean,
@@ -405,8 +415,6 @@ function renderSplitHunk(
 ): string[] {
   const visible = contextWindow(hunk, radius, observed);
   const flows = cellFlows(visible, paint);
-  const separator = "│";
-  const contentWidth = Math.max(0, Math.floor((width - measure(separator) - gutter * 2) / 2));
   const rows: string[] = [];
 
   const appendPair = (before: DiffCell | undefined, after: DiffCell | undefined, changed: boolean, beforeNumber: number | undefined, afterNumber: number | undefined, pair?: ChangedLinePair): void => {
@@ -419,14 +427,20 @@ function renderSplitHunk(
     for (let index = 0; index < rowCount; index += 1) {
       const leftPrefix = before === undefined || index > 0 ? " ".repeat(gutter) : gutterForPane(leftDraw.marker, cellLabel(before) || beforeNumber, gutter);
       const rightPrefix = after === undefined || index > 0 ? " ".repeat(gutter) : gutterForPane(rightDraw.marker, cellLabel(after) || afterNumber, gutter);
-      let leftPart = `${paint?.gutter?.(leftPrefix, "before", leftDraw.changed) ?? leftPrefix}${leftText[index] ?? ""}${" ".repeat(Math.max(0, contentWidth - measure(leftText[index] ?? "")))}`;
-      let rightPart = `${paint?.gutter?.(rightPrefix, "after", rightDraw.changed) ?? rightPrefix}${rightText[index] ?? ""}${" ".repeat(Math.max(0, contentWidth - measure(rightText[index] ?? "")))}`;
+      const left = leftText[index] ?? "";
+      const right = rightText[index] ?? "";
+      const leftPadding = contentWidth - measure(left);
+      const rightPadding = contentWidth - measure(right);
+      if (leftPadding < 0 || rightPadding < 0) throw new SplitDoesNotFit("A grapheme is wider than its split pane.");
+
+      let leftPart = `${paint?.gutter?.(leftPrefix, "before", leftDraw.changed) ?? leftPrefix}${left}${" ".repeat(leftPadding)}`;
+      let rightPart = `${paint?.gutter?.(rightPrefix, "after", rightDraw.changed) ?? rightPrefix}${right}${" ".repeat(rightPadding)}`;
       if (wholeRow && paint?.wholeRow !== undefined) {
         if (leftDraw.changed) leftPart = paint.wholeRow(leftPart, "before", measure(leftPart));
         if (rightDraw.changed) rightPart = paint.wholeRow(rightPart, "after", measure(rightPart));
       }
-      const row = `${leftPart}${separator}${rightPart}`;
-      if (measure(row) > width) throw new RangeError("Split cannot fit the supplied grapheme at this width.");
+      const row = `${leftPart}${divider}${rightPart}`;
+      if (measure(row) > width) throw new SplitDoesNotFit("Split cannot fit the supplied grapheme at this width.");
       rows.push(row);
     }
   };
@@ -479,9 +493,9 @@ function renderSection(
   unit: DiffViewUnit,
   section: DiffSection,
   width: number,
-  mode: "unified" | "split",
+  mode: DiffLayout,
   radius: number,
-  baseGutter: number,
+  split: SplitColumns,
   unifiedWidths: UnifiedGutterWidths,
   measure: (text: string) => number,
   wrap: ColumnWrapper,
@@ -501,10 +515,18 @@ function renderSection(
     return rows;
   }
 
+  if (mode === "split" || (mode === "auto" && hasPairedChange(section))) {
+    const headerRows = rows.length;
+    try {
+      for (const hunk of section.hunks) rows.push(...renderSplitHunk(hunk, radius, width, split, measure, wrap, wholeRow, paint, observed));
+      return rows;
+    } catch (error) {
+      if (mode !== "auto" || !(error instanceof SplitDoesNotFit)) throw error;
+      rows.length = headerRows;
+    }
+  }
   for (const hunk of section.hunks) {
-    rows.push(...(mode === "unified"
-      ? renderUnifiedHunk(hunk, radius, width, unifiedWidths, measure, wrap, wholeRow, paint, observed)
-      : renderSplitHunk(hunk, radius, width, baseGutter, measure, wrap, wholeRow, paint, observed)));
+    rows.push(...renderUnifiedHunk(hunk, radius, width, unifiedWidths, measure, wrap, wholeRow, paint, observed));
   }
   return rows;
 }
@@ -532,16 +554,13 @@ export function renderDiffPresentation(
   const fullGutter = gutterWidth(presentation, options.lineNumbers !== false, options.observed);
   const splitGutter = Math.min(fullGutter, Math.max(0, Math.floor((width - 5) / 2)));
   const gutter = requestedMode === "split" ? splitGutter : Math.min(fullGutter, Math.max(0, width - 1));
-  const splitContent = Math.floor((width - measure("│") - gutter * 2) / 2);
+  const divider = paint?.splitDivider ?? "│";
+  const split: SplitColumns = { gutter, divider, contentWidth: Math.floor((width - measure(divider) - gutter * 2) / 2) };
   const containsHunks = presentation.units.some((unit) => unit.sections.some((section) => section.kind === "hunks" && section.hunks.length > 0));
-  if (requestedMode === "split" && containsHunks && splitContent < 1) {
-    throw new RangeError("Split layout needs at least one content column in each pane");
+  if (requestedMode === "split" && containsHunks && split.contentWidth < 1) {
+    throw new SplitDoesNotFit("Split layout needs at least one content column in each pane");
   }
-  const mode: "unified" | "split" = requestedMode === "unified"
-    ? "unified"
-    : requestedMode === "split"
-      ? "split"
-      : splitContent >= minimum ? "split" : "unified";
+  const mode = requestedMode === "auto" && split.contentWidth < minimum ? "unified" : requestedMode;
 
   const unifiedWidths = requestedMode !== "split" ? unifiedGutterWidths(presentation, width, radius, options.lineNumbers !== false, options.observed) : { before: 0, after: 0 };
   const rows: string[] = [];
@@ -554,8 +573,7 @@ export function renderDiffPresentation(
     if (unit.coarseComparison) rows.push(...wrap("Coarse comparison (refinement budget reached)", width));
     let previousAnonymous = false;
     for (const section of unit.sections) {
-      const sectionMode = requestedMode === "auto" && !hasPairedChange(section) ? "unified" : mode;
-      const rendered = renderSection(unit, section, width, sectionMode, radius, gutter, unifiedWidths, measure, wrap, options.wholeRowHighlight === true, paint, options.showHeadings !== false, options.observed);
+      const rendered = renderSection(unit, section, width, mode, radius, split, unifiedWidths, measure, wrap, options.wholeRowHighlight === true, paint, options.showHeadings !== false, options.observed);
       const anonymous = unit.scope.kind === "call" && section.target === undefined;
       if (rendered.length && previousAnonymous && anonymous) rows.push("");
       rows.push(...rendered);

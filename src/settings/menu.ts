@@ -11,10 +11,16 @@ const labels: Record<SettingsKey, string> = {
   backdrop: "Tool backdrop", horizontalRules: "Horizontal rules", resultRows: "Result preview rows",
   shellWindow: "Shell preview", commandPreview: "Command title preview",
   shellSourceInitiallyVisible: "New shell source visible", codeInitiallyVisible: "New code source visible",
-  diffMode: "Diff view", diffContext: "Diff context lines", diffEmphasisGap: "Diff emphasis gap", diffRowBackground: "Diff row background",
+  diffMode: "Diff view", diffSplitDivider: "Split diff divider", diffContext: "Diff context lines",
+  diffEmphasisGap: "Diff emphasis gap", diffRowBackground: "Diff row background",
 };
 
-function displayValue(value: unknown): string {
+function displayValue(key: SettingsKey, value: unknown): string {
+  if (key === "diffSplitDivider") {
+    if (value === "line") return "Continuous line (│)";
+    if (value === "ascii") return "ASCII pipe (|) · faster search";
+    if (value === "band") return "Background band · faster search";
+  }
   if (value === undefined) return "Inherit";
   if (value === null) return "Unlimited";
   if (typeof value === "boolean") return value ? "On" : "Off";
@@ -66,15 +72,15 @@ export class SettingsMenu implements Component {
       header[0] = this.theme.bold(`Tool Views · ${labels[picker.key]}`);
       selected = picker.index;
       this.choices(picker.key).forEach((value, index) => {
-        items.push(`${index === selected ? "›" : " "} ${displayValue(value)}`);
+        items.push(`${index === selected ? "›" : " "} ${displayValue(picker.key, value)}`);
       });
     } else {
       settingKeys.forEach((key, index) => {
         const own = draft.patch[key];
         const effective = this.store.effective[key];
-        const hint = own === undefined ? ` → ${displayValue(effective)}`
-          : own !== effective ? ` (project override: ${displayValue(effective)})` : "";
-        const text = `${index === this.selected ? "›" : " "} ${labels[key]}: ${displayValue(own)}${hint}`;
+        const hint = own === undefined ? ` → ${displayValue(key, effective)}`
+          : own !== effective ? ` (project override: ${displayValue(key, effective)})` : "";
+        const text = `${index === this.selected ? "›" : " "} ${labels[key]}: ${displayValue(key, own)}${hint}`;
         items.push(index === this.selected ? this.theme.fg("accent", text) : text);
       });
       ["Target: " + draft.target, "Save", "Cancel", "Reload selected target"].forEach((text, offset) => {

@@ -77,7 +77,7 @@ export interface ObservationMaterial {
 export const compositionParts = Symbol.for("pi-tool-views.composition.v1");
 
 type Part = "call" | "result" | "header" | "source" | "result-body" | "edge";
-interface Button { readonly x: number; readonly y: number; readonly width: number; readonly action: () => void }
+interface Button { readonly x: number; readonly y: number; readonly width: number; readonly choice: keyof LocalChoices }
 interface Rendered { readonly lines: string[]; readonly buttons: Button[]; readonly native?: { readonly component: Component; readonly y: number } }
 interface OperationLines { readonly lines: string[]; readonly resultRows: number; readonly omitted: number }
 interface Facts {
@@ -91,6 +91,10 @@ interface Facts {
   readonly committed?: CommittedPresentation;
 }
 
+function diffLayoutKey(settings: Settings): string {
+  return `${settings.diffMode}:${settings.diffSplitDivider}:${settings.diffContext}:${settings.diffEmphasisGap}:${settings.lineNumbers}:${settings.diffRowBackground}`;
+}
+
 export class ToolViewRow {
   readonly name: string;
   readonly id: string;
@@ -98,7 +102,7 @@ export class ToolViewRow {
   private readonly native: ToolRenderers | undefined;
   readonly callComponent: RowComponent;
   readonly resultComponent: RowComponent;
-  readonly parts: CompositionParts;
+  private composition: CompositionParts | undefined;
   live = false;
   sourceKey: string | undefined;
   private source: CallSource | undefined;
@@ -147,7 +151,10 @@ export class ToolViewRow {
     });
     this.callComponent = new RowComponent(this, "call");
     this.resultComponent = new RowComponent(this, "result");
-    this.parts = {
+  }
+
+  get parts(): CompositionParts {
+    return this.composition ??= {
       header: new RowComponent(this, "header"), source: new RowComponent(this, "source"),
       result: new RowComponent(this, "result-body"), bottom: new RowComponent(this, "edge"),
       admitNested: snapshot => {
@@ -164,7 +171,7 @@ export class ToolViewRow {
         this.withdrawn = false;
         this.source = undefined;
         this.sourceKey = undefined;
-        this.choices = services.choices(JSON.stringify(["nested", snapshot.identity]), this.choices);
+        this.choices = this.services.choices(JSON.stringify(["nested", snapshot.identity]), this.choices);
         this.markDirty();
         this.invalidate();
         return true;
@@ -219,7 +226,7 @@ export class ToolViewRow {
     this.observation = undefined;
     this.source = source;
     this.sourceKey = source?.key;
-    if (source?.result && this.endedAt === undefined) this.endedAt = this.services.now();
+    if (source?.resultEntryId !== undefined && this.endedAt === undefined) this.endedAt = this.services.now();
     if (source) this.choices = this.services.choices(source.key, this.choices);
     this.markDirty();
     return true;
@@ -312,9 +319,9 @@ export class ToolViewRow {
     const output: Rendered = { lines: [], buttons: [] };
     const theme = this.theme;
     const line = (text: string) => output.lines.push(truncateToWidth(text.replace(/\n/g, " "), width));
-    const button = (text: string, action: () => void) => {
+    const button = (text: string, choice: keyof LocalChoices) => {
       const label = truncateToWidth(`[${text}]`, width);
-      output.buttons.push({ x: 0, y: output.lines.length, width: visibleWidth(label), action });
+      output.buttons.push({ x: 0, y: output.lines.length, width: visibleWidth(label), choice });
       line(theme.fg("accent", label));
     };
     const rule = () => line(theme.fg("dim", "─".repeat(width)));
@@ -357,10 +364,10 @@ export class ToolViewRow {
           const argsText = this.choices.argsFull ? this.fullArguments?.text ?? previewed.text : previewed.text;
           if (this.choices.argsFull) {
             output.lines.push(...this.sourcePaint.paint("arguments", { text: argsText, language: "json" }, undefined, width, false, theme));
-            button("Collapse arguments", () => this.toggle("argsFull"));
+            button("Collapse arguments", "argsFull");
           } else {
             line(theme.fg("muted", truncateToWidth(safeText(argsText), width)));
-            if (previewed.clipped || visibleWidth(argsText) > width || argsText.includes("\n")) button("Show full arguments", () => this.toggle("argsFull"));
+            if (previewed.clipped || visibleWidth(argsText) > width || argsText.includes("\n")) button("Show full arguments", "argsFull");
           }
         }
       }
@@ -372,7 +379,7 @@ export class ToolViewRow {
       if (request.kind === "shell.launch" || request.kind === "program.javascript" || request.kind === "program.typescript") {
         const shell = request.kind === "shell.launch";
         const visible = shell ? this.choices.shellSource : this.choices.codeSource;
-        button(`${visible ? "Hide" : "Show"} ${shell ? "command" : "source"}`, () => this.toggle(shell ? "shellSource" : "codeSource"));
+        button(`${visible ? "Hide" : "Show"} ${shell ? "command" : "source"}`, shell ? "shellSource" : "codeSource");
         if (visible) output.lines.push(...this.sourcePaint.paint("source", { text: shell ? request.command : request.source,
           language: shell ? "bash" : request.kind === "program.javascript" ? "javascript" : "typescript", firstLine1: 1 },
         undefined, width, settings.lineNumbers, theme));
@@ -384,16 +391,16 @@ export class ToolViewRow {
         output.lines.push(...structuralRequestLines(request, width, theme));
       }
       if (knownDiff || facts.operations.items.length) {
-        const key = `${settings.diffMode}:${settings.diffContext}:${settings.diffEmphasisGap}:${settings.lineNumbers}:${settings.diffRowBackground}:${settings.resultRows}:${this.choices.resultFull}`;
+        const key = `${diffLayoutKey(settings)}:${settings.resultRows}:${this.choices.resultFull}`;
         if (this.diffCache?.facts !== facts || this.diffCache.width !== width || this.diffCache.key !== key || this.diffCache.theme !== theme) {
           this.diffCache = { facts, width, key, theme, ...(facts.operations.items.length
             ? this.operationLines(facts, width, settings, this.choices.resultFull)
             : { lines: this.services.renderDiff(facts.plan, width, settings, theme, title.target, false, false, facts.observed), resultRows: 0, omitted: 0 }) };
         }
         output.lines.push(...this.diffCache.lines);
-        if (this.diffCache.omitted) button("Show full results", () => this.toggle("resultFull"));
+        if (this.diffCache.omitted) button("Show full results", "resultFull");
         else if (this.choices.resultFull && settings.resultRows !== null && this.diffCache.resultRows > settings.resultRows) {
-          button("Collapse results", () => this.toggle("resultFull"));
+          button("Collapse results", "resultFull");
         }
       }
     }
@@ -411,7 +418,7 @@ export class ToolViewRow {
           && (facts.request.kind === "change.structural" || facts.request.kind === "search.ast")) output.lines.push("");
         if (facts.operations.items.length && clipped.lines.length && !nativeMode) {
           if (part === "result") {
-            const key = `${settings.diffMode}:${settings.diffContext}:${settings.diffEmphasisGap}:${settings.lineNumbers}:${settings.diffRowBackground}:${settings.resultRows}:${this.choices.resultFull}`;
+            const key = `${diffLayoutKey(settings)}:${settings.resultRows}:${this.choices.resultFull}`;
             const preceding = this.diffCache?.facts === facts && this.diffCache.width === width && this.diffCache.key === key && this.diffCache.theme === theme
               ? this.diffCache : this.operationLines(facts, width, settings, this.choices.resultFull);
             const hasButton = preceding.omitted > 0 || (this.choices.resultFull && settings.resultRows !== null && preceding.resultRows > settings.resultRows);
@@ -421,10 +428,10 @@ export class ToolViewRow {
         }
         output.lines.push(...clipped.lines);
         if ((facts.operations.collapsedReported || facts.operations.collapsedInline) && !nativeMode) {
-          button(this.choices.resultFull ? "Hide reported changes" : "Show reported changes", () => this.toggle("resultFull"));
+          button(this.choices.resultFull ? "Hide reported changes" : "Show reported changes", "resultFull");
         } else if (this.choices.resultFull && settings.resultRows !== null && body.length > settings.resultRows) {
-          button("Collapse result", () => this.toggle("resultFull"));
-        } else if (clipped.omitted) button(`Show full result (${body.length} rows)`, () => this.toggle("resultFull"));
+          button("Collapse result", "resultFull");
+        } else if (clipped.omitted) button(`Show full result (${body.length} rows)`, "resultFull");
       }
     }
 
@@ -445,7 +452,7 @@ export class ToolViewRow {
     this.refreshPaintTheme();
     const facts = this.interpret();
     const settings = this.services.settings();
-    const key = `${view}:${settings.diffMode}:${settings.diffContext}:${settings.diffEmphasisGap}:${settings.lineNumbers}:${settings.diffRowBackground}`;
+    const key = `${view}:${diffLayoutKey(settings)}`;
     if (this.inspectionCache?.facts === facts && this.inspectionCache.width === width
       && this.inspectionCache.key === key && this.inspectionCache.theme === this.theme) return this.inspectionCache.lines;
 
@@ -511,7 +518,7 @@ export class ToolViewRow {
   private resultSettled(result: SuppliedToolResult | undefined): boolean {
     if (!result) return false;
     if (this.childSource) return this.childSource.settled && this.childSource.isError === result.isError;
-    return !this.context.isPartial || !!this.source?.result || !!this.nested?.result;
+    return !this.context.isPartial || this.source?.resultEntryId !== undefined || !!this.nested?.result;
   }
 
   private interpret(): Facts {
@@ -526,7 +533,8 @@ export class ToolViewRow {
     const declaration = nested?.declaration ?? this.childSource?.declaration ?? source?.declaration;
     const projection = prepared?.projection ?? this.services.compile(declaration);
     const request: RequestView = admitted && args !== undefined ? prepared?.request ?? projection.request(args) : { kind: "uninterpreted" };
-    const result = this.withdrawn ? undefined : nested ? nested.result : source?.result ?? this.rawResult;
+    const result = this.withdrawn ? undefined : nested ? nested.result
+      : source?.resultEntryId !== undefined ? committed?.result : this.rawResult;
     const resultView = committed?.resultView ?? (result ? projection.result(result, request) : undefined);
     const plan = committed?.plan ?? this.services.compare(request, resultView, prepared?.changes ? { prepared: prepared.changes } : {});
     const complete = this.resultSettled(result);
@@ -540,7 +548,7 @@ export class ToolViewRow {
   }
 
   observationMaterial(): ObservationMaterial | undefined {
-    if (this.retired || this.withdrawn || this.childQuarantined || (!this.source?.result && !this.childSource?.settled && !this.nested?.complete)) return undefined;
+    if (this.retired || this.withdrawn || this.childQuarantined || (this.source?.resultEntryId === undefined && !this.childSource?.settled && !this.nested?.complete)) return undefined;
     const facts = this.interpret();
     if (!facts.result) return undefined;
     const inline = facts.resultView?.parts.flatMap(part => part.kind === "diff" && part.placement === "inline" ? [this.inlinePlan(part, facts)] : []) ?? [];
@@ -577,13 +585,13 @@ export class ToolViewRow {
   }
 
   private duration(): string {
-    const supplied = this.source?.result?.durationMs ?? this.nested?.result?.durationMs ?? this.context.durationMs;
+    const supplied = this.facts?.committed?.result.durationMs ?? this.nested?.result?.durationMs ?? this.context.durationMs;
     const elapsed = supplied ?? (this.startedAt !== undefined ? (this.endedAt ?? this.services.now()) - this.startedAt : undefined);
     if (elapsed === undefined || !Number.isFinite(elapsed)) return "";
     return elapsed < 1000 ? `${Math.max(0, Math.round(elapsed))}ms` : `${(elapsed / 1000).toFixed(1)}s`;
   }
 
-  private toggle(key: "argsFull" | "resultFull" | "shellSource" | "codeSource"): void {
+  toggle(key: keyof LocalChoices): void {
     this.choices[key] = !this.choices[key];
     this.invalidate();
   }
@@ -616,7 +624,7 @@ export class ToolViewRow {
 
   private resultLines(facts: Facts, width: number, settings: Settings, nativeMode: boolean, combined: boolean): string[] {
     const settled = this.resultSettled(facts.result);
-    const key = `${settings.diffMode}:${settings.diffContext}:${settings.diffEmphasisGap}:${settings.lineNumbers}:${settings.diffRowBackground}:${nativeMode}:${combined}:${this.context.isPartial}:${settled}:${this.choices.resultFull}`;
+    const key = `${diffLayoutKey(settings)}:${nativeMode}:${combined}:${this.context.isPartial}:${settled}:${this.choices.resultFull}`;
 
     if (this.bodyCache?.facts === facts && this.bodyCache.width === width && this.bodyCache.key === key && this.bodyCache.theme === this.theme) {
       return this.bodyCache.lines;
@@ -755,20 +763,28 @@ export class ToolViewRow {
 export class RowComponent implements Component {
   private readonly row: ToolViewRow;
   private readonly part: Part;
-  private rendered: Rendered = { lines: [], buttons: [] };
+  private buttons: readonly Button[] | undefined;
+  private native: Rendered["native"];
+
   constructor(row: ToolViewRow, part: Part) { this.row = row; this.part = part; }
   get [compositionParts](): CompositionParts { return this.row.parts; }
-  render(width: number): string[] { this.rendered = this.row.render(this.part, width); return this.rendered.lines; }
+  render(width: number): string[] {
+    const { lines, buttons, native } = this.row.render(this.part, width);
+    this.buttons = buttons.length ? buttons : undefined;
+    this.native = native;
+    return lines;
+  }
+
   invalidate(): void {}
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (!this.row.acceptsInput) return undefined;
     if (event.button !== "left") return undefined;
-    const button = this.rendered.buttons.find(button => event.y === button.y && event.x >= button.x && event.x < button.x + button.width);
+    const button = this.buttons?.find(button => event.y === button.y && event.x >= button.x && event.x < button.x + button.width);
     if (button) {
-      if (event.type === "click") button.action();
+      if (event.type === "click") this.row.toggle(button.choice);
       return { handled: true };
     }
-    const native = this.rendered.native;
+    const native = this.native;
     if (native && event.y >= native.y) return native.component.handleMouse?.({ ...event, y: event.y - native.y });
     return undefined;
   }

@@ -10,6 +10,7 @@ export interface Settings {
   readonly shellSourceInitiallyVisible: boolean;
   readonly codeInitiallyVisible: boolean;
   readonly diffMode: "native" | "unified" | "split" | "auto";
+  readonly diffSplitDivider: "line" | "ascii" | "band";
   readonly diffContext: number;
   readonly diffEmphasisGap: number;
   readonly diffRowBackground: boolean;
@@ -31,6 +32,7 @@ export const defaults: Settings = Object.freeze({
   shellSourceInitiallyVisible: false,
   codeInitiallyVisible: false,
   diffMode: "auto",
+  diffSplitDivider: "line",
   diffContext: 3,
   diffEmphasisGap: 2,
   diffRowBackground: false,
@@ -43,6 +45,7 @@ const alternatives: Partial<Record<SettingsKey, readonly Settings[SettingsKey][]
   horizontalRules: ["none", "top", "bottom", "both"],
   shellWindow: ["head", "tail", "head-tail"],
   diffMode: ["native", "unified", "split", "auto"],
+  diffSplitDivider: ["line", "ascii", "band"],
 };
 
 export type SettingsValidation =
