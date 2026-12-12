@@ -212,6 +212,97 @@ function assertMatchesProjection(index: SourceIndex, reader: MemorySession) {
   }
 }
 
+function checkGeneratedHistory(seed: number) {
+  let state = seed;
+  const random = (limit: number) => {
+    state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+    return Math.floor(state / 2 ** 32 * limit);
+  };
+  const pick = <T>(items: readonly T[]): T => items[random(items.length)]!;
+
+  const reader = new MemorySession();
+  const names = ["exec", "read", "edit"];
+  const append = (entry: SessionEntry) => {
+    reader.entries.push(entry);
+    reader.leaf = entry.id;
+  };
+  const edit = (targetId: string) => append({ type: "context_edit", id: "edit-" + reader.entries.length,
+    parentId: reader.leaf, timestamp: "now", targetId, replacement: random(2) ? null : { content: "restored" } });
+
+  function turn(i: number) {
+    reader.append({ role: "user", content: "prompt", timestamp: i });
+    const id = "change-" + i;
+    if (random(2)) edit(pick([id, "change-" + (i + 1), pick(reader.getBranch()).id]));
+
+    const entry = { id, parentId: reader.leaf, timestamp: "now" };
+    const tool = (name: string) => ({ name, description: name + "-" + i, parameters: { type: "object", title: id } });
+    const system = { role: "system" as const, content: "", timestamp: i, toolsAdded: names.filter(() => random(2)).map(tool) };
+    const change = pick(["system", "system", "compaction", "none"]);
+    if (change === "compaction") {
+      append({ ...entry, type: "compaction", firstKeptEntryId: pick(reader.getBranch()).id,
+        summary: "summary", tokensBefore: 100, ...(random(2) ? { systemMessage: system } : {}) });
+    } else if (change === "system") {
+      append({ ...entry, type: "message", message: { ...system, toolsRemoved: [{ name: pick(names) }] } });
+    }
+    if (random(2)) edit(pick([id, pick(reader.getBranch()).id]));
+
+    // Capture Pi's answer before the assistant, independently of when the index reads this turn.
+    const tools = getCurrentTools(buildSessionProjection(reader.getBranch()).messages);
+    const expected = new Map(tools.map(t => [t.name, { description: t.description, input: { kind: "json", schema: t.parameters } }]));
+    const parent = { ...call("parent-" + i), name: pick(names) };
+    reader.append(message([parent]));
+
+    const conflict = pick([...names, undefined]);
+    if (conflict) reader.append({ role: "system", content: "", timestamp: i, toolsRemoved: [{ name: conflict }] });
+    const calls = names.map(name => ({ id: name + "-" + i, name, arguments: {}, status: "ok" as const }));
+    const result = reader.append({ role: "toolResult", toolCallId: parent.id, toolName: parent.name,
+      timestamp: i, isError: false, content: [], nestedCalls: { complete: true, calls } });
+    return { parent, result, calls, conflict, expected };
+  }
+
+  const index = new SourceIndex();
+  function check(turns: ReturnType<typeof turn>[]) {
+    for (const { parent, result, calls, conflict, expected } of turns) {
+      const source = index.associate({ ...parent, args: parent.arguments }, false);
+      assert.ok(source, parent.id);
+      assert.equal(source.resultEntryId, result.id, parent.id);
+      assert.deepEqual(source.declaration, expected.get(parent.name), parent.id);
+      for (const { id, name } of calls) {
+        const child = index.associateChild(id, name);
+        assert.ok(child, id);
+        assert.equal(child.parentKey, source.key, id);
+        assert.deepEqual(child.declaration, name === conflict ? undefined : expected.get(name), id);
+      }
+    }
+  }
+
+  const turns = Array.from({ length: 16 }, (_, i) => turn(i));
+  for (const entry of reader.entries) {
+    reader.leaf = entry.id;
+    if (random(4) === 0) index.refresh(reader);
+  }
+  index.refresh(reader);
+  check(turns);
+  index.refresh(reader, true);
+  check(turns);
+
+  const cut = 1 + random(turns.length - 1);
+  reader.leaf = turns[cut - 1]!.result.id;
+  const alternate = turn(turns.length);
+  index.refresh(reader);
+  check([...turns.slice(0, cut), alternate]);
+  const dropped = turns[cut]!;
+  assert.equal(index.associate({ ...dropped.parent, args: dropped.parent.arguments }, false), undefined);
+  for (const child of dropped.calls) assert.equal(index.associateChild(child.id, child.name), undefined);
+}
+
+test("generated histories match Pi declarations across incremental reads, rebuilds and forks", () => {
+  for (let seed = 1; seed <= 32; seed++) {
+    try { checkGeneratedHistory(seed); }
+    catch (cause) { throw new Error("Declaration history seed " + seed, { cause }); }
+  }
+});
+
 test("imported edits match Pi before and after their target, including kept and discarded edits", () => {
   for (const target of ["system", "compaction"]) for (const keepEdit of [true, false]) {
     const reader = new MemorySession();
