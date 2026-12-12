@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Tool, ToolCall } from "@earendil-works/pi-ai";
 import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { SourceIndex } from "../../src/host/source.ts";
 import type { SessionReader } from "../../src/host/source.ts";
@@ -23,10 +23,10 @@ function assistant(call: ToolCall): AssistantMessage {
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
 }
 
-function fixture() {
+function fixture(extra: Tool[] = []) {
   const reader = new Session(), index = new SourceIndex();
   const parameters = { type: "object", required: ["path"], properties: { path: { type: "string" } } };
-  reader.append({ role: "system", content: "", timestamp: 1, toolsAdded: [{ name: "read", description: "old read", parameters }] });
+  reader.append({ role: "system", content: "", timestamp: 1, toolsAdded: [{ name: "read", description: "old read", parameters }, ...extra] });
   index.refresh(reader);
   const call: ToolCall = { type: "toolCall", id: "root", name: "codemode", arguments: { code: "read" } };
   index.start(assistant(call));
@@ -104,12 +104,41 @@ test("same-leaf replacement removes previously recorded child facts", () => {
   assert.equal(index.associateChild("c1", "read"), undefined);
 });
 
-test("a declaration changed while the parent ran cannot authorize a stale child contract", () => {
-  const { reader, index, parameters } = fixture();
+test("an intervening declaration change affects only the named live and stored child", () => {
+  const { reader, index, parameters } = fixture([{ name: "other", description: "unchanged", parameters: { type: "object" } }]);
   reader.append({ role: "system", content: "", timestamp: 2, toolsAdded: [{ name: "read", description: "changed read", parameters }] });
   index.refresh(reader);
+
   index.startChild("root", "child", "read", { path: "a.ts" });
-  assert.equal(index.associateChild("child", "read")?.declaration, undefined);
+  index.startChild("root", "sibling", "other", {});
+  const check = () => {
+    const child = index.associateChild("child", "read");
+    assert.deepEqual(child?.arguments, { path: "a.ts" });
+    assert.equal(child?.declaration, undefined);
+    assert.equal(index.associateChild("sibling", "other")?.declaration?.description, "unchanged");
+  };
+  check();
+
+  reader.append({ role: "toolResult", toolCallId: "root", toolName: "codemode", isError: false, timestamp: 3,
+    content: [], nestedCalls: { complete: true, calls: [
+      { id: "child", name: "read", arguments: { path: "a.ts" }, status: "ok" },
+      { id: "sibling", name: "other", arguments: {}, status: "ok" },
+    ] } });
+  index.finishChildren();
+  index.refresh(reader, true);
+  check();
+});
+
+test("an unreadable schema cannot interrupt a live child or suppress its sibling", () => {
+  const parameters = new Proxy({ type: "object" }, { ownKeys() { throw new Error("unavailable"); } });
+  const { index } = fixture([{ name: "broken", description: "broken", parameters }]);
+  index.startChild("root", "broken-id", "broken", { input: "raw" });
+  index.startChild("root", "valid-id", "read", { path: "a.ts" });
+
+  const child = index.associateChild("broken-id", "broken");
+  assert.deepEqual(child?.arguments, { input: "raw" });
+  assert.equal(child?.declaration, undefined);
+  assert.equal(index.associateChild("valid-id", "read")?.declaration?.description, "old read");
 });
 
 test("a later declaration change does not change an already observed live request", () => {

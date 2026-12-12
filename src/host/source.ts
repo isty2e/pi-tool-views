@@ -1,7 +1,7 @@
 import { createInitialSystemMessage, getCurrentTools } from "@earendil-works/pi-ai";
 import type { AssistantMessage, SystemMessage, Tool, ToolCall } from "@earendil-works/pi-ai";
 import { buildSessionProjection } from "@earendil-works/pi-coding-agent";
-import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import type { CompactionEntry, SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { effectiveDeclaration, suppliedResult } from "./result.ts";
 import { toJson } from "../json.ts";
 import type { EffectiveDeclaration, Json, SuppliedToolResult } from "../presentation.ts";
@@ -20,8 +20,11 @@ export interface CallSource {
   readonly call: ToolCall;
   readonly eligible: boolean;
   readonly declaration: EffectiveDeclaration | undefined;
-  readonly declarations?: ReadonlyMap<string, EffectiveDeclaration | undefined>;
   readonly resultEntryId: string | undefined;
+}
+
+interface IndexedCall extends CallSource {
+  readonly declarations: DeclarationSnapshot;
 }
 
 export interface ChildSource {
@@ -59,42 +62,71 @@ function assistant(entry: SessionEntry | undefined): entry is SessionMessageEntr
   return entry?.type === "message" && entry.message.role === "assistant";
 }
 
-class BranchDeclarations {
-  private tools: Tool[] = [];
-  private normalized = new WeakMap<Tool, EffectiveDeclaration>();
-  private snapshot: ReadonlyMap<string, EffectiveDeclaration | undefined> | undefined;
+class DeclarationSnapshot {
+  private readonly tools: Map<string, Tool>;
+  private readonly normalized = new Map<string, EffectiveDeclaration | undefined>();
 
-  append(delta: SystemMessage): void {
-    // Only the active tools are needed to seed Pi's next declaration delta.
-    const previous = createInitialSystemMessage(undefined, this.tools);
-    this.tools = getCurrentTools(previous ? [previous, delta] : [delta]);
+  constructor(tools: Tool[]) {
+    this.tools = new Map();
+    for (const tool of tools) this.tools.set(tool.name, tool);
+  }
+
+  get(name: string): EffectiveDeclaration | undefined {
+    if (this.normalized.has(name)) return this.normalized.get(name);
+    const tool = this.tools.get(name);
+    if (!tool) return undefined;
+
+    let declaration: EffectiveDeclaration | undefined;
+    try { declaration = effectiveDeclaration(tool); } catch { declaration = undefined; }
+    this.normalized.set(name, declaration);
+    return declaration;
+  }
+
+  append(delta: SystemMessage): DeclarationSnapshot {
+    const previous = createInitialSystemMessage(undefined, [...this.tools.values()]);
+    const next = new DeclarationSnapshot(getCurrentTools(previous ? [previous, delta] : [delta]));
 
     // Re-announcing a tool can change its definition even if the host reuses the object.
-    for (const tool of delta.toolsAdded ?? []) this.normalized.delete(tool);
-    this.snapshot = undefined;
-  }
-
-  restore(entries: SessionEntry[]): void {
-    this.tools = getCurrentTools(buildSessionProjection(entries).messages);
-    this.normalized = new WeakMap();
-    this.snapshot = undefined;
-  }
-
-  current(): ReadonlyMap<string, EffectiveDeclaration | undefined> {
-    if (this.snapshot) return this.snapshot;
-
-    const snapshot = new Map<string, EffectiveDeclaration | undefined>();
-    for (const tool of this.tools) {
-      let declaration = this.normalized.get(tool);
-      if (!declaration) {
-        declaration = effectiveDeclaration(tool);
-        if (declaration) this.normalized.set(tool, declaration);
-      }
-      snapshot.set(tool.name, declaration);
+    for (const [name, declaration] of this.normalized) {
+      if (next.tools.get(name) === this.tools.get(name)) next.normalized.set(name, declaration);
     }
+    for (const tool of delta.toolsAdded ?? []) next.normalized.delete(tool.name);
+    return next;
+  }
+}
 
-    this.snapshot = snapshot;
-    return snapshot;
+class BranchDeclarations {
+  private readonly sources = new Set<string>();
+  private readonly editTargets = new Set<string>();
+  private snapshot: DeclarationSnapshot | undefined = new DeclarationSnapshot([]);
+
+  edit(targetId: string): void {
+    // Imported edits can come before their target, even across a checkpoint.
+    if (this.sources.has(targetId)) this.snapshot = undefined;
+    else this.editTargets.add(targetId);
+  }
+
+  append(id: string, delta: SystemMessage): void {
+    this.sources.add(id);
+    this.snapshot = this.editTargets.delete(id) ? undefined : this.snapshot?.append(delta);
+  }
+
+  checkpoint(entry: CompactionEntry): void {
+    // Pi suppresses older checkpoints and system messages even within the kept range.
+    this.sources.clear();
+    this.sources.add(entry.id);
+    if (this.editTargets.delete(entry.id)) this.snapshot = undefined;
+    else this.restore([entry]);
+  }
+
+  get current(): DeclarationSnapshot | undefined {
+    return this.snapshot;
+  }
+
+  restore(entries: SessionEntry[]): DeclarationSnapshot {
+    // Only Pi decides which edits survive compaction or override one another.
+    this.snapshot = new DeclarationSnapshot(getCurrentTools(buildSessionProjection(entries).messages));
+    return this.snapshot;
   }
 }
 
@@ -103,7 +135,7 @@ export class SourceIndex {
   private leaf: string | null = null;
   private reader: SessionReader | undefined;
   private readonly resultEntries = new WeakMap<CallSource, WeakRef<SessionEntry>>();
-  private calls = new Map<string, CallSource>();
+  private calls = new Map<string, IndexedCall>();
   private references = new WeakMap<object, string[]>();
   private currentCalls: string[] = [];
   private activeChildren = new Map<string, ChildSource | undefined>();
@@ -119,6 +151,15 @@ export class SourceIndex {
   generation = 0;
 
   refresh(reader: SessionReader, force = false): boolean {
+    try {
+      return this.refreshBranch(reader, force);
+    } catch (error) {
+      this.reset();
+      throw error;
+    }
+  }
+
+  private refreshBranch(reader: SessionReader, force: boolean): boolean {
     const session = reader.getSessionId();
     const leaf = reader.getLeafId();
     const sameSession = session === this.session;
@@ -159,8 +200,8 @@ export class SourceIndex {
       this.currentConflicts = new Set();
       this.activeChildren = new Map();
       this.generation++;
-      this.leaf = leaf;
       this.indexSources(appended, reader, appended);
+      this.leaf = leaf;
       if (force && sameSession) for (const [id, child] of oldChildren) {
         if (!child) { this.activeChildren.set(id, undefined); continue; }
         const oldParent = oldCalls.get(child.parentKey), parent = this.calls.get(child.parentKey);
@@ -180,8 +221,8 @@ export class SourceIndex {
       return true;
     }
 
-    this.leaf = leaf;
     this.indexSources(appended.reverse(), reader);
+    this.leaf = leaf;
     this.revision++;
     return true;
   }
@@ -288,11 +329,15 @@ export class SourceIndex {
     return JSON.stringify([this.session, entryId, ordinal]);
   }
 
+  private childDeclaration(parent: IndexedCall, name: string): EffectiveDeclaration | undefined {
+    return this.currentConflicts.has(name) ? undefined : parent.declarations.get(name);
+  }
+
   startChild(parentId: string, id: string, name: string, args: unknown): void {
     if (this.activeChildren.has(id)) { this.activeChildren.set(id, undefined); return; }
     const occurrence = this.occurrence;
     const roots = occurrence?.entryId ? occurrence.calls.filter(call => call.id === parentId)
-      .map(call => this.calls.get(this.key(occurrence.entryId!, call.ordinal))).filter((call): call is CallSource => !!call) : [];
+      .map(call => this.calls.get(this.key(occurrence.entryId!, call.ordinal))).filter(call => call !== undefined) : [];
     const parentChild = this.activeChildren.get(parentId);
     const parent = roots.length === 1 && !parentChild ? roots[0] : roots.length === 0 && parentChild ? this.calls.get(parentChild.parentKey) : undefined;
     if (!parent) return;
@@ -300,7 +345,7 @@ export class SourceIndex {
     let observed: Json | undefined;
     try { observed = toJson(args); } catch { observed = undefined; }
     this.activeChildren.set(id, { key: JSON.stringify([parent.key, "child", id, name]), parentKey: parent.key, rootParentId: parent.call.id, id, name, parentId,
-      arguments: observed, declaration: this.currentConflicts.has(name) ? undefined : parent.declarations?.get(name), settled: false });
+      arguments: observed, declaration: this.childDeclaration(parent, name), settled: false });
   }
 
   endChild(parentId: string, id: string, name: string, isError: boolean): void {
@@ -349,8 +394,15 @@ export class SourceIndex {
         this.currentConflicts = new Set();
         for (const [ordinal, part] of entry.message.content.entries()) {
           if (part.type !== "toolCall") continue;
-          const declarations = this.declarations.current();
-          const source: CallSource = {
+          let declarations = this.declarations.current;
+          if (!declarations) {
+            branch ??= reader.getBranch();
+            const position = branch.length - added.length + offset;
+            if (branch[position]?.id !== entry.id) throw new Error("The active branch changed during declaration lookup.");
+            declarations = this.declarations.restore(branch.slice(0, position));
+          }
+
+          const source: IndexedCall = {
             key: this.key(entry.id, ordinal), entryId: entry.id, ordinal, call: part,
             eligible: ["toolUse", "stop", "deferred"].includes(entry.message.stopReason)
               && part.argumentsError === undefined,
@@ -401,7 +453,7 @@ export class SourceIndex {
           try { args = toJson(record.arguments); } catch { args = undefined; }
           const child: ChildSource = { key: JSON.stringify([source.key, "child", record.id, record.name]), parentKey: source.key, rootParentId: source.call.id,
             id: record.id, name: record.name, arguments: args,
-            declaration: this.currentConflicts.has(record.name) ? undefined : source.declarations?.get(record.name),
+            declaration: this.childDeclaration(source, record.name),
             settled: record.status === "ok" || record.status === "error",
             ...(record.status === "ok" || record.status === "error" ? { isError: record.status === "error" } : {}) };
           const existing = this.storedChildren.get(record.id) ?? [];
@@ -414,20 +466,11 @@ export class SourceIndex {
         for (const value of [...(toolsAdded ?? []), ...(toolsRemoved ?? [])]) {
           if (typeof value.name === "string") this.currentConflicts.add(value.name);
         }
-        this.declarations.append(entry.message);
+        this.declarations.append(entry.id, entry.message);
       } else if (entry.type === "compaction") {
-        // A checkpoint replaces the entire tool state, including when it has no tools.
-        this.declarations.restore([entry]);
+        this.declarations.checkpoint(entry);
       } else if (entry.type === "context_edit") {
-        const target = this.lookupEntry(entry.targetId);
-        if (target && target.type !== "compaction"
-          && !(target.type === "message" && target.message.role === "system")) continue;
-
-        // Imported edits can hide or restore a declaration. Let Pi resolve the edited prefix.
-        branch ??= reader.getBranch();
-        const position = branch.length - added.length + offset;
-        if (branch[position]?.id !== entry.id) throw new Error("The active branch changed during declaration lookup.");
-        this.declarations.restore(branch.slice(0, position + 1));
+        this.declarations.edit(entry.targetId);
       }
     }
   }
