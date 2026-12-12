@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { getCurrentTools } from "@earendil-works/pi-ai";
 import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
+import { buildSessionProjection } from "@earendil-works/pi-coding-agent";
 import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import { effectiveDeclaration } from "../../src/host/result.ts";
 import { SourceIndex } from "../../src/host/source.ts";
 import type { SessionReader } from "../../src/host/source.ts";
 
@@ -117,6 +120,97 @@ test("historical declarations replay before each assistant; context edits do not
   index.refresh(reader);
   assert.equal(index.associate({ id: "id", name: "renamed", args: block.arguments }, false)?.declaration?.description, "first declaration");
   assert.equal(index.associate({ id: "next", name: "renamed", args: secondBlock.arguments }, false)?.declaration?.description, "new declaration");
+});
+
+test("declaration changes do not project unrelated history or fetch the branch again on append", () => {
+  const reader = new MemorySession();
+  const index = new SourceIndex();
+  let bodyReads = 0;
+  const user = reader.append({ role: "user", get content() { bodyReads++; return "history"; }, timestamp: 0 });
+
+  const parameters = { type: "object" };
+  const tool = { name: "renamed", description: "first", parameters };
+  const declare = (definition: typeof tool) => reader.append({ role: "system", content: "", timestamp: 0,
+    toolsAdded: [definition] });
+
+  let schemaReads = 0;
+  const unchanged = new Proxy(parameters, {
+    ownKeys(target) { schemaReads++; return Reflect.ownKeys(target); },
+  });
+  reader.append({ role: "system", content: "", timestamp: 0,
+    toolsAdded: [{ name: "other", description: "unchanged", parameters: unchanged }] });
+  declare(tool);
+  const first = call("first");
+  reader.append(message([first]));
+  declare({ ...tool, description: "second" });
+  reader.append(message([call("second"), { ...call("sibling"), name: "other" }]));
+  index.refresh(reader);
+  const scans = reader.branchReads;
+  const reads = schemaReads;
+  assert.ok(reads > 0);
+
+  tool.description = "third";
+  declare(tool);
+  index.refresh(reader);
+  reader.entries.push({ type: "context_edit", id: "edit", parentId: reader.leaf, timestamp: "now",
+    targetId: user.id, replacement: { content: "edited" } });
+  reader.leaf = "edit";
+  const third = call("third");
+  reader.append(message([third]));
+  index.refresh(reader);
+
+  assert.equal(index.associate({ ...first, args: first.arguments }, false)?.declaration?.description, "first");
+  assert.equal(index.associate({ ...third, args: third.arguments }, false)?.declaration?.description, "third");
+  assert.equal(reader.branchReads, scans);
+  assert.equal(bodyReads, 0);
+  assert.equal(schemaReads, reads, "unrelated tool changes do not recopy the existing schema");
+});
+
+test("incremental snapshots match SDK prefixes through checkpoints, imported edits and branch changes", () => {
+  const reader = new MemorySession();
+  const index = new SourceIndex();
+  const tool = (name: string, description: string) => ({ name, description, parameters: { type: "object" } });
+  const check = (force = false) => {
+    index.refresh(reader, force);
+    const branch = reader.getBranch();
+    for (const [position, entry] of branch.entries()) {
+      if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+      const block = entry.message.content[0];
+      assert.ok(block?.type === "toolCall");
+      const source = index.associate({ id: block.id, name: block.name, args: block.arguments }, false);
+      const tools = getCurrentTools(buildSessionProjection(branch.slice(0, position)).messages);
+      const expected = new Map(tools.map(item => [item.name, effectiveDeclaration(item)]));
+      assert.deepEqual(source?.declarations, expected);
+      assert.deepEqual(source?.declaration, expected.get(block.name));
+    }
+  };
+
+  const initial = reader.append({ role: "system", content: "", timestamp: 0,
+    toolsAdded: [tool("renamed", "original"), tool("other", "sibling")] });
+  const fork = reader.append(message([call("before")]));
+  check();
+  const change = reader.append({ role: "system", content: "", timestamp: 1,
+    toolsRemoved: [{ name: "renamed" }], toolsAdded: [tool("renamed", "replacement")] });
+  reader.append(message([call("after")]));
+  check();
+
+  reader.entries.push({ type: "context_edit", id: "hide", parentId: reader.leaf, timestamp: "now",
+    targetId: change.id, replacement: null });
+  reader.leaf = "hide";
+  reader.append(message([call("restored")]));
+  check();
+
+  reader.entries.push({ type: "compaction", id: "empty", parentId: reader.leaf, timestamp: "now",
+    firstKeptEntryId: initial.id, summary: "summary", tokensBefore: 100 });
+  reader.leaf = "empty";
+  reader.append(message([call("unavailable")]));
+  check();
+
+  reader.leaf = fork.id;
+  reader.append(message([call("fork")]));
+  check();
+  initial.message = { role: "system", content: "", timestamp: 0, toolsAdded: [tool("renamed", "replaced")] };
+  check(true);
 });
 
 test("final results stay within their assistant occurrence despite reused call IDs", () => {
