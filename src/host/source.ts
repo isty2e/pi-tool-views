@@ -1,7 +1,7 @@
-import { getCurrentTools } from "@earendil-works/pi-ai";
-import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
+import { createInitialSystemMessage, getCurrentTools } from "@earendil-works/pi-ai";
+import type { AssistantMessage, SystemMessage, Tool, ToolCall } from "@earendil-works/pi-ai";
 import { buildSessionProjection } from "@earendil-works/pi-coding-agent";
-import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import type { CompactionEntry, SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { effectiveDeclaration, suppliedResult } from "./result.ts";
 import { toJson } from "../json.ts";
 import type { EffectiveDeclaration, Json, SuppliedToolResult } from "../presentation.ts";
@@ -20,8 +20,11 @@ export interface CallSource {
   readonly call: ToolCall;
   readonly eligible: boolean;
   readonly declaration: EffectiveDeclaration | undefined;
-  readonly declarations?: ReadonlyMap<string, EffectiveDeclaration | undefined>;
   readonly resultEntryId: string | undefined;
+}
+
+interface IndexedCall extends CallSource {
+  readonly declarations: DeclarationSnapshot;
 }
 
 export interface ChildSource {
@@ -59,12 +62,80 @@ function assistant(entry: SessionEntry | undefined): entry is SessionMessageEntr
   return entry?.type === "message" && entry.message.role === "assistant";
 }
 
+class DeclarationSnapshot {
+  private readonly tools: Map<string, Tool>;
+  private readonly normalized = new Map<string, EffectiveDeclaration | undefined>();
+
+  constructor(tools: Tool[]) {
+    this.tools = new Map();
+    for (const tool of tools) this.tools.set(tool.name, tool);
+  }
+
+  get(name: string): EffectiveDeclaration | undefined {
+    if (this.normalized.has(name)) return this.normalized.get(name);
+    const tool = this.tools.get(name);
+    if (!tool) return undefined;
+
+    let declaration: EffectiveDeclaration | undefined;
+    try { declaration = effectiveDeclaration(tool); } catch { declaration = undefined; }
+    this.normalized.set(name, declaration);
+    return declaration;
+  }
+
+  append(delta: SystemMessage): DeclarationSnapshot {
+    const previous = createInitialSystemMessage(undefined, [...this.tools.values()]);
+    const next = new DeclarationSnapshot(getCurrentTools(previous ? [previous, delta] : [delta]));
+
+    // Re-announcing a tool can change its definition even if the host reuses the object.
+    for (const [name, declaration] of this.normalized) {
+      if (next.tools.get(name) === this.tools.get(name)) next.normalized.set(name, declaration);
+    }
+    for (const tool of delta.toolsAdded ?? []) next.normalized.delete(tool.name);
+    return next;
+  }
+}
+
+class BranchDeclarations {
+  private readonly sources = new Set<string>();
+  private readonly editTargets = new Set<string>();
+  private snapshot: DeclarationSnapshot | undefined = new DeclarationSnapshot([]);
+
+  edit(targetId: string): void {
+    // Imported edits can come before their target, even across a checkpoint.
+    if (this.sources.has(targetId)) this.snapshot = undefined;
+    else this.editTargets.add(targetId);
+  }
+
+  append(id: string, delta: SystemMessage): void {
+    this.sources.add(id);
+    this.snapshot = this.editTargets.delete(id) ? undefined : this.snapshot?.append(delta);
+  }
+
+  checkpoint(entry: CompactionEntry): void {
+    // Pi suppresses older checkpoints and system messages even within the kept range.
+    this.sources.clear();
+    this.sources.add(entry.id);
+    if (this.editTargets.delete(entry.id)) this.snapshot = undefined;
+    else this.restore([entry]);
+  }
+
+  get current(): DeclarationSnapshot | undefined {
+    return this.snapshot;
+  }
+
+  restore(entries: SessionEntry[]): DeclarationSnapshot {
+    // Only Pi decides which edits survive compaction or override one another.
+    this.snapshot = new DeclarationSnapshot(getCurrentTools(buildSessionProjection(entries).messages));
+    return this.snapshot;
+  }
+}
+
 export class SourceIndex {
   private session = "";
   private leaf: string | null = null;
   private reader: SessionReader | undefined;
   private readonly resultEntries = new WeakMap<CallSource, WeakRef<SessionEntry>>();
-  private calls = new Map<string, CallSource>();
+  private calls = new Map<string, IndexedCall>();
   private references = new WeakMap<object, string[]>();
   private currentCalls: string[] = [];
   private activeChildren = new Map<string, ChildSource | undefined>();
@@ -74,13 +145,21 @@ export class SourceIndex {
   private recordedParentIds = new Set<string>();
   private incompleteParents = new Set<string>();
   private currentConflicts = new Set<string>();
-  private declarations = new Map<string, EffectiveDeclaration | undefined>();
-  private declarationsDirty = true;
+  private declarations = new BranchDeclarations();
   private occurrence: Occurrence | undefined;
   revision = 0;
   generation = 0;
 
   refresh(reader: SessionReader, force = false): boolean {
+    try {
+      return this.refreshBranch(reader, force);
+    } catch (error) {
+      this.reset();
+      throw error;
+    }
+  }
+
+  private refreshBranch(reader: SessionReader, force: boolean): boolean {
     const session = reader.getSessionId();
     const leaf = reader.getLeafId();
     const sameSession = session === this.session;
@@ -97,7 +176,7 @@ export class SourceIndex {
       while (parent !== this.leaf && parent !== null && !visited.has(parent)) {
         visited.add(parent);
         const entry = reader.getEntry(parent);
-        if (!entry) break;
+        if (!entry || entry.id !== parent) break;
         appended.push(entry);
         parent = entry.parentId;
       }
@@ -112,7 +191,7 @@ export class SourceIndex {
       this.calls = new Map();
       this.references = new WeakMap();
       this.currentCalls = [];
-      this.declarations = new Map();
+      this.declarations = new BranchDeclarations();
       this.storedChildren = new Map();
       this.storedChildIdsByParent = new Map();
       this.childParentIds = new Set();
@@ -120,10 +199,9 @@ export class SourceIndex {
       this.incompleteParents = new Set();
       this.currentConflicts = new Set();
       this.activeChildren = new Map();
-      this.declarationsDirty = true;
       this.generation++;
-      this.leaf = leaf;
       this.indexSources(appended, reader, appended);
+      this.leaf = leaf;
       if (force && sameSession) for (const [id, child] of oldChildren) {
         if (!child) { this.activeChildren.set(id, undefined); continue; }
         const oldParent = oldCalls.get(child.parentKey), parent = this.calls.get(child.parentKey);
@@ -143,8 +221,8 @@ export class SourceIndex {
       return true;
     }
 
-    this.leaf = leaf;
     this.indexSources(appended.reverse(), reader);
+    this.leaf = leaf;
     this.revision++;
     return true;
   }
@@ -241,8 +319,7 @@ export class SourceIndex {
     this.recordedParentIds.clear();
     this.incompleteParents.clear();
     this.currentConflicts.clear();
-    this.declarations.clear();
-    this.declarationsDirty = true;
+    this.declarations = new BranchDeclarations();
     this.occurrence = undefined;
     this.generation++;
     this.revision++;
@@ -252,11 +329,15 @@ export class SourceIndex {
     return JSON.stringify([this.session, entryId, ordinal]);
   }
 
+  private childDeclaration(parent: IndexedCall, name: string): EffectiveDeclaration | undefined {
+    return this.currentConflicts.has(name) ? undefined : parent.declarations.get(name);
+  }
+
   startChild(parentId: string, id: string, name: string, args: unknown): void {
     if (this.activeChildren.has(id)) { this.activeChildren.set(id, undefined); return; }
     const occurrence = this.occurrence;
     const roots = occurrence?.entryId ? occurrence.calls.filter(call => call.id === parentId)
-      .map(call => this.calls.get(this.key(occurrence.entryId!, call.ordinal))).filter((call): call is CallSource => !!call) : [];
+      .map(call => this.calls.get(this.key(occurrence.entryId!, call.ordinal))).filter(call => call !== undefined) : [];
     const parentChild = this.activeChildren.get(parentId);
     const parent = roots.length === 1 && !parentChild ? roots[0] : roots.length === 0 && parentChild ? this.calls.get(parentChild.parentKey) : undefined;
     if (!parent) return;
@@ -264,7 +345,7 @@ export class SourceIndex {
     let observed: Json | undefined;
     try { observed = toJson(args); } catch { observed = undefined; }
     this.activeChildren.set(id, { key: JSON.stringify([parent.key, "child", id, name]), parentKey: parent.key, rootParentId: parent.call.id, id, name, parentId,
-      arguments: observed, declaration: this.currentConflicts.has(name) ? undefined : parent.declarations?.get(name), settled: false });
+      arguments: observed, declaration: this.childDeclaration(parent, name), settled: false });
   }
 
   endChild(parentId: string, id: string, name: string, isError: boolean): void {
@@ -309,25 +390,24 @@ export class SourceIndex {
   private indexSources(added: readonly SessionEntry[], reader: SessionReader, branch?: readonly SessionEntry[]): void {
     for (const [offset, entry] of added.entries()) {
       if (assistant(entry)) {
-        if (this.declarationsDirty) {
-          branch ??= reader.getBranch();
-          const position = branch.length - added.length + offset;
-          if (branch[position]?.id !== entry.id) throw new Error("The active branch changed during declaration lookup.");
-          const prefix = branch.slice(0, position);
-          this.declarations = new Map(getCurrentTools(buildSessionProjection(prefix).messages)
-            .map(tool => [tool.name, effectiveDeclaration(tool)]));
-          this.declarationsDirty = false;
-        }
         this.currentCalls = [];
         this.currentConflicts = new Set();
         for (const [ordinal, part] of entry.message.content.entries()) {
           if (part.type !== "toolCall") continue;
-          const source: CallSource = {
+          let declarations = this.declarations.current;
+          if (!declarations) {
+            branch ??= reader.getBranch();
+            const position = branch.length - added.length + offset;
+            if (branch[position]?.id !== entry.id) throw new Error("The active branch changed during declaration lookup.");
+            declarations = this.declarations.restore(branch.slice(0, position));
+          }
+
+          const source: IndexedCall = {
             key: this.key(entry.id, ordinal), entryId: entry.id, ordinal, call: part,
             eligible: ["toolUse", "stop", "deferred"].includes(entry.message.stopReason)
               && part.argumentsError === undefined,
-            declaration: this.declarations.get(part.name),
-            declarations: this.declarations,
+            declaration: declarations.get(part.name),
+            declarations,
             resultEntryId: undefined,
           };
           this.currentCalls.push(source.key);
@@ -373,23 +453,24 @@ export class SourceIndex {
           try { args = toJson(record.arguments); } catch { args = undefined; }
           const child: ChildSource = { key: JSON.stringify([source.key, "child", record.id, record.name]), parentKey: source.key, rootParentId: source.call.id,
             id: record.id, name: record.name, arguments: args,
-            declaration: this.currentConflicts.has(record.name) ? undefined : source.declarations?.get(record.name),
+            declaration: this.childDeclaration(source, record.name),
             settled: record.status === "ok" || record.status === "error",
             ...(record.status === "ok" || record.status === "error" ? { isError: record.status === "error" } : {}) };
           const existing = this.storedChildren.get(record.id) ?? [];
           existing.push(child);
           this.storedChildren.set(record.id, existing);
         }
-      } else if (entry.type === "compaction" || entry.type === "context_edit"
-        || (entry.type === "message" && entry.message.role === "system")) {
-        if (entry.type === "message" && entry.message.role === "system") {
-          for (const value of [...(entry.message.toolsAdded ?? []), ...(entry.message.toolsRemoved ?? [])]) {
-            if (typeof value.name === "string") {
-              this.currentConflicts.add(value.name);
-            }
-          }
+      } else if (entry.type === "message" && entry.message.role === "system") {
+        const { toolsAdded, toolsRemoved } = entry.message;
+        if (!toolsAdded?.length && !toolsRemoved?.length) continue;
+        for (const value of [...(toolsAdded ?? []), ...(toolsRemoved ?? [])]) {
+          if (typeof value.name === "string") this.currentConflicts.add(value.name);
         }
-        this.declarationsDirty = true;
+        this.declarations.append(entry.id, entry.message);
+      } else if (entry.type === "compaction") {
+        this.declarations.checkpoint(entry);
+      } else if (entry.type === "context_edit") {
+        this.declarations.edit(entry.targetId);
       }
     }
   }
