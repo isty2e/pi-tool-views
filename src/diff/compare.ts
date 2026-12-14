@@ -1,5 +1,5 @@
 import { diffArrays } from "diff";
-import type { ChangedLinePair, DiffBlock, DiffCell, DiffHunk, DiffViewUnit } from "./model.ts";
+import type { ChangedLinePair, ChangedSpan, DiffBlock, DiffCell, DiffHunk, DiffViewUnit } from "./model.ts";
 
 export interface ComparisonOptions {
   /** Maximum comparison work across lines, row matching and graphemes (default 25,000; cap 500,000). */
@@ -55,17 +55,20 @@ function remainingTime(budget: ComparisonBudget): number {
   return Math.max(0, budget.timeoutMs - (performance.now() - budget.startedAt));
 }
 
+function spendTokens(budget: ComparisonBudget, cost: number): boolean {
+  if (budget.consumedTokens + cost > budget.maxComparisonTokens || remainingTime(budget) <= 0) return false;
+  budget.consumedTokens += cost;
+  return true;
+}
+
 function diffTokens<T>(
-  before: readonly T[],
-  after: readonly T[],
+  before: T[],
+  after: T[],
   budget: ComparisonBudget,
   comparator?: (left: T, right: T) => boolean,
 ): readonly { readonly value: readonly T[]; readonly added?: boolean; readonly removed?: boolean }[] | undefined {
-  const tokenCost = before.length + after.length;
-  if (budget.consumedTokens + tokenCost > budget.maxComparisonTokens || remainingTime(budget) <= 0) return undefined;
-
-  budget.consumedTokens += tokenCost;
-  return diffArrays([...before], [...after], {
+  if (!spendTokens(budget, before.length + after.length)) return undefined;
+  return diffArrays(before, after, {
     maxEditLength: budget.maxEditLength,
     timeout: remainingTime(budget),
     ...(comparator === undefined ? {} : { comparator }),
@@ -90,58 +93,79 @@ export function splitLogicalLines(text: string): DiffCell[] {
   return lines;
 }
 
-function fullSpan(cell: DiffCell): readonly { readonly startUtf16: number; readonly endUtf16: number }[] {
+function fullSpan(cell: DiffCell): readonly ChangedSpan[] {
   return cell.text.length === 0 ? [] : [{ startUtf16: 0, endUtf16: cell.text.length }];
 }
 
-function graphemes(text: string, maximum: number): { readonly value: string; readonly start: number; readonly end: number }[] | undefined {
-  if (!graphemeSegmenter) return undefined;
-  const tokens: { readonly value: string; readonly start: number; readonly end: number }[] = [];
+// CRLF is the only multi-code-unit grapheme made entirely of ASCII.
+function asciiGraphemes(text: string): boolean {
+  return !/[^\x00-\x7f]|\r\n/.test(text);
+}
+
+function graphemes(text: string, maximum: number, budget: ComparisonBudget): string[] | undefined {
+  if (!graphemeSegmenter || remainingTime(budget) <= 0 || (maximum === 0 && text.length > 0)) return undefined;
+
+  const prefix = text.length <= maximum ? text : text.slice(0, maximum + 1);
+  if (asciiGraphemes(prefix)) return text.length <= maximum ? text.split("") : undefined;
+
+  const tokens: string[] = [];
   for (const item of graphemeSegmenter.segment(text)) {
     if (tokens.length === maximum) return undefined;
-    tokens.push({ value: item.segment, start: item.index, end: item.index + item.segment.length });
+    tokens.push(item.segment);
+    if (tokens.length % 256 === 0 && remainingTime(budget) <= 0) return undefined;
   }
   return tokens;
 }
 
-function spansForChanges(tokens: readonly { readonly value: string; readonly start: number; readonly end: number }[], changed: ReadonlySet<number>) {
-  const spans: { startUtf16: number; endUtf16: number }[] = [];
-
-  for (const index of changed) {
-    const token = tokens[index];
-    if (token === undefined) continue;
-
-    const previous = spans.at(-1);
-    if (previous !== undefined && previous.endUtf16 === token.start) previous.endUtf16 = token.end;
-    else spans.push({ startUtf16: token.start, endUtf16: token.end });
-  }
-
-  return spans;
+function appendSpan(spans: ChangedSpan[], startUtf16: number, length: number): void {
+  const previous = spans.at(-1);
+  const endUtf16 = startUtf16 + length;
+  if (previous?.endUtf16 === startUtf16) spans[spans.length - 1] = { startUtf16: previous.startUtf16, endUtf16 };
+  else spans.push({ startUtf16, endUtf16 });
 }
 
-function graphemeEmphasis(before: DiffCell, after: DiffCell, budget: ComparisonBudget): {
+interface EmphasizedPair {
   readonly before: DiffCell;
   readonly after: DiffCell;
   readonly coarse: boolean;
-} {
+}
+
+// diffArrays consumes the equal prefix, then branches only on token equality.
+// A single bijection for both tails preserves ties as well as edit distance.
+function sameComparison(previous: EmphasizedPair, before: string, after: string, mapping: Uint8Array): boolean {
+  const left = previous.before.text, right = previous.after.text;
+  if (left.length !== before.length || right.length !== after.length
+    || !asciiGraphemes(left) || !asciiGraphemes(right) || !asciiGraphemes(before) || !asciiGraphemes(after)) return false;
+
+  let prefix = 0;
+  const shorter = Math.min(before.length, after.length);
+  while (prefix < shorter && left[prefix] === right[prefix] && before[prefix] === after[prefix]) prefix++;
+
+  mapping.fill(0);
+  function matches(from: string, to: string): boolean {
+    for (let i = prefix; i < from.length; i++) {
+      const a = from.charCodeAt(i), b = to.charCodeAt(i);
+      // Each half stores the opposite ASCII code plus one; zero means unseen.
+      if ((mapping[a] && mapping[a] !== b + 1) || (mapping[128 + b] && mapping[128 + b] !== a + 1)) return false;
+      mapping[a] = b + 1;
+      mapping[128 + b] = a + 1;
+    }
+    return true;
+  }
+  return matches(left, before) && matches(right, after);
+}
+
+function graphemeEmphasis(before: DiffCell, after: DiffCell, budget: ComparisonBudget): EmphasizedPair {
   if (before.text === after.text) {
     return { before: { ...before, emphasis: [] }, after: { ...after, emphasis: [] }, coarse: false };
   }
 
   const remaining = Math.max(0, budget.maxComparisonTokens - budget.consumedTokens);
-  const oldTokens = graphemes(before.text, remaining);
-  if (oldTokens === undefined) {
-    budget.consumedTokens = budget.maxComparisonTokens;
-    return { before: { ...before, emphasis: fullSpan(before) }, after: { ...after, emphasis: fullSpan(after) }, coarse: true };
-  }
-  const newTokens = graphemes(after.text, remaining - oldTokens.length);
-  if (newTokens === undefined) {
-    budget.consumedTokens = budget.maxComparisonTokens;
-    return { before: { ...before, emphasis: fullSpan(before) }, after: { ...after, emphasis: fullSpan(after) }, coarse: true };
-  }
-  const changes = diffTokens(oldTokens, newTokens, budget, (left, right) => left.value === right.value);
-
+  const oldTokens = graphemes(before.text, remaining, budget);
+  const newTokens = oldTokens && graphemes(after.text, remaining - oldTokens.length, budget);
+  const changes = oldTokens && newTokens && diffTokens(oldTokens, newTokens, budget);
   if (changes === undefined) {
+    if ((!oldTokens || !newTokens) && remainingTime(budget) > 0) budget.consumedTokens = budget.maxComparisonTokens;
     return {
       before: { ...before, emphasis: fullSpan(before) },
       after: { ...after, emphasis: fullSpan(after) },
@@ -149,25 +173,23 @@ function graphemeEmphasis(before: DiffCell, after: DiffCell, budget: ComparisonB
     };
   }
 
-  const oldChanged = new Set<number>();
-  const newChanged = new Set<number>();
-  let oldIndex = 0;
-  let newIndex = 0;
+  const oldSpans: ChangedSpan[] = [];
+  const newSpans: ChangedSpan[] = [];
+  let oldOffset = 0;
+  let newOffset = 0;
 
   for (const change of changes) {
-    for (const token of change.value) {
-      if (change.removed) oldChanged.add(oldIndex++);
-      else if (change.added) newChanged.add(newIndex++);
-      else {
-        oldIndex += 1;
-        newIndex += 1;
-      }
-    }
+    let length = 0;
+    for (const token of change.value) length += token.length;
+    if (change.removed) appendSpan(oldSpans, oldOffset, length);
+    if (change.added) appendSpan(newSpans, newOffset, length);
+    if (!change.added) oldOffset += length;
+    if (!change.removed) newOffset += length;
   }
 
   return {
-    before: { ...before, emphasis: spansForChanges(oldTokens, oldChanged) },
-    after: { ...after, emphasis: spansForChanges(newTokens, newChanged) },
+    before: { ...before, emphasis: oldSpans },
+    after: { ...after, emphasis: newSpans },
     coarse: false,
   };
 }
@@ -199,8 +221,7 @@ function alignChangedLines(before: readonly DiffCell[], after: readonly DiffCell
   const work = (before.length + 1) * width
     + before.reduce((total, cell) => total + cell.text.length, 0)
     + after.reduce((total, cell) => total + cell.text.length, 0);
-  if (work > budget.maxComparisonTokens - budget.consumedTokens || remainingTime(budget) <= 0) return undefined;
-  budget.consumedTokens += work;
+  if (!spendTokens(budget, work)) return undefined;
 
   const oldText = before.map(cell => cell.text.replace(/\s+/g, ""));
   const newText = after.map(cell => cell.text.replace(/\s+/g, ""));
@@ -255,10 +276,21 @@ function refineChangedLines(before: readonly DiffCell[], after: readonly DiffCel
   if (aligned === undefined) return { pairs: separateChangedLines(before, after) as [ChangedLinePair, ...ChangedLinePair[]], coarse: true };
 
   let coarse = false;
+  let previous: EmphasizedPair | undefined;
+  let mapping: Uint8Array | undefined;
   const pairs = aligned.map(pair => {
-    if (pair.before === undefined) return { after: { ...pair.after!, emphasis: fullSpan(pair.after!) } };
-    if (pair.after === undefined) return { before: { ...pair.before, emphasis: fullSpan(pair.before) } };
-    const emphasized = graphemeEmphasis(pair.before, pair.after, budget);
+    const { before, after } = pair;
+    if (!before) return { after: { ...after!, emphasis: fullSpan(after!) } };
+    if (!after) return { before: { ...before, emphasis: fullSpan(before) } };
+
+    const cost = before.text.length + after.text.length;
+    if (previous && cost <= budget.maxComparisonTokens - budget.consumedTokens && remainingTime(budget) > 0
+      && sameComparison(previous, before.text, after.text, mapping ??= new Uint8Array(256)) && spendTokens(budget, cost)) {
+      return { before: { ...before, emphasis: previous.before.emphasis }, after: { ...after, emphasis: previous.after.emphasis } };
+    }
+
+    const emphasized = graphemeEmphasis(before, after, budget);
+    previous = emphasized.coarse || before.text === after.text ? undefined : emphasized;
     coarse ||= emphasized.coarse;
     return { before: emphasized.before, after: emphasized.after };
   });

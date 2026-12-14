@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { RequestView, ResultView } from "../../src/presentation.ts";
 import { buildDiffPresentation, renderDiffPresentation } from "../../src/diff/index.ts";
 import type { DiffCell, DiffSection, DiffViewUnit } from "../../src/diff/index.ts";
+
+// Keep a scheduling pause from selecting coarse alignment in exact comparison tests.
+function freezeComparisonTime(t: TestContext) {
+  t.mock.method(performance, "now", () => 0);
+  t.mock.method(Date, "now", () => 0);
+}
 
 function replacement(path: string, oldText: string, newText: string): RequestView {
   return { kind: "change.replacements", requestedEdits: [{ path, oldText, newText }] };
@@ -49,6 +55,19 @@ function asResult(...parts: ResultView["parts"][number][]): ResultView {
   assert.ok(parts.length > 0);
   return { parts: parts as [ResultView["parts"][number], ...ResultView["parts"][number][]] };
 }
+
+test("ordinary results retain context in order and still validate comparison options", () => {
+  const request: RequestView = { kind: "uninterpreted" };
+  const result: ResultView = { parts: [
+    { kind: "source", source: { text: "file contents", firstLine1: 12 } },
+    { kind: "text", text: "output continues" },
+    { kind: "coverage", reason: "truncated" },
+  ] };
+  const plan = buildDiffPresentation(request, result);
+  assert.deepEqual(plan, { units: [], applicationReports: [], context: result.parts });
+  assert.deepEqual(buildDiffPresentation(request, undefined), { units: [], applicationReports: [], context: [] });
+  assert.throws(() => buildDiffPresentation(request, result, { timeoutMs: -1 }), RangeError);
+});
 
 test("unified decoding preserves file targets, supplied line numbers, anchors, and no-newline markers", () => {
   const request: RequestView = {
@@ -412,7 +431,8 @@ test("same-path operations stay separate ordered sections", () => {
   assert.deepEqual(anchors, ["first", "second"]);
 });
 
-test("old/new comparison reconstructs mixed EOL and final-newline states exactly", () => {
+test("old/new comparison reconstructs mixed EOL and final-newline states exactly", t => {
+  freezeComparisonTime(t);
   const before = "alpha\r\nbeta\rgamma\nlast";
   const after = "alpha\nbeta\rgamma\nlast\n";
   const unit = onlyUnit(buildDiffPresentation(replacement("eol.txt", before, after), undefined).units);
@@ -432,7 +452,8 @@ test("identical supplied pairs remain empty even when refinement is disabled", (
   assert.deepEqual(presentation.units, []);
 });
 
-test("combining accents, modifiers, and ZWJ sequences receive grapheme-safe UTF-16 spans", () => {
+test("combining accents, modifiers, and ZWJ sequences receive grapheme-safe UTF-16 spans", t => {
+  freezeComparisonTime(t);
   const cases = [
     { before: "ex", after: "e\u0300x", old: [0, 1], next: [0, 2] },
     { before: "👍", after: "👍🏽", old: [0, 2], next: [0, 4] },

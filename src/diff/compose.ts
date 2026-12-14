@@ -365,6 +365,8 @@ function retainedContext(result: ResultView | undefined, consumedReports: Readon
   return context;
 }
 
+const empty: readonly never[] = Object.freeze([]);
+
 /**
  * Compile supplied change material into one source-selected, provenance-preserving plan.
  * This function compares only admitted request strings and the supplied result snapshot; it performs no execution or I/O.
@@ -376,7 +378,12 @@ export function buildDiffPresentation(
 ): DiffPresentation {
   const budget = createComparisonBudget(options);
   const requested = requestedChangeSource(request, budget, options.prepared);
-  const candidates = [...requestCandidates(request, requested), ...resultCandidates(result)];
+  const fromRequest = requestCandidates(request, requested);
+  if (!fromRequest.length && !result?.parts.some(part => part.kind === "diff" || part.kind === "changes")) {
+    return { units: empty, applicationReports: empty, context: result?.parts ?? empty };
+  }
+
+  const candidates = [...fromRequest, ...resultCandidates(result)];
   const { reports, consumedParts } = collectApplicationReports(result);
   const units = chooseUnits(candidates, budget);
   const inline = result?.parts.filter((part): part is Extract<ResultPart, { kind: "diff" }> => part.kind === "diff" && part.placement === "inline") ?? [];
