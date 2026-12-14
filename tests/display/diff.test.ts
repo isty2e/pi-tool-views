@@ -19,7 +19,7 @@ const theme = {
 } as unknown as Theme;
 
 function plan(before: string, after: string): DiffPresentation {
-  return buildDiffPresentation({ kind: "change.replacements", requestedEdits: [{ path: "module.ts", oldText: before, newText: after }] }, undefined);
+  return buildDiffPresentation({ kind: "change.replacements", requestedEdits: [{ path: "module.ts", oldText: before, newText: after }] }, undefined, { timeoutMs: 500 });
 }
 
 async function terminalRows(lines: readonly string[], width: number) {
@@ -145,7 +145,7 @@ test("gutter tint does not enable whole-row tint, and numbering can be hidden", 
 
 test("changed gutters are softer than unchanged span emphasis in both layouts and row-background modes", async () => {
   const presentation = buildDiffPresentation({ kind: "change.patch", format: "unified", text:
-    '--- a/module.ts\n+++ b/module.ts\n@@ -16 +18 @@\n-const value = 11111;\n+const value = 22222;\n' }, undefined);
+    '--- a/module.ts\n+++ b/module.ts\n@@ -16 +18 @@\n-const value = 11111;\n+const value = 22222;\n' }, undefined, { timeoutMs: 500 });
   const distance = (left: number, right: number) => [16, 8, 0]
     .reduce((sum, shift) => sum + Math.abs(((left >> shift) & 255) - ((right >> shift) & 255)), 0);
   for (const light of [false, true]) {

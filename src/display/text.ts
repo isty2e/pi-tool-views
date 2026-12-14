@@ -1,7 +1,9 @@
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import type { Json, ReportedLocation, ScopedApplicationReport, SourceText } from "../presentation.ts";
+import type { Json, ReportedLocation, ResultPart, ScopedApplicationReport, SourceText } from "../presentation.ts";
+import type { Settings } from "../settings/model.ts";
 import { locationLabel } from "../location-label.ts";
 import { terminalControls } from "./terminal-controls.ts";
 
@@ -94,8 +96,50 @@ export function safeText(text: string, keepColor = true): string {
   return parts.join("").replace(/\x1b(?!\[[\d;:]*m)/g, "");
 }
 
-export function wrap(text: string, width: number): string[] {
-  return wrapTextWithAnsi(safeText(text), Math.max(1, width));
+function headRows(count: number, mode: Settings["shellWindow"]): number {
+  return mode === "head" ? count : mode === "tail" ? 0 : Math.ceil(count / 2);
+}
+
+/** Keep the requested window plus a possible separator at each join. */
+export class PreviewEdges {
+  readonly head: number;
+  readonly tail: number;
+  skipped = 0;
+
+  constructor(limit: number, mode: Settings["shellWindow"]) {
+    const split = headRows(limit, mode);
+    this.head = split + 1;
+    this.tail = limit - split + 1;
+  }
+
+  countOnly(index: number, length: number, rows: number): boolean {
+    if (index < this.head || index >= length - this.tail) return false;
+    this.skipped += rows;
+    return true;
+  }
+}
+
+export function wrap(text: string, width: number, preview?: PreviewEdges): string[] {
+  const safe = safeText(text);
+  const available = Math.max(1, width);
+  // Only plain lines are independent: ANSI state can span literal newlines.
+  if (!preview || !safe.includes("\n") || safe.includes("\x1b")) return wrapTextWithAnsi(safe, available);
+
+  const input = safe.split("\n");
+  const lines: string[] = [];
+  for (let index = 0; index < input.length; index++) {
+    const line = input[index]!;
+    // With tabs expanded, even wide text takes at most two cells per UTF-16 unit.
+    const fits = line.length * 2 <= available || (singleCellLineWidth(line) ?? visibleWidth(line)) <= available;
+    const wrapped = fits ? undefined : wrapTextWithAnsi(line, available);
+    if (preview.countOnly(index, input.length, wrapped?.length ?? 1)) continue;
+    if (wrapped) {
+      for (const row of wrapped) lines.push(row);
+    } else {
+      lines.push(line);
+    }
+  }
+  return lines;
 }
 
 /** Hang continuations under a renderer-owned prefix; fall back if that layout cannot fit. */
@@ -127,44 +171,192 @@ export function compactTarget(text: string, width: number, home = ""): string {
 
 export function sourceLines(source: SourceText, path: string | undefined, width: number,
   numbered: boolean, theme: Theme, minimumLabelWidth = 0): string[] {
+  return layoutSource(prepareSource(source, path, numbered, theme, minimumLabelWidth), width, theme);
+}
+
+export interface PreparedSource {
+  readonly lines: readonly string[];
+  readonly columns: readonly number[];
+  readonly numbering: {
+    readonly start: number;
+    readonly identifiers: readonly string[] | undefined;
+    readonly prefixes: string[];
+  } | undefined;
+  readonly prefix: string;
+  readonly gutter: number;
+  readonly minimumWidth: number;
+  readonly fallback: boolean;
+}
+
+export function prepareSource(source: SourceText, path: string | undefined, numbered: boolean, theme: Theme,
+  minimumLabelWidth = 0): PreparedSource {
   const raw = safeText(source.text, false);
   const language = source.language ?? (path ? getLanguageFromPath(path) : undefined);
   let highlighted: string[];
+  let fallback = false;
   try { highlighted = language ? highlightCode(raw, language) : raw.split("\n"); }
-  catch { highlighted = raw.split("\n"); }
-  const start = typeof source.firstLine1 === "number" && Number.isSafeInteger(source.firstLine1) && source.firstLine1 > 0
-    ? source.firstLine1 : undefined;
-  const identifiers = source.lineIdentifiers?.length === highlighted.length ? source.lineIdentifiers : undefined;
-  const labels = numbered && start !== undefined ? highlighted.map((_, index) => locationLabel(start + index, identifiers?.[index])) : [];
-  const digits = labels.reduce((max, label) => Math.max(max, visibleWidth(label)), labels.length ? minimumLabelWidth : 0);
-  const gutter = digits ? digits + 1 : 0;
-  const contentWidth = Math.max(1, width <= gutter ? width : width - gutter);
+  catch { highlighted = raw.split("\n"); fallback = true; }
 
-  return highlighted.flatMap((line, index) => {
-    const columns = singleCellLineWidth(line);
-    const rows = columns !== undefined && columns <= contentWidth ? [line] : wrapTextWithAnsi(line, contentWidth);
-    if (width <= gutter) return rows.map(isolateStyles);
-
-    return rows.map((row, continuation) => {
-      const label = labels[index] ?? "";
-      const prefix = digits ? continuation === 0 ? `${" ".repeat(Math.max(0, digits - visibleWidth(label)))}${label} ` : " ".repeat(gutter) : "";
-      return isolateStyles(theme.fg("dim", prefix)) + isolateStyles(row);
-    });
-  });
+  return measureSource(source, numbered, theme, minimumLabelWidth, highlighted, fallback);
 }
 
+function measureSource(source: SourceText, numbered: boolean, theme: Theme, minimumLabelWidth: number,
+  highlighted: readonly string[], fallback: boolean): PreparedSource {
+  const start = source.firstLine1;
+  const numbering: PreparedSource["numbering"] = numbered && typeof start === "number" && Number.isSafeInteger(start) && start > 0
+    ? { start, prefixes: [], identifiers: source.lineIdentifiers?.length === highlighted.length ? source.lineIdentifiers.slice() : undefined }
+    : undefined;
+  let digits = 0;
+  if (numbering) {
+    digits = Math.max(minimumLabelWidth, String(numbering.start + (highlighted.length - 1)).length);
+    numbering.identifiers?.forEach((id, index) => {
+      digits = Math.max(digits, visibleWidth(locationLabel(numbering.start + index, id)));
+    });
+  }
+  const gutter = digits ? digits + 1 : 0;
+  const prefix = gutter ? "" : isolateStyles(theme.fg("dim", ""));
+
+  let minimumWidth = gutter + 1;
+  const columns = highlighted.map(text => {
+    const width = singleCellLineWidth(text) ?? visibleWidth(text);
+    minimumWidth = Math.max(minimumWidth, gutter + width);
+    return width;
+  });
+  return { lines: highlighted, columns, numbering, gutter, prefix, minimumWidth, fallback };
+}
+
+type SourcePart = Extract<ResultPart, { kind: "source" }>;
+
+interface HiddenLines {
+  readonly head: number;
+  readonly tail: number;
+  readonly count: number;
+  readonly maxColumns: number;
+  readonly packed: Uint8Array | undefined;
+}
+
+export interface ResultSource {
+  readonly part: SourcePart;
+  readonly paint: PreparedSource;
+  readonly hidden?: HiddenLines;
+}
+
+function sourceWidth(width: number, gutter: number): number {
+  return Math.max(1, width > gutter ? width - gutter : width);
+}
+
+function retainSource(part: SourcePart, paint: PreparedSource, width: number, preview?: PreviewEdges): ResultSource {
+  if (!preview || paint.fallback) return { part, paint };
+  const { head, tail } = preview;
+  const end = paint.lines.length - tail;
+  if (head >= end) return { part, paint };
+
+  const available = sourceWidth(width, paint.gutter);
+  let maxColumns = 0, characters = 0, styled = false;
+  for (let i = head; i < end; i++) {
+    maxColumns = Math.max(maxColumns, paint.columns[i]!);
+    if (maxColumns > available) return { part, paint };
+    const line = paint.lines[i]!;
+    characters += line.length;
+    styled ||= line.includes("\x1b");
+  }
+
+  let packed: Uint8Array | undefined;
+  if (styled) {
+    try {
+      // Preserve exact JS strings, including lone surrogates. Do not pin a zlib slab per card.
+      const buffer = deflateRawSync(JSON.stringify(paint.lines.slice(head, end)), { level: 1 });
+      if (buffer.byteLength >= characters) return { part, paint };
+      packed = new Uint8Array(buffer);
+    } catch { return { part, paint }; }
+  }
+
+  const ends = <T>(items: readonly T[]) => items.slice(0, head).concat(items.slice(end));
+  // Substrings can keep the entire highlighted block alive. Repack only the retained lines.
+  const lines = ends(paint.lines).join("\n").split("\n");
+  const numbers = paint.numbering;
+  const numbering = numbers && { ...numbers, identifiers: numbers.identifiers && ends(numbers.identifiers) };
+  return { part, paint: { ...paint, lines, columns: ends(paint.columns), numbering },
+    hidden: { head, tail, count: end - head, maxColumns, packed } };
+}
+
+function restoreSource(part: SourcePart, paint: PreparedSource, hidden: HiddenLines, numbered: boolean, theme: Theme): PreparedSource {
+  if (!hidden.packed) return prepareSource(part.source, part.path, numbered, theme);
+
+  let middle: string[];
+  try { middle = JSON.parse(inflateRawSync(hidden.packed).toString("utf8")); }
+  catch { return prepareSource(part.source, part.path, numbered, theme); }
+
+  const lines = paint.lines.slice(0, hidden.head).concat(middle, paint.lines.slice(hidden.head));
+  return measureSource(part.source, numbered, theme, 0, lines, false);
+}
+
+export function layoutResultSource(part: SourcePart, width: number, numbered: boolean, theme: Theme,
+  preview: PreviewEdges | undefined, previous?: ResultSource): { lines: string[]; retained: ResultSource | undefined } {
+  let source = previous?.part === part ? previous : undefined;
+  if (!source) {
+    const paint = prepareSource(part.source, part.path, numbered, theme);
+    source = retainSource(part, paint, width, preview);
+  } else if (source.hidden) {
+    const { head, tail, maxColumns } = source.hidden;
+    if (!preview || preview.head > head || preview.tail > tail || sourceWidth(width, source.paint.gutter) < maxColumns) {
+      // Promote once. Collapsing the same result must not restart the highlighter.
+      source = { part, paint: restoreSource(part, source.paint, source.hidden, numbered, theme) };
+    }
+  }
+
+  if (preview && source.hidden) preview.skipped += source.hidden.count;
+  const lines = layoutMeasured(source.paint, width, theme, preview, source.hidden);
+  return { lines, retained: source.paint.fallback ? undefined : source };
+}
+
+export function layoutSource(source: PreparedSource, width: number, theme: Theme, preview?: PreviewEdges): string[] {
+  return layoutMeasured(source, width, theme, preview);
+}
+
+function layoutMeasured(source: PreparedSource, width: number, theme: Theme, preview?: PreviewEdges, hidden?: HiddenLines): string[] {
+  const showGutter = width > source.gutter;
+  const contentWidth = sourceWidth(width, source.gutter);
+  const continuation = showGutter && width < source.minimumWidth ? isolateStyles(theme.fg("dim", " ".repeat(source.gutter))) : "";
+  const lines: string[] = [];
+
+  for (let index = 0; index < source.lines.length; index++) {
+    const line = source.lines[index]!;
+    const rows = source.columns[index]! > contentWidth ? wrapTextWithAnsi(line, contentWidth) : undefined;
+    if (preview?.countOnly(index, source.lines.length, rows?.length ?? 1)) continue;
+
+    let prefix = showGutter ? source.prefix : "";
+    if (showGutter && source.numbering) {
+      const { start, identifiers, prefixes } = source.numbering;
+      if (prefixes[index] === undefined) {
+        const original = hidden && index >= hidden.head ? index + hidden.count : index;
+        const label = locationLabel(start + original, identifiers?.[index]);
+        const padding = " ".repeat(source.gutter - 1 - visibleWidth(label));
+        prefixes[index] = isolateStyles(theme.fg("dim", padding + label + " "));
+      }
+      prefix = prefixes[index]!;
+    }
+    if (!rows) {
+      lines.push(prefix + isolateStyles(line));
+      continue;
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const lead = i === 0 ? prefix : continuation;
+      lines.push(lead + isolateStyles(rows[i]!));
+    }
+  }
+  return lines;
+}
 
 export interface ClippedRows { readonly lines: readonly string[]; readonly omitted: number }
 
-export function clipRows(lines: readonly string[], budget: number | null, mode: "head" | "tail" | "head-tail"): ClippedRows {
-  if (budget === null || lines.length <= budget) return { lines, omitted: 0 };
-  if (budget <= 0) return { lines: [], omitted: lines.length };
+export function clipRows(lines: readonly string[], budget: number | null, mode: Settings["shellWindow"], total = lines.length): ClippedRows {
+  if (budget === null || total <= budget) return { lines, omitted: 0 };
+  if (budget <= 0) return { lines: [], omitted: total };
   const kept = Math.max(0, budget - 1);
-  const omitted = lines.length - kept;
+  const omitted = total - kept;
   const marker = `… ${omitted} rows hidden by preview`;
-  if (mode === "head") return { lines: [...lines.slice(0, kept), marker], omitted };
-  if (mode === "tail") return { lines: [marker, ...lines.slice(lines.length - kept)], omitted };
-  const head = Math.ceil(kept / 2);
+  const head = headRows(kept, mode);
   const tail = kept - head;
   return { lines: [...lines.slice(0, head), marker, ...(tail ? lines.slice(-tail) : [])], omitted };
 }

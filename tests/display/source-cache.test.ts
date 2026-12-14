@@ -1,25 +1,145 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import { initTheme, type Theme } from "@earendil-works/pi-coding-agent";
 import { SourcePaintCache } from "../../src/display/source-cache.ts";
+import { clipRows, layoutResultSource, layoutSource, prepareSource, PreviewEdges, type ResultSource, sourceLines } from "../../src/display/text.ts";
 
-test("source painting reuses values across object revisions and retains one entry per role", () => {
+const theme = { fg: (_role: string, text: string) => `\x1b[90m${text}\x1b[39m` } as Theme;
+
+test("a result painted before the SDK theme loads is retried instead of cached", () => {
+  const part = { kind: "source", source: { text: "line\n".repeat(32), language: "unknown-language" } } as const;
+  const draw = () => layoutResultSource(part, 80, false, theme, new PreviewEdges(4, "head"));
+  const fallback = draw();
+  assert.equal(fallback.retained, undefined);
+  assert.equal(fallback.lines.length, 6);
+
+  initTheme("dark", false);
+  const ready = draw();
+  assert.ok(ready.retained);
+  assert.notDeepEqual(ready.lines, fallback.lines);
+});
+
+test("result previews agree with full styled output across the gutter, both joins and every window", () => {
+  initTheme("dark", false);
+  const texts = ["", "\n", "x\ny\n", "/* start\n" + "comment\n".repeat(20) + "end */\nconst last = 42;",
+    ["\t한글 e\u0301 👩‍💻".repeat(9), ...Array(22).fill("x"), "wide ".repeat(11)].join("\n"),
+    ["first", ...Array(12).fill("two words that wrap"), "", "last"].join("\n")];
+  for (const text of texts) {
+    const ids = text.split("\n").map((_, i) => i === 7 ? "wide-label" : String(i));
+    const part = { kind: "source", path: "file.ts", source: { text, firstLine1: 94, lineIdentifiers: ids } } as const;
+    for (const numbered of [true, false]) {
+      const paint = prepareSource(part.source, part.path, numbered, theme);
+      assert.equal(paint.fallback, false);
+      for (const width of new Set([1, Math.max(1, paint.gutter), paint.gutter + 1, paint.gutter + 8, 120])) {
+        const full = layoutSource(paint, width, theme);
+        for (const mode of ["head", "tail", "head-tail"] as const) {
+          for (const limit of [0, 1, 2, 5, ids.length - 1, ids.length, ids.length + 1]) {
+            const edges = new PreviewEdges(limit, mode);
+            const { lines } = layoutResultSource(part, width, numbered, theme, edges);
+            assert.equal(lines.length + edges.skipped, full.length);
+            assert.deepEqual(clipRows(lines, limit, mode, full.length), clipRows(full, limit, mode));
+          }
+        }
+      }
+    }
+  }
+});
+
+test("result reflow reuses the ends until a miss and the full preparation thereafter", () => {
+  initTheme("dark", false);
+  const text = ["a very long first line".repeat(10), ...Array(126).fill("abcde"), "tail"].join("\n");
+  const raw = { text, firstLine1: 1 };
+  const gutter = prepareSource(raw, undefined, true, theme).gutter;
+  for (const miss of ["narrow", "limit", "window", "full"] as const) {
+    let reads = 0;
+    const part = { kind: "source", source: { firstLine1: 1, get text() { reads++; return text; } } } as const;
+    let cached: ResultSource | undefined;
+    function draw(width: number, limit: number | null, mode: "head" | "tail" | "head-tail" = "head-tail") {
+      const edges = limit === null ? undefined : new PreviewEdges(limit, mode);
+      const result = layoutResultSource(part, width, true, theme, edges, cached);
+      const full = sourceLines(raw, undefined, width, true, theme);
+      assert.deepEqual(clipRows(result.lines, limit, mode, result.lines.length + (edges?.skipped ?? 0)), clipRows(full, limit, mode));
+      cached = result.retained;
+      return cached!;
+    }
+
+    const initial = draw(120, 12);
+    assert.equal(initial.paint.lines.length, 14);
+    assert.equal(draw(gutter + 5, 7), initial);
+    assert.equal(draw(18, 5, "tail"), initial);
+    assert.equal(reads, 1);
+
+    if (miss === "narrow") draw(gutter + 4, 12);
+    if (miss === "limit") draw(120, 13);
+    if (miss === "window") draw(120, 12, "head");
+    if (miss === "full") draw(120, null);
+    assert.equal(reads, 2);
+    draw(110, 3);
+    draw(7, null);
+    draw(80, 12);
+    assert.equal(reads, 2);
+  }
+});
+
+test("promoting a styled preview restores the entire multiline highlight without re-reading the source", () => {
+  initTheme("dark", false);
+  const text = ["/*", "한글 👩‍💻", "", "\ud800", "*/", ...Array.from({ length: 120 }, (_, i) => `const n${i} = ${i};`), ""].join("\n");
+  const raw = { text, firstLine1: 97, lineIdentifiers: text.split("\n").map((_, i) => i === 50 ? "long-label" : String(i)) };
+  const expected = prepareSource(raw, "file.ts", true, theme);
+  let reads = 0;
+  const part = { kind: "source", path: "file.ts", source: { ...raw, get text() { reads++; return text; } } } as const;
+  for (const narrowFirst of [true, false]) {
+    const edges = new PreviewEdges(2, "head-tail");
+    const { retained, lines } = layoutResultSource(part, 120, true, theme, edges);
+    assert.ok(retained);
+    assert.equal(retained.paint.lines.length, 4);
+    assert.deepEqual(clipRows(lines, 2, "head-tail", lines.length + edges.skipped),
+      clipRows(layoutSource(expected, 120, theme), 2, "head-tail"));
+
+    let current = retained;
+    if (narrowFirst) {
+      const narrow = new PreviewEdges(2, "tail");
+      const width = expected.gutter + 5;
+      const result = layoutResultSource(part, width, true, theme, narrow, current);
+      assert.deepEqual(clipRows(result.lines, 2, "tail", result.lines.length + narrow.skipped),
+        clipRows(layoutSource(expected, width, theme), 2, "tail"));
+      current = result.retained!;
+    }
+    const expanded = layoutResultSource(part, 60, true, theme, undefined, current);
+    assert.deepEqual(expanded.lines, layoutSource(expected, 60, theme));
+    assert.equal(reads, narrowFirst ? 1 : 2);
+  }
+});
+
+test("source reflow matches fresh output across wrapping and line-number thresholds", () => {
   const theme = { fg: (_role: string, value: string) => value } as Theme;
-  let paints = 0;
-  const cache = new SourcePaintCache((source, path, width, numbers) => {
-    paints++;
-    return [JSON.stringify([source, path, width, numbers])];
-  });
+  const source = { text: "한글\ne\u0301\t", firstLine1: 9 };
+  const cache = new SourcePaintCache();
+  const paint = (width: number) => cache.paint("source", source, undefined, width, true, theme);
+  const wide = paint(80);
+  assert.strictEqual(paint(8), wide, "three gutter cells and five content cells");
+  for (const width of [7, 5, 3, 2, 4, 8, 40]) {
+    assert.deepEqual(paint(width), sourceLines(source, undefined, width, true, theme));
+  }
+
+  const empty = { text: "", firstLine1: 10 };
+  cache.paint("source", empty, undefined, 3, true, theme);
+  assert.deepEqual(cache.paint("source", empty, undefined, 4, true, theme), sourceLines(empty, undefined, 4, true, theme));
+});
+
+test("source and arguments reuse separate preparations across wrapping, but not changed inputs", t => {
+  initTheme("light", false);
+  const theme = { fg: (_role: string, value: string) => value } as Theme;
+  const prepare = t.mock.fn(prepareSource);
+  const cache = new SourcePaintCache(prepare);
   const source = { text: "const value = 1;", language: "javascript", firstLine1: 1 };
   const initial = cache.paint("source", source, "a.js", 80, true, theme);
   assert.equal(cache.paint("source", { ...source }, "a.js", 80, true, theme), initial);
-  assert.equal(paints, 1);
   const args = cache.paint("arguments", source, undefined, 80, false, theme);
-  cache.paint("source", source, "a.js", 40, true, theme);
+  assert.ok(cache.paint("source", source, "a.js", 8, true, theme).length > initial.length);
   assert.equal(cache.paint("arguments", { ...source }, undefined, 80, false, theme), args);
-  assert.equal(paints, 3);
-  cache.paint("source", source, "a.js", 80, true, theme);
-  assert.equal(paints, 4, "the earlier source width must not remain as another retained entry");
+  assert.deepEqual(cache.paint("source", source, "a.js", 80, true, theme), initial);
+  assert.equal(prepare.mock.callCount(), 2);
 
   source.text = "const value = 2;";
   cache.paint("source", source, "a.js", 80, true, theme);
@@ -29,46 +149,52 @@ test("source painting reuses values across object revisions and retains one entr
   cache.paint("source", source, "a.js", 80, true, theme);
   cache.paint("source", source, "b.ts", 80, true, theme);
   cache.paint("source", source, "b.ts", 80, false, theme);
-  assert.equal(paints, 9);
+  assert.equal(prepare.mock.callCount(), 7);
   cache.clear();
   cache.paint("source", source, "b.ts", 80, false, theme);
   cache.paint("arguments", source, undefined, 80, false, theme);
-  assert.equal(paints, 11);
+  assert.equal(prepare.mock.callCount(), 9);
 });
 
-test("effective palette, color mode and gutter changes invalidate a stable theme facade", () => {
+test("effective palette, color mode and gutter changes invalidate a stable theme facade", t => {
   let colors: Readonly<{ revision: number }> = Object.freeze({ revision: 1 });
   let mode: ReturnType<Theme["getColorMode"]> = "truecolor";
   let gutter = "dim:";
   const theme = { get colors() { return colors; }, getColorMode: () => mode,
     fg: (_role: string, value: string) => gutter + value } as unknown as Theme;
-  let paints = 0;
-  const cache = new SourcePaintCache(() => [`paint ${++paints}`]);
+  const prepare = t.mock.fn(prepareSource);
+  const cache = new SourcePaintCache(prepare);
   const source = { text: "source" };
   const draw = () => cache.paint("source", source, undefined, 80, true, theme);
   draw(); draw();
-  assert.equal(paints, 1);
+  assert.equal(prepare.mock.callCount(), 1);
   colors = Object.freeze({ revision: 2 });
   draw();
   mode = "256color";
   draw();
   gutter = "new dim:";
   draw();
-  assert.equal(paints, 4);
+  assert.equal(prepare.mock.callCount(), 4);
   assert.equal(cache.observeTheme(theme), false);
 });
 
 test("failed paints do not publish entries and unreadable theme metadata disables reuse only", () => {
   const theme = { fg: (_role: string, value: string) => value } as Theme;
   let attempts = 0;
-  const cache = new SourcePaintCache(() => { if (++attempts === 1) throw new Error("paint failed"); return ["complete"]; });
+  const cache = new SourcePaintCache((source, path, numbered, theme) => {
+    if (++attempts === 1) throw new Error("paint failed");
+    const prepared = prepareSource(source, path, numbered, theme);
+    return { ...prepared, fallback: attempts === 2 };
+  });
   const draw = () => cache.paint("source", { text: "source" }, undefined, 80, true, theme);
   assert.throws(draw, Error);
-  assert.deepEqual(draw(), ["complete"]);
+  const expected = sourceLines({ text: "source" }, undefined, 80, true, theme);
+  assert.deepEqual(draw(), expected);
+  assert.deepEqual(draw(), expected);
   draw();
-  assert.equal(attempts, 2);
+  assert.equal(attempts, 3, "retry a plain fallback, then reuse the successful preparation");
   const opaque = { get colors() { throw new Error("unavailable metadata"); }, fg: theme.fg } as unknown as Theme;
   cache.paint("source", { text: "source" }, undefined, 80, true, opaque);
   cache.paint("source", { text: "source" }, undefined, 80, true, opaque);
-  assert.equal(attempts, 4);
+  assert.equal(attempts, 5);
 });
