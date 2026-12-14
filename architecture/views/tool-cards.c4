@@ -1,0 +1,198 @@
+views {
+  view index of toolViews {
+    title 'Standalone rendering and inspection'
+    include pi, toolViews.*
+    exclude toolViews.parts
+    autoLayout LeftRight
+  }
+
+  view composition {
+    title 'Optional layout through the host or the parts API'
+    include consumer, pi, toolViews.runtime, toolViews.parts, toolViews.row
+    autoLayout LeftRight
+  }
+
+  dynamic view restoredCard {
+    variant sequence
+    title 'A restored card is prepared on its first read'
+    pi -> toolViews.runtime 'Mount the call and result before session start'
+    pi -> toolViews.runtime 'Start the first session for this runtime'
+    toolViews.runtime -> toolViews.continuity 'Apply any delivery conflicts from reload'
+    toolViews.runtime -> toolViews.source 'Index the selected branch once for all early mounts'
+    toolViews.runtime -> toolViews.continuity 'Identify the saved slot'
+    toolViews.runtime -> toolViews.preparations 'Capture the input and saved result'
+    toolViews.runtime -> toolViews.attribution 'Select the permitted facts'
+    toolViews.runtime -> toolViews.row 'Publish without computing the diff'
+    pi -> toolViews.runtime 'Append an unrelated result'
+    toolViews.runtime -> toolViews.source 'Identify affected calls and children'
+    pi -> toolViews.row 'Read the restored card for the first time'
+    toolViews.row -> toolViews.preparations 'Use the current publication'
+    toolViews.preparations -> toolViews.presentation 'Project and plan the diff'
+    toolViews.presentation -> toolViews.comparison 'Align lines and refine the selected change'
+  }
+
+  dynamic view disputedDelivery {
+    variant sequence
+    title 'A nested execution contests a direct route without mounting a child card'
+    pi -> toolViews.runtime 'Start a child with the ID of a waiting direct call'
+    toolViews.runtime -> toolViews.source 'Refresh the assistant window'
+    toolViews.runtime -> toolViews.continuity 'Record the overlap on the raw delivery ID'
+    toolViews.continuity -> toolViews.source 'Check the waiting direct slot'
+    toolViews.runtime -> toolViews.attribution 'Recheck the direct placement on the disputed route'
+    toolViews.runtime -> toolViews.row 'Keep the confirmed direct request'
+    pi -> toolViews.runtime 'Send the nested result to the direct renderer'
+    toolViews.runtime -> toolViews.attribution 'Reject the misrouted body, status and time'
+    pi -> toolViews.runtime 'Report turn end without another callback'
+    toolViews.runtime -> toolViews.source 'Find the unique direct result in its assistant window'
+    toolViews.runtime -> toolViews.continuity 'Pin the result and settle the write'
+    toolViews.runtime -> toolViews.attribution 'Select the stored result independently of the route'
+    toolViews.runtime -> toolViews.row 'Publish the direct result without borrowing callback timing'
+  }
+
+  dynamic view correctedBeforeMount {
+    variant sequence
+    title 'A handler removes a child from an incomplete list before its card mounts'
+    pi -> toolViews.runtime 'Report a child read of a.ts with no card mounted'
+    toolViews.runtime -> toolViews.continuity 'Link the live child to its root'
+    pi -> toolViews.runtime 'Announce the first parent result with an unfinished child'
+    toolViews.runtime -> toolViews.continuity 'Freeze the initial list before message_end handlers run'
+    pi -> toolViews.runtime 'End the turn after a handler removes the child before append'
+    toolViews.runtime -> toolViews.source 'Read the saved list, still marked incomplete'
+    toolViews.runtime -> toolViews.continuity 'Reconcile the announced write'
+    toolViews.continuity -> toolViews.source 'Check the appended entry and its parent slot'
+    toolViews.runtime <- toolViews.continuity 'Confirm the removal and restrict this pin'
+    pi -> toolViews.runtime 'Leave the branch'
+    toolViews.runtime -> toolViews.source 'Verify departure of the pin'
+    toolViews.runtime -> toolViews.continuity 'Drop positive permissions and keep the restriction dormant'
+    pi -> toolViews.runtime 'Return to the same branch in this session'
+    toolViews.runtime -> toolViews.source 'Verify the same pin with no matching child'
+    toolViews.runtime -> toolViews.continuity 'Restore the restriction before any card mounts'
+    consumer -> pi 'Mount the first child card through the host renderer'
+    pi -> toolViews.runtime 'Supply the old arguments and a copy of the result'
+    toolViews.runtime <- toolViews.continuity 'Report the removal for this pin even though the child is absent'
+    toolViews.runtime -> toolViews.attribution 'Check the supplied input and body separately'
+    toolViews.runtime <- toolViews.attribution 'No owner and no independently usable fields'
+    toolViews.runtime -> toolViews.row 'Hide the card and disable its actions'
+  }
+
+  dynamic view lateChildCompletion {
+    variant sequence
+    title 'A late end belongs to the original read, not the corrected request'
+    pi -> toolViews.runtime 'Start a nested read of a.ts'
+    toolViews.runtime -> toolViews.continuity 'Link the attempt to the original request and parent edge'
+    consumer -> pi 'Mount the child through the host renderer'
+    pi -> toolViews.runtime 'Supply the child call'
+    toolViews.runtime -> toolViews.attribution 'Bind the placement to that child'
+    pi -> toolViews.runtime 'Announce the parent result without waiting for the read'
+    toolViews.runtime -> toolViews.continuity 'Keep the unfinished attempt across the write'
+    pi -> toolViews.runtime 'End the turn after a handler corrects the request before append'
+    toolViews.runtime -> toolViews.source 'Find the saved child request b.ts, still unfinished'
+    toolViews.runtime -> toolViews.continuity 'Revoke the previous edition without relabelling the attempt'
+    toolViews.runtime -> toolViews.attribution 'Recheck the same child under the new edition'
+    toolViews.runtime -> toolViews.row 'Publish the corrected request alone'
+    pi -> toolViews.runtime 'Report the end of the read of a.ts'
+    toolViews.runtime -> toolViews.continuity 'Close the original attempt and retain the sample origin'
+    consumer -> pi 'Forward the late result through the host renderer'
+    pi -> toolViews.runtime 'Supply the same content array'
+    toolViews.runtime -> toolViews.attribution 'Compare the sample origin with the corrected request'
+    toolViews.runtime <- toolViews.attribution 'No body, completion or timing from a.ts for b.ts'
+  }
+
+  dynamic view delayedDispatch {
+    variant sequence
+    title 'Pi delivers an earlier result after the next run reuses the ID'
+    pi -> toolViews.runtime 'Start read of old.ts as /1 with an empty parent ID'
+    toolViews.runtime -> toolViews.continuity 'Track the first attempt and pending recipient'
+    pi -> toolViews.runtime 'Report its end before another handler delays forwarding'
+    toolViews.runtime -> toolViews.continuity 'Close the sender but keep the sample origin'
+    pi -> toolViews.runtime 'End the run with the first parent record complete'
+    toolViews.runtime -> toolViews.continuity 'Close the old dispatch interval'
+    pi -> toolViews.runtime 'Start the next run and mount /1 for current.ts'
+    toolViews.runtime -> toolViews.continuity 'Track the new attempt on the same route'
+    pi -> toolViews.runtime 'Forward the delayed result to the new card'
+    toolViews.runtime <- toolViews.continuity 'Identify the first attempt from the content array'
+    toolViews.runtime -> toolViews.attribution 'Reject the earlier result before the first paint'
+    toolViews.runtime -> toolViews.row 'Show only the confirmed request for current.ts'
+    pi -> toolViews.runtime 'Report the current end without a result callback'
+    toolViews.runtime -> toolViews.continuity 'Advance the current attempt to completion'
+    toolViews.runtime -> toolViews.attribution 'Keep the body absent without a matching receipt'
+  }
+
+  dynamic view reloadDelivery {
+    variant sequence
+    title 'An unrecorded child can still finish after a reload'
+    pi -> toolViews.runtime 'Start a child and store the parent without it'
+    toolViews.runtime -> toolViews.continuity 'Keep the outstanding sender even when no placement survives'
+    pi -> toolViews.runtime 'Shut down the extension for reload'
+    toolViews.runtime <- toolViews.continuity 'Return sender counts and sample conflicts, without bodies or grants'
+    pi -> toolViews.runtime 'Start a new instance with the same session manager'
+    toolViews.runtime -> toolViews.continuity 'Consume the handoff once and rebuild from the branch'
+    pi -> toolViews.runtime 'Start a new child on the same route'
+    toolViews.runtime -> toolViews.continuity 'Keep its request but contest delivery from both senders'
+    pi -> toolViews.runtime 'Report one end and forward its body to the new card'
+    toolViews.runtime -> toolViews.attribution 'Reject the unassigned receipt'
+    toolViews.runtime -> toolViews.row 'Show the new request without an outcome or clock'
+    pi -> toolViews.runtime 'Report the remaining end'
+    toolViews.runtime -> toolViews.continuity 'Release the route for the next run without assigning either end'
+  }
+
+  dynamic view callbackBeforeEnd {
+    variant sequence
+    title 'One of two cards receives a new final sample before the execution listener runs'
+    consumer -> pi 'Forward the final result through the host renderer for A only'
+    pi -> toolViews.runtime 'Call the renderer with the same array used for a partial'
+    toolViews.runtime -> toolViews.attribution 'Keep the final observation on A pending confirmation'
+    pi -> toolViews.runtime 'Report the end of the same uncontested attempt with extra metadata'
+    toolViews.runtime -> toolViews.continuity 'Match the sender and advance to the final sample'
+    toolViews.runtime <- toolViews.continuity 'Return terminal progress and comparison evidence'
+    toolViews.runtime -> toolViews.attribution 'Match the sample to the receipt on A'
+    toolViews.runtime <- toolViews.attribution 'Select the final body received by A'
+    toolViews.runtime -> toolViews.attribution 'Recheck B without a final receipt'
+    toolViews.runtime <- toolViews.attribution 'Displace the partial without borrowing a body'
+    toolViews.runtime -> toolViews.row 'Publish both frames before requesting redraw'
+  }
+
+  dynamic view snapshotHandoff {
+    variant sequence
+    title 'One of two placements accepts a snapshot during a shared file read'
+    toolViews.runtime -> toolViews.observations 'Start a shared capture for a live change'
+    consumer -> toolViews.parts 'Admit a snapshot for placement A'
+    toolViews.parts -> toolViews.row 'Check the identity reserved by A'
+    toolViews.row -> toolViews.runtime 'Detach A from Pi delivery, holds and capture'
+    toolViews.parts <- toolViews.row 'Expose only the admitted snapshot for A'
+    toolViews.runtime <- toolViews.observations 'Return matches for this revision and release the files'
+    toolViews.runtime -> toolViews.row 'Check that B still presents the captured request and result'
+    toolViews.runtime -> toolViews.row 'Publish applicable context for B only'
+    consumer -> toolViews.parts 'Withdraw A'
+    toolViews.parts -> toolViews.row 'Hide A and disable its controls, retaining its reserved identity'
+  }
+
+  dynamic view lateFileContext {
+    variant sequence
+    title 'The first placement mounts after matching'
+    pi -> toolViews.runtime 'Settle a live patch without a mounted child'
+    toolViews.runtime -> toolViews.observations 'Locate requested hunks in the observed files'
+    toolViews.runtime <- toolViews.observations 'Keep coordinates and excerpts, release file storage'
+    pi -> toolViews.runtime 'Mount the child and deliver its result'
+    toolViews.runtime -> toolViews.attribution 'Check the delivery against the current invocation'
+    toolViews.runtime -> toolViews.row 'Publish the admitted frame'
+    toolViews.runtime -> toolViews.observations 'Project matches for the same revision onto the displayed hunks'
+    toolViews.runtime -> toolViews.row 'Attach context without another file read'
+  }
+
+  dynamic view resizeSourcePreview {
+    variant sequence
+    title 'Resize a preview, then reveal the entire result'
+    pi -> toolViews.row 'Render a finite preview'
+    toolViews.row -> toolViews.sourceLayout 'Prepare the published source at this width'
+    toolViews.row <- toolViews.sourceLayout 'Return the styled ends and the exact number of hidden rows'
+    pi -> toolViews.row 'Resize so a visible line wraps but the hidden lines still fit'
+    toolViews.row -> toolViews.sourceLayout 'Check the requested ends and the space after line numbers'
+    toolViews.row <- toolViews.sourceLayout 'Rewrap the retained ends and count the middle once'
+    pi <- toolViews.row 'Return the joined result with one omission marker'
+    pi -> toolViews.row 'Request the full result'
+    toolViews.row -> toolViews.sourceLayout 'Restore compressed paint or prepare plain text from this publication'
+    toolViews.row <- toolViews.sourceLayout 'Keep the full preparation for later disclosure and reflow'
+    pi <- toolViews.row 'Return all joined rows'
+  }
+}

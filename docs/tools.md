@@ -1,13 +1,8 @@
 # Tool coverage
 
-Tool Views adds presentation, not tools. Install and configure the tools you want
-to use separately; their execution, authentication and provider setup are unchanged.
-
-Support follows the tool's declared inputs and returned data, not its name or npm
-package. The families below describe the dedicated views. A tool can have a
-specialized title or input view while its result keeps the tool's original
-text, Markdown or JSON. Ambiguous or unrecognized data uses a general view rather
-than guessed fields.
+Tool Views chooses a view from the declared inputs and returned data, not the
+tool name or npm package. A card can have a specialized title or input view
+while its result keeps the tool’s original text, Markdown or JSON.
 
 ## Tool families
 
@@ -28,7 +23,7 @@ and dark themes.
 ## Built-in Pi tools
 
 The native tool interfaces include `read`, `write`, `edit`, `bash`, `grep`, `find`,
-`ls` and Codemode. The native integration targets the Pi 1.4.0 APIs.
+`ls` and Codemode. See [Install](../README.md#install) for Node.js and host requirements.
 
 ## Third-party examples
 
@@ -59,13 +54,8 @@ input/output formats fit the same families.
 
 ## What support does not imply
 
-- Recognizing a request does not promise a specialized decoder for every result
-  format. Web responses, command output, diagnostics and other reports can retain
-  their supplied text/Markdown/JSON, with previews and inspection.
-- A requested patch or rewrite is not proof it was applied. A reported file change
-  takes precedence for that file. [Live file context](#live-file-context) can supply
-  matching line numbers and surrounding rows, but does not establish which edits
-  succeeded or reconstruct missing edits or historical before-images.
+- A requested patch or rewrite is not proof it was applied. A reported file
+  change takes precedence for that file.
 - A successful diagnostics invocation does not mean it found no errors. Tool
   execution status and the findings inside its result remain separate.
 - Continuation, truncation and partial-result notices do not make omitted data
