@@ -29,27 +29,73 @@ export function locationText(location: ReportedLocation): string {
   return `${target}:${location.line + adjustment}${character}${end}${note ? ` (${note})` : ""}`;
 }
 
-export function previewJson(value: Json, limit: number): { readonly text: string; readonly clipped: boolean } {
+const jsonGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function compactJsonString(value: string, columns: number, limit: number): string | undefined {
+  const room = columns - visibleWidth('"…"');
+  if (room < 2 || limit < 5) return undefined;
+
+  // Sample bounded ends and add whole graphemes, measuring them after JSON escaping.
+  const start = Array.from(jsonGraphemes.segment(value.slice(0, limit)), part => part.segment);
+  const end = Array.from(jsonGraphemes.segment(value.slice(-limit)), part => part.segment);
+  let head = "", tail = "";
+  let headWidth = 0, tailWidth = 0;
+  let index = 0;
+  while (headWidth + tailWidth < room) {
+    const fromStart = !head || (tail !== "" && headWidth < tailWidth);
+    const part = fromStart ? start[index++] : end.pop();
+    if (!part) break;
+    const escaped = JSON.stringify(part).slice(1, -1);
+    const width = visibleWidth(escaped);
+    if (headWidth + tailWidth + width > room || head.length + tail.length + escaped.length + 3 > limit) break;
+
+    if (fromStart) {
+      head += escaped;
+      headWidth += width;
+    } else {
+      tail = escaped + tail;
+      tailWidth += width;
+    }
+  }
+  return head && tail ? `"${head}…${tail}"` : undefined;
+}
+
+export function previewJson(value: Json, limit: number, columns?: number): { readonly text: string; readonly clipped: boolean } {
   let text = "";
   let clipped = false;
+  let shortened = false;
+  let available = columns;
   const append = (piece: string) => {
     const remaining = Math.max(0, limit - text.length);
     if (piece.length > remaining) clipped = true;
     text += piece.slice(0, remaining);
+    if (available !== undefined) available -= visibleWidth(piece);
   };
+  const full = () => text.length >= limit || (available !== undefined && available <= 0);
+
   const visit = (item: Json, depth: number): void => {
-    if (text.length >= limit || depth > 128) { clipped = true; return; }
+    if (full() || depth > 128) { clipped = true; return; }
     if (typeof item === "string") {
       const remaining = limit - text.length;
       let prefix = item.slice(0, remaining);
-      if (/[\uD800-\uDBFF]$/.test(prefix)) prefix = prefix.slice(0, -1);
+      if (columns === undefined && /[\uD800-\uDBFF]$/.test(prefix)) prefix = prefix.slice(0, -1);
+      const quoted = JSON.stringify(prefix);
+      const space = available === undefined ? undefined : available - depth; // Leave room for closing brackets.
+      if (space !== undefined && (prefix.length < item.length || quoted.length > remaining || visibleWidth(quoted) > space)) {
+        const compact = compactJsonString(item, space, remaining);
+        if (compact !== undefined) {
+          shortened = true;
+          append(compact);
+          return;
+        }
+      }
       if (prefix.length < item.length) clipped = true;
-      append(JSON.stringify(prefix));
+      append(quoted);
     } else if (item === null || typeof item !== "object") append(JSON.stringify(item));
     else if (Array.isArray(item)) {
       append("[");
       for (let index = 0; index < item.length; index++) {
-        if (text.length >= limit) { clipped = true; break; }
+        if (full()) { clipped = true; break; }
         if (index) append(",");
         visit(item[index]!, depth + 1);
       }
@@ -58,7 +104,7 @@ export function previewJson(value: Json, limit: number): { readonly text: string
       append("{");
       let first = true;
       for (const key of Object.keys(item)) {
-        if (text.length >= limit) { clipped = true; break; }
+        if (full()) { clipped = true; break; }
         if (!first) append(",");
         first = false;
         visit(key, depth + 1);
@@ -69,7 +115,9 @@ export function previewJson(value: Json, limit: number): { readonly text: string
     }
   };
   visit(value, 0);
-  return { text: text + (clipped ? "…" : ""), clipped };
+  const preview = text + (clipped ? "…" : "");
+  const fitted = columns === undefined ? preview : truncateToWidth(preview, columns, "…");
+  return { text: fitted, clipped: clipped || shortened || fitted !== preview };
 }
 
 const nonSingleCell = visibleWidth("│") === 1 ? /[^\x20-\x7e│]/ : /[^\x20-\x7e]/;

@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { initTheme, type Theme, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import { ToolViewRow } from "../../src/display/row.ts";
+import { InspectionMenu } from "../../src/display/inspection.ts";
 import type { LocalChoices, RenderContext, RowServices } from "../../src/display/row.ts";
 import { defaults } from "../../src/settings/model.ts";
 import type { Settings } from "../../src/settings/model.ts";
@@ -187,6 +188,67 @@ test("pure redraw and width changes reuse semantic facts; changed snapshots rebu
   assert.equal(f.counts.projections, before.projections + 1);
 });
 
+test("inspection follows title settings and only adds JSON to general cards", () => {
+  const command = "echo shell-command";
+  const f = fixture({ kind: "shell.launch", command });
+  f.row.parts.admitNested({ identity: "owner/child", arguments: { command, cwd: "/shell-only" }, complete: true });
+  const raw = new ToolViewRow("other", "raw", context(), theme, f.services, undefined);
+  const input = { command: "general-command" };
+  raw.publish({ kind: "ordinary", input, argsComplete: true, executionStarted: true,
+    isPartial: false, isError: false, durationMs: 42,
+    result: { isError: false, content: [{ kind: "text", text: "result-only" }] } }, 0);
+  raw.toggle("argsFull");
+  const menu = new InspectionMenu([f.row, raw], theme, () => {}, () => {}, () => 12);
+  const list = () => menu.render(80).map(stripTerminalSequences).join("\n");
+  const initial = list();
+  assert.match(initial, /Running echo shell-command/);
+  assert.match(initial, /Called other 42ms \{"command":"general-command"\}/);
+  assert.doesNotMatch(initial, /result-only|shell-only/);
+
+  f.setSettings({ commandPreview: false, titleMode: "tool", showDuration: false });
+  const updated = list();
+  assert.match(updated, /some_tool/);
+  assert.doesNotMatch(updated, /shell-command|shell-only|42ms/);
+  assert.match(updated, /other \{"command":"general-command"\}/);
+  assert.ok(raw.callComponent.render(80).some(line => line.includes("Collapse arguments")));
+
+  f.row.parts.withdraw();
+  raw.retire();
+  assert.doesNotMatch(list(), /some_tool|general-command/);
+});
+
+test("inspection keeps both ends of a long JSON string even before later fields", () => {
+  const directory = "/workspaces/frontend-monorepo/packages/home-dashboard/src/display/";
+  const files = ["row.ts", "inspection.ts"];
+  const rows = files.map(file => {
+    const { row } = fixture({ kind: "uninterpreted" });
+    row.parts.admitNested({ identity: "owner/child", arguments: { path: directory + file, offset: 10 }, complete: true });
+    return row;
+  });
+  const menu = new InspectionMenu(rows, theme, () => {}, () => {}, () => 12);
+  const list = menu.render(80).map(stripTerminalSequences);
+  for (const [index, file] of files.entries()) {
+    const line = list[index + 1]!;
+    assert.ok(visibleWidth(line) <= 80);
+    assert.match(line, /"path":"\/workspaces\/.*…/);
+    assert.ok(line.includes(file), line);
+  }
+
+  menu.handleInput("\x1b[B");
+  menu.handleInput("\r");
+  assert.ok(menu.render(140).map(stripTerminalSequences).join("\n").includes(directory + "inspection.ts"));
+});
+
+test("inspection samples the actual string ends with JSON escaping and terminal widths", () => {
+  const { row } = fixture({ kind: "uninterpreted" });
+  const value = '한글"' + "가".repeat(20_000) + "\n완료";
+  row.parts.admitNested({ identity: "owner/child", arguments: { labels: [value] }, complete: true });
+  const menu = new InspectionMenu([row], theme, () => {}, () => {}, () => 12);
+  const line = stripTerminalSequences(menu.render(70)[1]!);
+  assert.ok(visibleWidth(line) <= 70);
+  assert.match(line, /한글\\".*….*\\n완료"/);
+});
+
 test("read-only inspection exposes full data without changing card choices or admitting an incomplete source", () => {
   const f = fixture();
   f.row.parts.admitNested({ identity: "owner/child", arguments: f.args, complete: true,
@@ -205,8 +267,11 @@ test("read-only inspection exposes full data without changing card choices or ad
   row.publish(ordinary, 0);
   assert.ok(row.inspectionLines("arguments", 80).some(line => line.includes("previous argument")));
   assert.ok(row.inspectionLines("source", 80).some(line => line.includes("No source or diff")));
+  row.publish({ ...ordinary, input: null }, 0);
+  assert.match(row.inspectionSummary(80), / null$/);
   row.publish({ ...ordinary, input: undefined, result: { content: [], isError: false } }, 0);
   assert.deepEqual(row.inspectionLines("arguments", 80), ["Arguments are unavailable."]);
+  assert.match(row.inspectionSummary(80), /Arguments unavailable/);
   row.retire();
   assert.deepEqual(row.inspectionLines("arguments", 80), ["This card is no longer active."]);
 });
@@ -252,6 +317,8 @@ test("an owning snapshot preserves explicit null input and does not borrow an ab
   assert.deepEqual(f.row.inspectionLines("arguments", 80).map(stripTerminalSequences), ["null"]);
   assert.deepEqual(f.row.inspectionLines("result", 80), ["No result has been supplied."]);
   f.setSettings({ diffMode: "native" });
+  assert.match(f.row.inspectionSummary(80), /Applying patch/);
+  assert.equal(received, "not called");
   f.row.callComponent.render(80);
   assert.equal(received, null);
 });
