@@ -12,6 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       npm_tag: ${{ steps.metadata.outputs.npm_tag }}
+      artifact_id: ${{ steps.package.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -46,7 +47,14 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
-      - run: npm pack --dry-run --ignore-scripts
+      - run: npm run pack:release
+      - run: node tests/integration/check-package.mjs dist/pi-tool-views.tgz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: package
+        with:
+          name: npm-${{ github.run_attempt }}
+          path: dist/pi-tool-views.tgz
+          if-no-files-found: error
 
   publish:
     needs: check
@@ -55,16 +63,15 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '24'
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.check.outputs.artifact_id }}
       - name: Publish package
         env:
           NPM_DIST_TAG: ${{ needs.check.outputs.npm_tag }}
-        run: npm publish --ignore-scripts --access public --tag "$NPM_DIST_TAG"
+        run: npm publish ./pi-tool-views.tgz --ignore-scripts --access public --tag "$NPM_DIST_TAG"
