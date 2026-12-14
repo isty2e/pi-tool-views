@@ -53,6 +53,26 @@ test("the list asks only visible cards for summaries and fits one terminal line 
   assert.deepEqual(shown, new Set([0, 2]));
 });
 
+test("scroll keys before a redraw use the new detail view and stop at each edge in order", () => {
+  const menu = new InspectionMenu([{
+    name: "read",
+    inspectionSummary: () => "read",
+    inspectionLines: view => view === "result" ? ["first", "second"] : ["short"],
+  }], theme, () => {}, () => {}, () => 6);
+  const left = "\x1b[D", down = "\x1b[B", up = "\x1b[A";
+
+  menu.handleInput("\r");
+  assert.deepEqual(menu.render(80), ["short"]);
+
+  menu.handleInput(left);
+  menu.handleInput(down);
+  assert.deepEqual(menu.render(80), ["second"]);
+
+  menu.handleInput(down);
+  menu.handleInput(up);
+  assert.deepEqual(menu.render(80), ["first"]);
+});
+
 test("small-screen inspection scrolls to the final supplied row and handles an empty runtime", () => {
   const menu = new InspectionMenu([{ name: "output", inspectionSummary: () => "output",
     inspectionLines: () => Array.from({ length: 40 }, (_, index) => `line ${index}`),

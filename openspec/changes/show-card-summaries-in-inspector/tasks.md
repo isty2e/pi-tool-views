@@ -13,3 +13,7 @@
 ## 3. Narrow lists
 
 - [x] 3.1 Shorten overflowing JSON strings in the list, clarify the user docs, and check narrow-screen selection with the packaged inspector.
+
+## 4. Keyboard navigation
+
+- [x] 4.1 Preserve scroll input across detail view switches. Compare key sequences with and without intermediate redraws, including reversals at the scroll limits.
