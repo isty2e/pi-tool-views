@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { keybindings } from "../host/render-context.ts";
 import { createRequire } from "node:module";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
@@ -9,6 +10,7 @@ import type { RequestView, ResultView, SuppliedToolResult } from "../../src/pres
 import { defaults } from "../../src/settings/model.ts";
 import { buildDiffPresentation } from "../../src/diff/index.ts";
 import { renderToolDiff } from "../../src/display/diff.ts";
+import { clipRows, PreviewEdges, wrap } from "../../src/display/text.ts";
 
 const { Terminal } = createRequire(import.meta.url)("@xterm/headless") as typeof import("@xterm/headless");
 
@@ -21,14 +23,14 @@ function fixture(request: RequestView, view: ResultView, resultRows: number | nu
     return `\x1b[${codes[name] ?? 39}m${text}\x1b[39m`;
   }, bg: (_name: string, text: string) => text, bold: (text: string) => `\x1b[1m${text}\x1b[22m` } as Theme;
   const args = { original: "all arguments remain inspectable" };
-  const context: RenderContext = { args, state: {}, toolCallId: "call", cwd: "/fixture", argsComplete: true,
+  const context: RenderContext = { ...keybindings, args, state: {}, toolCallId: "call", cwd: "/fixture", argsComplete: true,
     executionStarted: true, isPartial: false, isError: false, expanded: true, showImages: true, durationMs: 10, outputPad: 1,
     lastComponent: undefined, invalidate() {} };
   const settings = { ...defaults, diffMode: "unified" as const, resultRows };
   const services: RowServices = { settings: () => settings, initialSettings: () => settings,
-    choices: (_key, fallback) => fallback, compile: () => ({ request: () => request, result: () => view }),
+    choices: new Map(), compile: () => ({ request: () => request, result: () => view }),
     compare: buildDiffPresentation, renderDiff, home: "/fixture", now: () => 100 };
-  const row = new ToolViewRow("tool", "call", args, context, theme, services, undefined, "fallback");
+  const row = new ToolViewRow("tool", "call", context, theme, services, undefined);
   row.parts.admitNested({ identity: "owner/call", arguments: args, complete: true,
     result: original });
   return { row, colors, settings, context };
@@ -45,6 +47,20 @@ test("existing row and source-inspection caches follow emphasis changes without 
       assert.ok(row.callComponent.render(100).map(stripTerminalSequences).includes(`emphasis=${gap}`));
       assert.ok(row.inspectionLines("source", 100).map(stripTerminalSequences).includes(`emphasis=${gap}`));
     }
+  } finally { row.retire(); }
+});
+
+test("shell preview keeps the current window and row limit across redraws", () => {
+  const { row, settings } = fixture({ kind: "shell.launch", command: "example" },
+    { parts: [{ kind: "text", text: "first\nsecond\nthird\nlast" }] }, 2);
+  const draw = () => row.resultComponent.render(80).map(stripTerminalSequences);
+  try {
+    settings.shellWindow = "head";
+    assert.equal(draw()[0], "first");
+    settings.shellWindow = "tail";
+    assert.equal(draw()[1], "last");
+    settings.resultRows = null;
+    assert.deepEqual(draw(), ["first", "second", "third", "last"]);
   } finally { row.retire(); }
 });
 
@@ -86,6 +102,137 @@ test("read and reported diff use the same line-identifier presentation", () => {
     assert.ok(lines.some(line => line.includes("40 MY") && line.includes("new")));
     assert.ok(!lines.some(line => line.includes("40#MY")));
   } finally { read.row.retire(); diff.row.retire(); }
+});
+
+test("a clipped source counts hidden wraps without painting every line number", () => {
+  const request = { kind: "source.lines", path: "data.txt" } as const;
+  const text = Array.from({ length: 100 }, (_, i) => i === 50 ? "hidden 한글 ".repeat(12) : "value " + i).join("\n");
+  const view: ResultView = { parts: [{ kind: "source", source: { text, firstLine1: 999 } }] };
+  const { row, colors } = fixture(request, view, 6);
+  const full = fixture(request, view);
+  try {
+    const complete = full.row.render("result", 30).lines;
+    const preview = row.render("result", 30);
+    assert.ok(complete.length > 100);
+    assert.deepEqual(preview.lines.slice(0, 5), complete.slice(0, 5));
+    assert.equal(stripTerminalSequences(preview.lines[5]!), "… " + (complete.length - 5) + " rows hidden by preview");
+    assert.ok(!colors.some(color => color.name === "dim" && ["1049", "1096"].includes(color.text.trim())));
+    row.toggle("resultFull");
+    assert.deepEqual(row.render("result", 30).lines.slice(0, complete.length), complete);
+  } finally { row.retire(); full.row.retire(); }
+});
+
+test("plain Unicode logs skip hidden rows and count their terminal wraps", () => {
+  const log = ["✓ 시작", ...Array.from({ length: 40 }, (_, i) => i % 2 ? "한글한글한글" : "👩‍💻 e\u0301 " + i), "끝"].join("\r\n");
+  for (const width of [8, 60]) {
+    const full = wrap(log, width);
+    for (const mode of ["head", "tail", "head-tail"] as const) {
+      for (const limit of [0, 1, 2, 5, 6, 39, 40, 41, 42, 43, 44]) {
+        const preview = new PreviewEdges(limit, mode);
+        const edges = wrap(log, width, preview);
+        if (limit < 10) assert.ok(preview.skipped > 0);
+        assert.deepEqual(clipRows(edges, limit, mode, edges.length + preview.skipped), clipRows(full, limit, mode));
+      }
+    }
+  }
+});
+
+test("mixed preview windows agree with clipping the complete output, including joined boundaries", () => {
+  const command = { kind: "shell.launch", command: "example" } as const;
+  const log = "a\tline with long words\n\n".repeat(25);
+  const view: ResultView = { parts: [
+    { kind: "text", text: log },
+    { kind: "source", source: { text: "x\n".repeat(36), firstLine1: 98 } },
+    { kind: "text", text: "\n" + log + "\x1b[32mactive\nstill green\x1b[0m" },
+    { kind: "original-content" },
+  ] };
+  const original = { isError: false, content: [{ kind: "text", text: log + "end" }] } as const;
+  const { row, settings } = fixture(command, view, null, renderToolDiff, original);
+  try {
+    for (const width of [12, 60]) {
+      settings.resultRows = null;
+      const full = row.resultComponent.render(width);
+      for (const mode of ["head", "tail", "head-tail"] as const) {
+        settings.shellWindow = mode;
+        for (const budget of [0, 1, 6, 13]) {
+          settings.resultRows = budget;
+          const expected = clipRows(full, budget, mode);
+          const actual = row.render("result", width);
+          assert.deepEqual(actual.lines.slice(0, budget), expected.lines);
+          assert.equal(actual.buttons[0]?.choice, "resultFull");
+        }
+      }
+    }
+  } finally { row.retire(); }
+});
+
+test("resizing mixed result previews preserves joins, hidden counts, disclosure and inspection", () => {
+  const request = { kind: "shell.launch", command: "show" } as const;
+  const block = (label: string) => ({ kind: "source", source: { firstLine1: 994,
+    text: [label.repeat(12), ...Array(38).fill("a\tb"), label + " end"].join("\n") } } as const);
+  const view = { parts: [
+    { kind: "text", text: "before\n" }, block("first"), { kind: "text", text: "\nbetween\n" },
+    { kind: "text", text: "saved\n", role: "receipt" }, block("second"), { kind: "text", text: "\nafter" },
+  ] } as const;
+  const { row, settings } = fixture(request, view, 8);
+  try {
+    for (const isError of [false, true]) {
+      const result = { isError, content: [{ kind: "text", text: "raw result" }] } as const;
+      row.parts.admitNested({ identity: "owner/call", arguments: {}, complete: true, result });
+      assert.ok(row.inspectionLines("result", 80).map(stripTerminalSequences).includes("raw result"));
+      const reference = fixture(request, view, null, renderToolDiff, result).row;
+      try {
+        for (const [width, budget, mode] of [[100, 8, "head-tail"], [30, 6, "head-tail"], [84, 4, "head"],
+          [70, 3, "tail"], [8, 12, "head"], [80, 0, "tail"], [80, 20, "head-tail"]] as const) {
+          settings.resultRows = budget;
+          settings.shellWindow = mode;
+          const full = reference.parts.result.render(width);
+          if (width >= 70) assert.equal(full.map(stripTerminalSequences).includes("saved"), isError);
+          const expected = clipRows(full, budget, mode);
+          const { lines, buttons } = row.render("result-body", width);
+          assert.deepEqual(lines.slice(0, budget), expected.lines);
+          assert.equal(buttons[0]?.y, expected.lines.length);
+          if (width >= 70) assert.equal(stripTerminalSequences(lines.at(-1)!), `[Show full result (${full.length} rows)]`);
+        }
+        row.toggle("resultFull");
+        const full = reference.parts.result.render(80);
+        assert.deepEqual(row.parts.result.render(80).slice(0, -1), full);
+        row.toggle("resultFull");
+        assert.deepEqual(row.parts.result.render(80).slice(0, -1), clipRows(full, 20, "head-tail").lines);
+      } finally { reference.retire(); }
+    }
+  } finally { row.retire(); }
+});
+
+test("result resize and disclosure reflow mixed blocks without preparing their source again", () => {
+  const request = { kind: "source.lines", path: "a.ts" } as const;
+  const view: ResultView = { parts: [
+    { kind: "source", source: { text: "한글\n\t" + "long ".repeat(30), firstLine1: 40, lineIdentifiers: ["MY", "AB"] } },
+    { kind: "text", text: "\nA longer message between the two blocks.\n" },
+    { kind: "source", source: { text: "a longer line of code", firstLine1: 50 } },
+    { kind: "coverage", reason: "continuation", producerText: "more" },
+  ] };
+  const { row, colors, settings } = fixture(request, view, 4);
+  const draw = (width: number) => row.render("result", width);
+  const paints = () => colors.filter(color => color.name === "dim" && ["40 MY", "50"].includes(color.text.trim())).map(color => color.text.trim());
+  try {
+    assert.equal(draw(80).buttons[0]?.choice, "resultFull");
+    assert.deepEqual(paints(), ["40 MY", "50"]);
+    settings.diffContext = 10;
+    let expanded = false;
+    for (const [width, full] of [[80, true], [30, true], [10, true], [4, false], [40, false], [40, true]] as const) {
+      if (full !== expanded) row.toggle("resultFull");
+      expanded = full;
+      const fresh = fixture(request, view, settings.resultRows).row;
+      if (full) fresh.toggle("resultFull");
+      try { assert.deepEqual(draw(width), fresh.render("result", width)); }
+      finally { fresh.retire(); }
+    }
+    assert.deepEqual(paints(), ["40 MY", "50"]);
+    row.resultComponent.invalidate();
+    draw(40);
+    assert.deepEqual(paints(), ["40 MY", "50", "40 MY", "50"]);
+  } finally { row.retire(); }
 });
 
 test("recognized agent metadata is hidden while actual warnings and errors remain visible", () => {

@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import type { ExtensionAPI, ExtensionContext, Theme, ToolRendererResolver } from "@earendil-works/pi-coding-agent";
-import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { keybindings } from "./render-context.ts";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, Theme, ToolRendererResolver } from "@earendil-works/pi-coding-agent";
+import type { AssistantMessage, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
+import { stripTerminalSequences, type Component } from "@earendil-works/pi-tui";
 import { ToolViewsRuntime } from "../../src/host/runtime.ts";
-import type { RenderContext } from "../../src/display/row.ts";
+import { InvocationContinuity } from "../../src/host/invocation-continuity.ts";
+import type { InspectionMenu } from "../../src/display/inspection.ts";
+import { compositionParts, type RenderContext, type RowComponent } from "../../src/display/row.ts";
 import { compileProjection } from "../../src/projection/index.ts";
 import { buildDiffPresentation } from "../../src/diff/index.ts";
 import { renderToolDiff } from "../../src/display/diff.ts";
@@ -19,33 +22,56 @@ function assistant(call: ToolCall): AssistantMessage {
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
 }
 
-test("native child callbacks use the parent declaration and retain the current result", async () => {
+const readDeclaration = { role: "system" as const, content: "", timestamp: 1, toolsAdded: [{ name: "read", description: "Read the contents of a file.",
+  parameters: { type: "object", required: ["path"], properties: { path: { type: "string", description: "Path to the file to read" } } } }] };
+
+async function nestedSession(compile = compileProjection) {
   const root = await mkdtemp(join(tmpdir(), "tool-views-nested-"));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = join(root, "agent");
   const manager = SessionManager.inMemory(root);
   const handlers = new Map<string, (event: unknown, context: ExtensionContext) => unknown>();
   let resolver: ToolRendererResolver | undefined;
+  let command: Parameters<ExtensionAPI["registerCommand"]>[1] | undefined;
   const api = { on(name: string, handler: (event: unknown, context: ExtensionContext) => unknown) { handlers.set(name, handler); return () => handlers.delete(name); },
-    registerToolRenderer(value: ToolRendererResolver) { resolver = value; }, registerCommand() {} } as unknown as ExtensionAPI;
+    registerToolRenderer(value: ToolRendererResolver) { resolver = value; },
+    registerCommand(_name: string, value: typeof command) { command = value; } } as unknown as ExtensionAPI;
   const ctx = { cwd: root, hasUI: false, ui: {}, sessionManager: manager } as unknown as ExtensionContext;
-  const runtime = new ToolViewsRuntime(api, { compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff });
+  const runtime = new ToolViewsRuntime(api, { compile, compare: buildDiffPresentation, renderDiff: renderToolDiff });
   runtime.install();
-  const emit = (name: string, event: unknown) => handlers.get(name)?.(event, ctx);
+  const emit = (name: string, event: unknown, context = ctx) => handlers.get(name)?.(event, context);
+  const close = async () => {
+    runtime.dispose();
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+    await rm(root, { recursive: true, force: true });
+  };
+  assert.ok(resolver && command);
+  return { root, manager, emit, resolver, command, close };
+}
+
+test("native child callbacks use the parent declaration and retain the current result", async t => {
+  const { root, manager, emit, resolver, close } = await nestedSession();
   try {
     emit("session_start", {});
-    manager.appendMessage({ role: "system", content: "", timestamp: 1, toolsAdded: [{ name: "read", description: "Read the contents of a file.",
-      parameters: { type: "object", required: ["path"], properties: { path: { type: "string", description: "Path to the file to read" } } } }] });
+    manager.appendMessage(readDeclaration);
+    const directArgs = { path: "direct.ts" };
+    manager.appendMessage(assistant({ type: "toolCall", id: "unmounted", name: "read", arguments: directArgs }));
     const rootCall: ToolCall = { type: "toolCall", id: "parent", name: "codemode", arguments: { code: "read" } };
+    manager.appendMessage(assistant({ ...rootCall, id: "other" }));
+    manager.appendMessage({ role: "toolResult", toolCallId: "other", toolName: "codemode", isError: false, timestamp: 1,
+      content: [], nestedCalls: { complete: true, calls: [
+        { id: "shared", name: "read", arguments: { path: "other.ts" }, status: "ok" },
+        { id: "interim", name: "read", arguments: { path: "other.ts" }, status: "ok" },
+      ] } });
     emit("message_start", { message: assistant(rootCall) });
     manager.appendMessage(assistant(rootCall));
     emit("message_end", { message: assistant(rootCall) });
     emit("tool_execution_start", { toolCallId: "parent", toolName: "codemode" });
     emit("tool_execution_start", { parentToolCallId: "parent", toolCallId: "wrong-child", toolName: "read", args: { path: "wrong.ts" } });
     const wrongArgs = { path: "wrong.ts" };
-    const wrongContext: RenderContext = { args: wrongArgs, state: {}, toolCallId: "wrong-child", cwd: root, argsComplete: false,
+    const wrongContext: RenderContext = { ...keybindings, args: wrongArgs, state: {}, toolCallId: "wrong-child", cwd: root, argsComplete: false,
       executionStarted: false, isPartial: false, isError: false, durationMs: undefined, expanded: true, showImages: true, outputPad: 1, lastComponent: undefined, invalidate() {} };
-    const wrongRenderer = resolver!("read", () => undefined)!;
+    const wrongRenderer = resolver("read", () => undefined)!;
     wrongRenderer.renderCall!(wrongArgs, theme, wrongContext);
     const wrongResult = wrongRenderer.renderResult!({ content: [{ type: "text", text: "WRONG_MARKER" }], details: undefined },
       { expanded: true, isPartial: false }, theme, wrongContext);
@@ -56,14 +82,14 @@ test("native child callbacks use the parent declaration and retain the current r
 
     const args = { path: "src/a.ts" }, state = {};
     let reenter = false, reentries = 0;
-    const context: RenderContext = { args, state, toolCallId: "actual-child", cwd: root, argsComplete: false, executionStarted: false,
+    const context: RenderContext = { ...keybindings, args, state, toolCallId: "actual-child", cwd: root, argsComplete: false, executionStarted: false,
       isPartial: false, isError: false, durationMs: 1, expanded: true, showImages: true, outputPad: 1, lastComponent: undefined,
       invalidate() {
         if (!reenter) return;
         if (++reentries > 2) throw new Error("recursive renderer invalidation");
         renderer.renderResult!(supplied, { expanded: true, isPartial: false }, theme, context);
       } };
-    const renderer = resolver!("read", () => undefined)!;
+    const renderer = resolver("read", () => undefined)!;
     const call = renderer.renderCall!(args, theme, context);
     const supplied = { content: [{ type: "text" as const, text: "const actual = 1;" }], details: undefined };
     const result = renderer.renderResult!(supplied, { expanded: true, isPartial: false }, theme, context);
@@ -73,7 +99,7 @@ test("native child callbacks use the parent declaration and retain the current r
     assert.ok(!result.render(100).map(stripTerminalSequences).join("\n").includes("const actual = 1;"));
     renderer.renderResult!(supplied, { expanded: true, isPartial: false }, theme, context);
     emit("tool_execution_end", { parentToolCallId: "parent", toolCallId: "actual-child", toolName: "read", isError: false, result: supplied });
-    assert.ok(!result.render(100).map(stripTerminalSequences).join("\n").includes("const actual = 1;"));
+    assert.match(result.render(100).map(stripTerminalSequences).join("\n"), /const actual = 1;/);
     renderer.renderResult!(supplied, { expanded: true, isPartial: false }, theme, context);
     assert.ok(call.render(100).map(stripTerminalSequences).join("\n").includes("Read src/a.ts"));
     assert.ok(result.render(100).map(stripTerminalSequences).join("\n").includes("1 const actual = 1;"));
@@ -86,6 +112,7 @@ test("native child callbacks use the parent declaration and retain the current r
     assert.ok(!visible.includes("parent result, not child result"));
     const entry = manager.getEntry(parentResult);
     assert.ok(entry?.type === "message");
+    const branches = t.mock.method(manager, "getBranch");
     entry.message = { role: "toolResult", toolCallId: "parent", toolName: "codemode", isError: false, timestamp: 2,
       content: [{ type: "text", text: "parent result" }], nestedCalls: { complete: true,
         calls: [{ id: "actual-child", name: "read", arguments: { path: "src/a.ts" }, status: "ok" }] } };
@@ -96,61 +123,1374 @@ test("native child callbacks use the parent declaration and retain the current r
     entry.message = { role: "toolResult", toolCallId: "parent", toolName: "codemode", isError: false, timestamp: 3,
       content: [{ type: "text", text: "replaced" }], nestedCalls: { complete: true,
         calls: [{ id: "actual-child", name: "read", arguments: { path: "src/a.ts" }, status: "ok" }] } };
-    emit("message_end", { message: entry.message });
     reenter = true;
+    emit("message_end", { message: entry.message });
+    assert.ok(reentries > 0);
     assert.doesNotThrow(() => renderer.renderResult!(supplied, { expanded: true, isPartial: false }, theme, context));
     reenter = false;
     assert.ok(!result.render(100).map(stripTerminalSequences).join("\n").includes("const actual = 1;"));
+    const lateContext = { ...context, state: {} };
+    const late = renderer.renderResult!(supplied, { expanded: true, isPartial: false }, theme, lateContext);
+    assert.deepEqual(late.render(100), []);
+
+    // A later message_end hook may replace the stored message after our callback.
+    entry.message = { ...entry.message, nestedCalls: { complete: true,
+      calls: [{ id: "actual-child", name: "read", arguments: { path: "late.ts" }, status: "ok" },
+        { id: "shared", name: "read", arguments: { path: "first.ts" }, status: "ok" },
+        { id: "unmounted", name: "read", arguments: { path: "first.ts" }, status: "ok" }] } };
     emit("turn_end", {});
+    assert.match(call.render(100).map(stripTerminalSequences).join("\n"), /late\.ts/);
+    assert.equal(branches.mock.callCount(), 0, "stable recorded parents do not need complete branch reads");
+    assert.ok(!late.render(100).map(stripTerminalSequences).join("\n").includes("const actual = 1;"));
+    renderer.renderResult!(supplied, { expanded: true, isPartial: false }, theme, lateContext);
+    assert.doesNotMatch(late.render(100).map(stripTerminalSequences).join("\n"), /const actual = 1/);
     assert.ok(!result.render(100).map(stripTerminalSequences).join("\n").includes("const actual = 1;"));
     renderer.renderResult!({ content: [{ type: "text", text: "const refreshed = 2;" }], details: undefined }, { expanded: true, isPartial: false }, theme, context);
-    assert.ok(result.render(100).map(stripTerminalSequences).join("\n").includes("const refreshed = 2;"));
+    assert.doesNotMatch(result.render(100).map(stripTerminalSequences).join("\n"), /const refreshed/);
+
+    // A child not yet mounted can disappear from the intermediate parent record.
+    const previousParent = entry.message;
+    entry.message = { ...previousParent, nestedCalls: { complete: false, calls: [
+      { id: "interim", name: "read", arguments: { path: "interim.ts" }, status: "ok" },
+    ] } };
+    emit("message_end", { message: entry.message });
+    const delayed = { ...context, state: {}, toolCallId: "unmounted", args: { path: "first.ts" } };
+    const delayedCall = renderer.renderCall!(delayed.args, theme, delayed);
+    const delayedResult = renderer.renderResult!(supplied, { expanded: true, isPartial: false }, theme, delayed);
+    assert.deepEqual(delayedCall.render(100), []);
+    assert.deepEqual(delayedResult.render(100), []);
+    const direct = renderer.renderCall!(directArgs, theme, { ...delayed, args: directArgs, state: {} });
+    assert.match(direct.render(100).join("\n"), /direct\.ts/);
+
+    // Another parent shares an ID with the old record and one with the intermediate record.
+    const ambiguous = ["shared", "interim"].map(toolCallId => renderer.renderResult!(supplied,
+      { expanded: true, isPartial: false }, theme, { ...delayed, toolCallId, state: {} }));
+    for (const child of ambiguous) assert.deepEqual(child.render(100), []);
+
+    entry.message = { ...previousParent, nestedCalls: { complete: true, calls: [
+      { id: "actual-child", name: "read", arguments: { path: "late.ts" }, status: "ok" },
+      { id: "unmounted", name: "read", arguments: { path: "last.ts" }, status: "ok" },
+    ] } };
+    emit("agent_end", {});
+    for (const child of ambiguous) assert.doesNotMatch(child.render(100).join("\n"), /const actual/);
+    assert.match(delayedCall.render(100).join("\n"), /last\.ts/);
+    assert.doesNotMatch(delayedResult.render(100).join("\n"), /const actual/);
+    renderer.renderResult!(supplied, { expanded: true, isPartial: false }, theme, delayed);
+    assert.doesNotMatch(delayedResult.render(100).join("\n"), /const actual/);
+
     entry.message = { role: "toolResult", toolCallId: "parent", toolName: "codemode", isError: false, timestamp: 3,
       content: [{ type: "text", text: "redacted" }] };
     emit("message_end", { message: entry.message });
-    assert.ok(!result.render(100).map(stripTerminalSequences).join("\n").includes("const actual = 1;"));
-  } finally {
-    runtime.dispose();
-    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
-    await rm(root, { recursive: true, force: true });
-  }
+    assert.deepEqual(result.render(100), []);
+    emit("agent_end", {});
+    assert.deepEqual(result.render(100), []);
+  } finally { await close(); }
 });
 
 test("unavailable session evidence withdraws an already bound child", async () => {
-  const root = await mkdtemp(join(tmpdir(), "tool-views-nested-unavailable-"));
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = join(root, "agent");
-  const manager = SessionManager.inMemory(root);
-  const handlers = new Map<string, (event: unknown, context: ExtensionContext) => unknown>();
-  let resolver: ToolRendererResolver | undefined;
-  const api = { on(name: string, handler: (event: unknown, context: ExtensionContext) => unknown) { handlers.set(name, handler); return () => handlers.delete(name); },
-    registerToolRenderer(value: ToolRendererResolver) { resolver = value; }, registerCommand() {} } as unknown as ExtensionAPI;
-  let ctx = { cwd: root, hasUI: false, ui: {}, sessionManager: manager } as unknown as ExtensionContext;
-  const runtime = new ToolViewsRuntime(api, { compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff });
-  runtime.install();
-  const emit = (name: string, event: unknown) => handlers.get(name)?.(event, ctx);
+  const { root, manager, emit, resolver, close } = await nestedSession();
   try {
     emit("session_start", {});
-    manager.appendMessage({ role: "system", content: "", timestamp: 1, toolsAdded: [{ name: "read", description: "Read the contents of a file.",
-      parameters: { type: "object", required: ["path"], properties: { path: { type: "string", description: "Path to the file to read" } } } }] });
+    manager.appendMessage(readDeclaration);
     const rootCall: ToolCall = { type: "toolCall", id: "parent", name: "codemode", arguments: { code: "read" } };
     emit("message_start", { message: assistant(rootCall) }); manager.appendMessage(assistant(rootCall));
     emit("tool_execution_start", { toolCallId: "parent", toolName: "codemode" });
     emit("tool_execution_start", { parentToolCallId: "parent", toolCallId: "child", toolName: "read", args: { path: "secret.ts" } });
     emit("tool_execution_end", { parentToolCallId: "parent", toolCallId: "child", toolName: "read", isError: false, result: {} });
     const args = { path: "secret.ts" };
-    const context: RenderContext = { args, state: {}, toolCallId: "child", cwd: root, argsComplete: false, executionStarted: false,
+    const context: RenderContext = { ...keybindings, args, state: {}, toolCallId: "child", cwd: root, argsComplete: false, executionStarted: false,
       isPartial: false, isError: false, durationMs: 1, expanded: true, showImages: true, outputPad: 1, lastComponent: undefined, invalidate() {} };
-    const renderer = resolver!("read", () => undefined)!;
+    const renderer = resolver("read", () => undefined)!;
     renderer.renderCall!(args, theme, context);
     const result = renderer.renderResult!({ content: [{ type: "text", text: "PRIVATE_MARKER" }], details: undefined }, { expanded: true, isPartial: false }, theme, context);
     assert.ok(result.render(100).map(stripTerminalSequences).join("\n").includes("PRIVATE_MARKER"));
-    ctx = { ...ctx, sessionManager: { getSessionId: () => undefined } } as unknown as ExtensionContext;
-    emit("session_tree", {});
+    emit("session_tree", {}, { cwd: root, sessionManager: { getSessionId: () => undefined } } as unknown as ExtensionContext);
     assert.ok(!result.render(100).map(stripTerminalSequences).join("\n").includes("PRIVATE_MARKER"));
-  } finally {
-    runtime.dispose();
-    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
-    await rm(root, { recursive: true, force: true });
+  } finally { await close(); }
+});
+
+function parentResult(parent: string, id?: string, path?: string): ToolResultMessage {
+  return { role: "toolResult", toolCallId: parent, toolName: "codemode", isError: false, timestamp: 2, content: [],
+    ...(id ? { nestedCalls: { complete: path !== undefined, calls: [
+      { id, name: "read", arguments: { path: path ?? "intermediate.ts" }, status: "ok" },
+    ] } } : {}) };
+}
+
+async function recordedSession(t: TestContext) {
+  const { manager, root, resolver, emit, command, close } = await nestedSession();
+  t.after(close);
+  const fork = manager.appendMessage(readDeclaration);
+  function add(parent: string, id: string, path: string) {
+    manager.appendMessage(assistant({ type: "toolCall", id: parent, name: "codemode", arguments: {} }));
+    const entry = manager.getEntry(manager.appendMessage(parentResult(parent, id, path)));
+    assert.ok(entry?.type === "message");
+    return entry;
   }
+
+  function runChild() {
+    const message = assistant({ type: "toolCall", id: "parent", name: "codemode", arguments: {} });
+    emit("message_start", { message });
+    const slot = manager.appendMessage(message);
+    emit("message_end", { message });
+    emit("tool_execution_start", { toolCallId: "parent", toolName: "codemode" });
+    const child = { parentToolCallId: "parent", toolCallId: "child", toolName: "read" };
+    emit("tool_execution_start", { ...child, args: { path: "first.ts" } });
+    emit("tool_execution_end", { ...child, result: {}, isError: false });
+    return slot;
+  }
+
+  const renderer = resolver("read", () => undefined)!;
+  function mount(toolCallId: string, input: string | { path: string }, text: string, synchronous = false) {
+    const args = typeof input === "string" ? { path: input } : input;
+    let last: Component | undefined;
+    let content = [{ type: "text" as const, text }];
+    const context: RenderContext = { ...keybindings, args, state: {}, toolCallId, cwd: root, argsComplete: false, executionStarted: false,
+      isPartial: false, isError: false, durationMs: 1, expanded: true, showImages: false, outputPad: 1, lastComponent: undefined,
+      invalidate() { if (synchronous) redraw([...content]); } };
+    const call = renderer.renderCall!(context.args, theme, context);
+    function redraw(payload = content, phase: "ok" | "error" | "partial" = "ok") {
+      const isPartial = phase === "partial";
+      last = renderer.renderResult!({ content: payload, details: undefined }, { expanded: true, isPartial }, theme,
+        { ...context, lastComponent: last, isPartial, isError: phase === "error" });
+    }
+    redraw();
+    return {
+      call,
+      paint: () => [...call.render(100), ...last!.render(100)].map(stripTerminalSequences).join("\n"),
+      deliver(value: string) { content = [{ type: "text", text: value }]; redraw(); },
+      redraw,
+    };
+  }
+
+  async function inspector() {
+    let menu: InspectionMenu | undefined;
+    await command.handler("inspect", { hasUI: true, cwd: root, sessionManager: manager, ui: {
+      custom(make: (tui: { requestRender(): void }, theme: Theme) => InspectionMenu) {
+        menu = make({ requestRender() {} }, theme);
+      },
+    } } as unknown as ExtensionCommandContext);
+    assert.ok(menu);
+    return menu;
+  }
+
+  async function inspect(view: "arguments" | "result" = "arguments") {
+    const menu = await inspector();
+    menu.handleInput("\r");
+    if (view === "result") menu.handleInput("\x1b[D");
+    return () => menu.render(100).map(stripTerminalSequences).join("\n");
+  }
+  return { manager, fork, emit, add, mount, inspect, inspector, runChild };
+}
+
+test("inspection lists rebuilt occurrences once without merging namesakes or local results", async t => {
+  const { manager, emit, add, mount, inspector } = await recordedSession(t);
+  const inputs = [{ path: "same.ts" }, { path: "same.ts" }];
+  for (const args of inputs) {
+    manager.appendMessage(assistant({ type: "toolCall", id: "reused", name: "read", arguments: args }));
+    manager.appendMessage({ role: "toolResult", toolCallId: "reused", toolName: "read", isError: false,
+      content: [{ type: "text", text: "STORED" }], timestamp: 2 });
+  }
+  add("parent", "child", "child.ts");
+  emit("session_start", { reason: "resume" });
+
+  const rebuild = () => inputs.map(args => mount("reused", args, "IGNORED"));
+  const previous = rebuild();
+  const first = mount("child", "child.ts", "FIRST");
+  const second = mount("child", "child.ts", "SECOND");
+  emit("session_compact", {});
+  const current = rebuild();
+  const menu = await inspector();
+  const paint = () => menu.render(100).map(stripTerminalSequences).join("\n");
+  assert.equal(paint().match(/\d+\. read/g)?.length, 4);
+  const results: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    menu.handleInput("\r");
+    menu.handleInput("\x1b[D");
+    results.push(paint().match(/STORED|FIRST|SECOND/)![0]);
+    menu.handleInput("\x1b");
+    menu.handleInput("\x1b[B");
+  }
+  assert.deepEqual(results.sort(), ["FIRST", "SECOND", "STORED", "STORED"]);
+
+  // Keep both generations reachable. Selection must not depend on collection.
+  for (const card of [...previous, ...current]) assert.match(card.paint(), /STORED/);
+  assert.match(first.paint(), /FIRST/);
+  assert.match(second.paint(), /SECOND/);
+});
+
+test("session attachment restores early slots without waiting for a second renderer callback", async t => {
+  const { manager, emit, resolver, root, close } = await nestedSession();
+  t.after(close);
+  manager.appendMessage(readDeclaration);
+  const renderer = resolver("read", () => undefined)!;
+  const cards: Component[] = [];
+  const paint = () => cards.flatMap(card => card.render(100)).map(stripTerminalSequences).join("\n");
+  const notifications: string[] = [];
+
+  for (const path of ["first.ts", "second.ts"]) {
+    const args = { path };
+    manager.appendMessage(assistant({ type: "toolCall", id: "shared", name: "read", arguments: args }));
+    manager.appendMessage({ role: "toolResult", toolCallId: "shared", toolName: "read", isError: false,
+      content: [{ type: "text", text: "SAVED_" + path }], timestamp: 2 });
+
+    const context: RenderContext = { ...keybindings, args, state: {}, toolCallId: "shared", cwd: root, argsComplete: true,
+      executionStarted: true, isPartial: false, isError: false, durationMs: undefined, expanded: true, showImages: false,
+      outputPad: 1, lastComponent: undefined, invalidate() { notifications.push(paint()); } };
+    if (path === "first.ts") {
+      cards.push(renderer.renderCall!(args, theme, context));
+    } else {
+      cards.push(renderer.renderResult!({ content: [{ type: "text", text: "CALLBACK" }], details: undefined },
+        { expanded: true, isPartial: false }, theme, context));
+      renderer.renderCall!({ ...args }, theme, { ...context, args: { ...args } });
+    }
+  }
+
+  const branches = t.mock.method(manager, "getBranch");
+  emit("session_start", { reason: "resume" });
+  assert.match(paint(), /SAVED_first\.ts[\s\S]*SAVED_second\.ts/);
+  assert.doesNotMatch(paint(), /CALLBACK/);
+  assert.ok(notifications.length > 0);
+  for (const frame of notifications) assert.equal(frame, paint());
+  assert.equal(branches.mock.callCount(), 1);
+
+  emit("session_start", { reason: "resume" });
+  assert.equal(paint(), "");
+});
+
+test("early copied, nested and externally owned cards keep separate evidence at resume", async t => {
+  const { manager, add, mount, emit, inspect } = await recordedSession(t);
+  manager.appendMessage(assistant({ type: "toolCall", id: "copy", name: "read", arguments: { path: "copy.ts" } }));
+  manager.appendMessage({ role: "toolResult", toolCallId: "copy", toolName: "read", isError: false,
+    content: [{ type: "text", text: "NOT_LINKED" }], timestamp: 2 });
+  add("parent", "child", "child.ts");
+
+  const copied = mount("copy", "copy.ts", "SUPPLIED", true);
+  const child = mount("child", "child.ts", "CHILD_BODY", true);
+  const owned = mount("child", "child.ts", "IGNORED");
+  const parts = (owned.call as RowComponent)[compositionParts];
+  assert.ok(parts.admitNested({ identity: "explicit", arguments: { path: "owner.ts" }, complete: true }));
+  const withdrawn = mount("child", "child.ts", "WITHDRAWN");
+  (withdrawn.call as RowComponent)[compositionParts].withdraw();
+
+  emit("session_start", { reason: "resume" });
+  assert.match(copied.paint(), /copy\.ts[\s\S]*SUPPLIED/);
+  assert.doesNotMatch(copied.paint(), /Read copy\.ts|NOT_LINKED/);
+  assert.match(child.paint(), /Read child\.ts[\s\S]*CHILD_BODY/);
+  assert.match(owned.paint(), /owner\.ts/);
+  assert.doesNotMatch(owned.paint(), /IGNORED|child\.ts/);
+  assert.equal(withdrawn.paint(), "");
+  const menu = await inspect("result");
+  assert.match(menu(), /SUPPLIED/);
+
+  emit("session_start", { reason: "new" });
+  copied.redraw();
+  assert.equal(copied.paint(), "");
+  assert.doesNotMatch(menu(), /SUPPLIED/);
+  assert.ok(!parts.admitNested({ identity: "explicit", arguments: null, complete: true }));
+});
+
+test("reload conflicts apply before an early child can publish its callback", async t => {
+  const { add, emit, mount } = await recordedSession(t);
+  add("parent", "child", "saved.ts");
+  const early = mount("child", "saved.ts", "PRIOR_BODY");
+  assert.doesNotMatch(early.paint(), /PRIOR_BODY/);
+  emit("session_start", { reason: "reload" });
+  assert.match(early.paint(), /Read saved\.ts/);
+  early.redraw();
+  assert.doesNotMatch(early.paint(), /PRIOR_BODY/);
+});
+
+test("an early result freezes values while reload checks its original array identity", async t => {
+  const { manager, emit, mount } = await recordedSession(t);
+  const content = [{ type: "text" as const, text: "OLD_PAYLOAD" }];
+  const prior = await nestedSession();
+  try {
+    const ctx = { cwd: prior.root, sessionManager: manager } as unknown as ExtensionContext;
+    prior.emit("session_start", {}, ctx);
+    prior.emit("tool_execution_end", { toolCallId: "other", toolName: "read", isError: false, result: { content } }, ctx);
+    prior.emit("session_shutdown", { reason: "reload" });
+  } finally { await prior.close(); }
+
+  const reused = mount("unlinked", "unlinked.ts", "first");
+  content[0]!.text = "CHANGED_PAYLOAD";
+  reused.redraw(content);
+  const independent = mount("another", "copy.ts", "second");
+  const copy = structuredClone(content);
+  independent.redraw(copy);
+  copy[0]!.text = "MUTATED_AFTER_CALLBACK";
+
+  emit("session_start", { reason: "reload" });
+  assert.match(reused.paint(), /unlinked\.ts/);
+  assert.doesNotMatch(reused.paint(), /CHANGED_PAYLOAD|OLD_PAYLOAD/);
+  assert.match(independent.paint(), /CHANGED_PAYLOAD/);
+  assert.doesNotMatch(independent.paint(), /MUTATED_AFTER_CALLBACK/);
+});
+
+test("early Pi calls use the selected project's source visibility on the first frame", async t => {
+  const { manager, emit, resolver, root, close } = await nestedSession();
+  t.after(close);
+  await mkdir(join(root, ".pi"));
+  await writeFile(join(root, ".pi", "tool-views.json"), JSON.stringify({ shellSourceInitiallyVisible: true }));
+  const args = { command: "echo hello" };
+  manager.appendMessage({ ...readDeclaration, toolsAdded: [{ name: "bash", description: "Run a shell command.",
+    parameters: { type: "object", required: ["command"], properties: { command: { type: "string", description: "Shell command to execute." } } } }] });
+  manager.appendMessage(assistant({ type: "toolCall", id: "run", name: "bash", arguments: args }));
+  const renderer = resolver("bash", () => undefined)!;
+  const card = renderer.renderCall!(args, theme, { ...keybindings, args, state: {}, toolCallId: "run", cwd: root, argsComplete: true,
+    executionStarted: true, isPartial: false, isError: false, durationMs: undefined, expanded: true, showImages: false,
+    outputPad: 1, lastComponent: undefined, invalidate() {} });
+
+  emit("session_start", { reason: "resume" });
+  assert.match(card.render(100).map(stripTerminalSequences).join("\n"), /Hide command/);
+});
+
+test("failed first attachment retries the captured prefix without adopting a later namesake", async t => {
+  const { manager, emit, resolver, root, close } = await nestedSession();
+  t.after(close);
+  manager.appendMessage(readDeclaration);
+  const args = { path: "same.ts" };
+  const append = (text: string) => {
+    manager.appendMessage(assistant({ type: "toolCall", id: "same", name: "read", arguments: args }));
+    manager.appendMessage({ role: "toolResult", toolCallId: "same", toolName: "read", isError: false,
+      content: [{ type: "text", text }], timestamp: 2 });
+  };
+  append("ORIGINAL");
+  const renderer = resolver("read", () => undefined)!;
+  const card = renderer.renderCall!(args, theme, { ...keybindings, args, state: {}, toolCallId: "same", cwd: root, argsComplete: true,
+    executionStarted: true, isPartial: false, isError: false, durationMs: undefined, expanded: true, showImages: false,
+    outputPad: 1, lastComponent: undefined, invalidate() {} });
+  const paint = () => card.render(100).map(stripTerminalSequences).join("\n");
+  t.mock.method(manager, "getBranch", () => { throw new Error("offline"); }, { times: 1 });
+  emit("session_start", { reason: "resume" });
+  assert.doesNotMatch(paint(), /ORIGINAL/);
+
+  append("LATER");
+  emit("session_tree", {});
+  assert.match(paint(), /ORIGINAL/);
+  assert.doesNotMatch(paint(), /LATER/);
+});
+
+test("a missing intermediate record cannot end a revision or redirect a late result to another parent", async t => {
+  const { add, emit, mount } = await recordedSession(t);
+  add("other", "shared", "other.ts");
+  const parent = add("parent", "child", "first.ts");
+  emit("session_start", {});
+  const other = mount("shared", "other.ts", "valid sibling");
+  assert.match(other.paint(), /valid sibling/);
+
+  parent.message = parentResult("parent");
+  emit("message_end", { message: parent.message });
+  parent.message = parentResult("parent", "shared");
+  emit("message_end", { message: parent.message });
+  assert.match(other.paint(), /valid sibling/);
+  const late = mount("shared", "intermediate.ts", "late body");
+  assert.equal(late.paint(), "");
+
+  parent.message = parentResult("parent", "child", "final.ts");
+  emit("turn_end", {});
+  late.redraw();
+  assert.equal(late.paint(), "");
+  assert.match(other.paint(), /valid sibling/);
+});
+
+test("an announced child is paused even before the updated parent record is visible", async t => {
+  const { add, emit, mount } = await recordedSession(t);
+  add("other", "shared", "other.ts");
+  add("parent", "child", "first.ts");
+  emit("session_start", {});
+  emit("message_end", { message: parentResult("parent", "shared") });
+  const late = mount("shared", "intermediate.ts", "late body");
+  assert.equal(late.paint(), "");
+  emit("agent_end", {});
+  assert.doesNotMatch(late.paint(), /late body/);
+});
+
+test("a first partial record may omit an observed child before its card mounts", async t => {
+  const { manager, add, emit, mount, runChild } = await recordedSession(t);
+  add("other", "child", "other.ts");
+  emit("session_start", {});
+  runChild();
+
+  const result = manager.appendMessage({ ...parentResult("parent"), nestedCalls: { complete: false, calls: [] } });
+  emit("session_tree", {});
+  const entry = manager.getEntry(result);
+  assert.ok(entry?.type === "message");
+  entry.message = parentResult("parent");
+  emit("message_end", { message: entry.message });
+  const late = mount("child", "first.ts", "late body");
+  assert.equal(late.paint(), "");
+  emit("agent_end", {});
+  assert.equal(late.paint(), "");
+});
+
+test("an announced ID cannot override a snapshot or permanently disable an unbound renderer", async t => {
+  const { manager, add, emit, mount } = await recordedSession(t);
+  manager.appendMessage(assistant({ type: "toolCall", id: "shared", name: "read", arguments: { path: "direct.ts" } }));
+  add("parent", "child", "first.ts");
+  emit("session_start", {});
+  const direct = mount("shared", "direct.ts", "standalone");
+  const owned = mount("shared", "callback.ts", "callback");
+  const parts = (owned.call as RowComponent)[compositionParts];
+  assert.ok(parts.admitNested({ identity: "owner/shared", arguments: { path: "owned.ts" }, complete: true }));
+
+  emit("message_end", { message: parentResult("parent", "shared") });
+  assert.match(owned.paint(), /owned\.ts/);
+  assert.equal(direct.paint(), "");
+  emit("turn_end", {});
+  assert.match(owned.paint(), /owned\.ts/);
+  direct.deliver("fresh standalone");
+  assert.match(direct.paint(), /fresh standalone/);
+});
+
+test("a checkpoint preserves pending isolation but a different branch can reuse both IDs", async t => {
+  const { manager, fork, add, emit, mount } = await recordedSession(t);
+  const sibling = add("parent", "child", "other.ts");
+  manager.branch(fork);
+  const parent = add("parent", "child", "first.ts");
+  emit("session_start", {});
+  parent.message = parentResult("parent");
+  emit("message_end", { message: parent.message });
+  const checkpoint = manager.appendCompaction("summary", parent.id, 1);
+  emit("session_compact", { compactionEntry: manager.getEntry(checkpoint) });
+  const paused = mount("child", "first.ts", "old body");
+  assert.equal(paused.paint(), "");
+
+  manager.branch(sibling.id);
+  emit("session_tree", { oldLeafId: checkpoint, newLeafId: sibling.id });
+  const current = mount("child", "other.ts", "new body");
+  assert.match(current.paint(), /Read other\.ts[\s\S]*new body/);
+  emit("agent_end", {});
+  assert.equal(paused.paint(), "");
+});
+
+for (const [failure, retry] of [["session_tree", "turn_end"], ["agent_end", "session_tree"]] as const) {
+  test(`an unavailable ${failure} lookup leaves the revision paused until ${retry}`, async t => {
+    const { manager, add, emit, mount } = await recordedSession(t);
+    const parent = add("parent", "child", "first.ts");
+    emit("session_start", {});
+    const child = mount("child", "first.ts", "old body");
+    parent.message = parentResult("parent");
+    emit("message_end", { message: parent.message });
+    const late = mount("child", "first.ts", "delayed body");
+
+    t.mock.method(manager, "getLeafId", () => { throw new Error("unavailable"); }, { times: 1 });
+    emit(failure, {});
+    child.redraw();
+    assert.equal(child.paint(), "");
+    assert.equal(late.paint(), "");
+
+    parent.message = parentResult("parent", "child", "recovered.ts");
+    emit(retry, {});
+    for (const card of [child, late]) {
+      assert.match(card.paint(), /recovered\.ts/);
+      assert.doesNotMatch(card.paint(), /old body|delayed body/);
+      card.deliver("recovered body");
+      assert.doesNotMatch(card.paint(), /recovered body/);
+    }
+  });
+}
+
+for (const failure of ["message_start", "session_tree"] as const) {
+  test(`a failed ${failure} read before the first revision hint cannot authorize a late body`, async t => {
+    const { manager, add, emit, mount } = await recordedSession(t);
+    const parent = add("parent", "child", "first.ts");
+    emit("session_start", {});
+    const child = mount("child", "first.ts", "original");
+    t.mock.method(manager, "getLeafId", () => { throw new Error("unavailable"); }, { times: 1 });
+    const notice = parentResult("parent");
+    emit(failure, { message: notice });
+    if (failure === "session_tree") emit("message_end", { message: notice });
+    const late = mount("child", "first.ts", "disputed");
+    assert.equal(child.paint(), "");
+    assert.equal(late.paint(), "");
+
+    parent.message = parentResult("parent", "child", "first.ts");
+    if (failure === "message_start") emit("message_end", { message: parent.message });
+    emit("turn_end", {});
+    child.redraw();
+    late.redraw();
+    assert.match(child.paint(), /first\.ts/);
+    assert.doesNotMatch(child.paint() + late.paint(), /original|disputed/);
+  });
+}
+
+test("repainting a released child does not replay the previous result into its new request", async t => {
+  const { add, emit, mount } = await recordedSession(t);
+  const parent = add("parent", "child", "first.ts");
+  emit("session_start", {});
+  parent.message = parentResult("parent");
+  emit("message_end", { message: parent.message });
+  const child = mount("child", "first.ts", "old body", true);
+  parent.message = parentResult("parent", "child", "final.ts");
+  emit("agent_end", {});
+  assert.match(child.paint(), /final\.ts/);
+  assert.doesNotMatch(child.paint(), /old body/);
+  await Promise.resolve();
+  child.redraw();
+  assert.doesNotMatch(child.paint(), /old body/);
+  child.deliver("new body");
+  assert.doesNotMatch(child.paint(), /new body/);
+});
+
+test("paused children disclose no arguments in either an open or a newly opened inspector", async t => {
+  const { add, emit, mount, inspect } = await recordedSession(t);
+  const parent = add("parent", "child", "first.ts");
+  emit("session_start", {});
+  const child = mount("child", "first.ts", "old body");
+  const open = await inspect();
+  assert.match(open(), /first\.ts/);
+  parent.message = parentResult("parent");
+  emit("message_end", { message: parent.message });
+  assert.equal(child.paint(), "");
+  assert.doesNotMatch(open(), /first\.ts/);
+  assert.doesNotMatch((await inspect())(), /first\.ts/);
+});
+
+test("a live child keeps its first partial result but cannot follow a sibling during an ID collision", async t => {
+  const { manager, add, emit, mount, runChild } = await recordedSession(t);
+  add("ancestor", "peer", "peer.ts");
+  emit("session_start", {});
+  const slot = runChild();
+  const card = mount("child", "first.ts", "live body");
+  emit("message_end", { message: parentResult("ancestor", "child") });
+  manager.appendMessage({ ...parentResult("parent"), nestedCalls: { complete: false, calls: [] } });
+  emit("session_tree", {});
+  assert.match(card.paint(), /live body/);
+
+  manager.branch(slot);
+  manager.appendMessage(parentResult("parent", "child", "sibling.ts"));
+  emit("session_tree", {});
+  assert.equal(card.paint(), "");
+  emit("turn_end", {});
+  assert.equal(card.paint(), "");
+  assert.match(mount("child", "sibling.ts", "new body").paint(), /sibling\.ts[\s\S]*new body/);
+});
+
+test("settled children skip unrelated events but still receive local results and parent revisions", async t => {
+  const { manager, add, mount, emit } = await recordedSession(t);
+  const parent = add("parent", "child", "first.ts");
+  emit("session_start", {});
+  const one = mount("child", "first.ts", "ONE");
+  const two = mount("child", "first.ts", "TWO");
+  const visits = t.mock.method(InvocationContinuity.prototype, "evidence");
+
+  const message = assistant({ type: "toolCall", name: "other", id: "next", arguments: {} });
+  emit("message_start", { message });
+  manager.appendMessage(message);
+  emit("message_end", { message });
+  emit("tool_execution_start", { toolCallId: "next", toolName: "other", args: {} });
+  emit("turn_end", {});
+  emit("agent_end", {});
+  const checkpoint = manager.appendCompaction("summary", parent.id, 100);
+  emit("session_compact", { compactionEntry: manager.getEntry(checkpoint) });
+  const content = [{ type: "text" as const, text: "ONE" }];
+  one.redraw(content);
+  two.redraw();
+  assert.equal(visits.mock.callCount(), 0);
+
+  content[0]!.text = "REPLACED";
+  one.redraw(content);
+  assert.match(one.paint(), /REPLACED/);
+  assert.match(two.paint(), /TWO/);
+  emit("message_start", { message: parentResult("parent") });
+  one.redraw(content);
+  assert.equal(one.paint() + two.paint(), "");
+
+  parent.message = parentResult("parent", "child", "fixed.ts");
+  emit("message_end", { message: parent.message });
+  emit("turn_end", {});
+  for (const card of [one, two]) {
+    assert.match(card.paint(), /fixed\.ts/);
+    assert.doesNotMatch(card.paint(), /first\.ts|ONE|REPLACED|TWO/);
+  }
+});
+
+test("a saved call serialized before its result does not duplicate the body or lose a call-only fallback", async t => {
+  const { manager, root, emit, resolver, close } = await nestedSession();
+  t.after(close);
+  const args = { query: "needle" };
+  const content = [{ type: "text" as const, text: "UNIQUE_BODY" }];
+  manager.appendMessage(assistant({ type: "toolCall", name: "lookup", id: "saved", arguments: args }));
+  manager.appendMessage({ role: "toolResult", toolName: "lookup", toolCallId: "saved", content, timestamp: 2, isError: false });
+  emit("session_start", { reason: "resume" });
+  const renderer = resolver("lookup", () => undefined)!;
+  const paint = (component: Component) => component.render(100).map(stripTerminalSequences).join(" ");
+
+  for (const separate of [true, false]) {
+    let redraw = false;
+    const context: RenderContext = { ...keybindings, args, state: {}, toolCallId: "saved", cwd: root, argsComplete: true,
+      executionStarted: true, isPartial: true, isError: false, durationMs: undefined, expanded: false, showImages: false,
+      outputPad: 1, lastComponent: undefined, invalidate() { redraw = true; } };
+    const call = renderer.renderCall!(args, theme, context);
+    const header = paint(call);
+    assert.match(header, /lookup/);
+    if (separate) {
+      for (const expanded of [false, true]) {
+        const options = { expanded, isPartial: false };
+        const result = renderer.renderResult!({ content, details: undefined }, options, theme, { ...context, ...options });
+        assert.equal((header + paint(result)).match(/UNIQUE_BODY/g)?.length, 1);
+      }
+    }
+
+    await Promise.resolve();
+    assert.equal(redraw, !separate);
+    assert.equal(paint(call).includes("UNIQUE_BODY"), !separate);
+  }
+});
+
+test("unrelated turns skip a saved direct placement but failures and duplicate results still displace it", async t => {
+  const { manager, root, emit, resolver, close } = await nestedSession();
+  t.after(close);
+  manager.appendMessage(readDeclaration);
+  const args = { path: "first.ts" };
+  manager.appendMessage(assistant({ type: "toolCall", name: "read", id: "history", arguments: args }));
+  const saved = { role: "toolResult" as const, toolCallId: "history", toolName: "read",
+    content: [{ type: "text" as const, text: "SAVED" }], timestamp: 1, isError: false };
+  const pin = manager.appendMessage(saved);
+  emit("session_start", {});
+  const context: RenderContext = { ...keybindings, args, state: {}, toolCallId: "history", cwd: root, argsComplete: true,
+    executionStarted: true, isPartial: false, isError: false, durationMs: undefined, expanded: true, showImages: false,
+    outputPad: 1, lastComponent: undefined, invalidate() {} };
+  const card = resolver("read", () => undefined)!.renderCall!(args, theme, context);
+  const paint = () => card.render(100).map(stripTerminalSequences).join(" ");
+  assert.match(paint(), /first\.ts.*SAVED/);
+
+  const visits = t.mock.method(InvocationContinuity.prototype, "evidence");
+  const message = assistant({ type: "toolCall", name: "other", id: "next", arguments: {} });
+  emit("message_start", { message });
+  emit("message_end", { message });
+  emit("tool_execution_start", { toolCallId: "next", toolName: "other", args: {} });
+  emit("turn_end", {});
+  emit("agent_end", {});
+  assert.equal(visits.mock.callCount(), 0);
+
+  const broken = { cwd: root, sessionManager: { getSessionId() { throw new Error("unavailable"); } } } as unknown as ExtensionContext;
+  emit("turn_end", {}, broken);
+  assert.equal(paint(), "");
+  emit("turn_end", {});
+  assert.match(paint(), /first\.ts.*SAVED/);
+
+  manager.appendMessage({ ...saved, content: [{ type: "text", text: "SECOND" }] });
+  emit("turn_end", {});
+  assert.equal(paint(), "");
+  manager.branch(pin);
+  emit("session_tree", {});
+  assert.equal(paint(), "");
+});
+
+test("a late child alias can displace a saved direct card before its first paint", async t => {
+  for (const delivery of ["start", "result", "rewrite"]) {
+    const { manager, root, emit, resolver, close } = await nestedSession();
+    try {
+      manager.appendMessage(readDeclaration);
+      const args = { path: "same.ts" };
+      const message = assistant({ type: "toolCall", name: "read", id: "alias", arguments: args });
+      message.content.push({ type: "toolCall", name: "codemode", id: "parent", arguments: {} });
+      emit("session_start", {});
+      emit("message_start", { message });
+      manager.appendMessage(message);
+      manager.appendMessage({ role: "toolResult", toolCallId: "alias", toolName: "read", isError: false, timestamp: 2,
+        content: [{ type: "text", text: "DIRECT" }] });
+      const prior = delivery === "rewrite" ? manager.getEntry(manager.appendMessage(parentResult("parent"))) : undefined;
+      emit("turn_end", {});
+      const context: RenderContext = { ...keybindings, args, state: {}, toolCallId: "alias", cwd: root, argsComplete: true,
+        executionStarted: true, isPartial: false, isError: false, durationMs: undefined, expanded: true, showImages: false,
+        outputPad: 1, lastComponent: undefined, invalidate() {} };
+      const card = resolver("read", () => undefined)!.renderCall!(args, theme, context);
+
+      if (delivery === "start") {
+        emit("tool_execution_start", { parentToolCallId: "parent", toolCallId: "alias", toolName: "read", args });
+      } else {
+        const result: ToolResultMessage = { ...parentResult("parent"), nestedCalls: { complete: true, calls: [
+          { id: "alias", name: "read", status: "ok", arguments: args },
+        ] } };
+        if (prior?.type === "message") {
+          prior.message = result;
+          emit("message_end", { message: result });
+        } else manager.appendMessage(result);
+        emit("turn_end", {});
+      }
+      assert.deepEqual(card.render(100), [], delivery);
+    } finally { await close(); }
+  }
+});
+
+test("a byte-only recording preserves only the matching live patch, including late group mounts", async t => {
+  const { manager, emit, resolver, root, close } = await nestedSession();
+  t.after(close);
+  const args = { input: "*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch" };
+  const child = { parentToolCallId: "parent", toolCallId: "child", toolName: "apply_patch" };
+  const msg = assistant({ type: "toolCall", id: "parent", name: "codemode", arguments: {} });
+  const saved: ToolResultMessage = { ...parentResult("parent"), nestedCalls: { complete: false, calls: [
+    { id: "child", name: child.toolName, status: "ok", argumentsBytes: Buffer.byteLength(JSON.stringify(args)) },
+  ] } };
+  const renderer = resolver(child.toolName, () => undefined)!;
+  function mount(input = args.input) {
+    const copy = { input };
+    const context: RenderContext = { ...keybindings, args: copy, state: {}, cwd: root, toolCallId: child.toolCallId,
+      expanded: true, argsComplete: true, executionStarted: true, isPartial: false, isError: false,
+      durationMs: undefined, showImages: true, outputPad: 1, lastComponent: undefined, invalidate() {} };
+    const call = renderer.renderCall!(copy, theme, context);
+    return () => call.render(100).map(stripTerminalSequences).join(" ");
+  }
+
+  emit("session_start", {});
+  manager.appendMessage({ ...readDeclaration, toolsAdded: [{ name: child.toolName, description: "Patch files",
+    parameters: { type: "object", required: ["input"], properties: { input: { type: "string", description: "Codex apply_patch text" } } } }] });
+  emit("message_start", { message: msg });
+  manager.appendMessage(msg);
+  emit("message_end", { message: msg });
+  emit("tool_execution_start", { toolCallId: "parent", toolName: "codemode", args: {} });
+  emit("tool_execution_start", { ...child, args });
+  const early = mount();
+  emit("tool_execution_end", { ...child, result: { content: [] }, isError: false });
+  emit("message_start", { message: saved });
+  const entry = manager.getEntry(manager.appendMessage(saved));
+  emit("message_end", { message: saved });
+  emit("turn_end", {});
+  emit("agent_end", {});
+
+  assert.match(mount()(), /Requested changes/);
+  assert.match(early(), /Requested changes/);
+  assert.doesNotMatch(mount(args.input.replace("new", "bad"))(), /Requested changes/);
+
+  assert.ok(entry?.type === "message");
+  entry.message = { ...saved, timestamp: 3 };
+  emit("message_end", { message: entry.message });
+  emit("turn_end", {});
+  assert.doesNotMatch(mount()(), /Requested changes/);
+  emit("session_start", {});
+  assert.doesNotMatch(mount()(), /Requested changes/);
+});
+
+test("placements of one stored slot share preparation and paint without reading the branch", async t => {
+  const compile = t.mock.fn(compileProjection);
+  const { manager, emit, resolver, root, close } = await nestedSession(compile);
+  t.after(close);
+  manager.appendMessage(readDeclaration);
+  let argumentScans = 0;
+  const args = new Proxy({ path: "one.ts" }, { ownKeys(target) { argumentScans++; return Reflect.ownKeys(target); } });
+  manager.appendMessage(assistant({ type: "toolCall", id: "one", name: "read", arguments: args }));
+  let scans = 0;
+  const details = new Proxy({ lines: 1 }, { ownKeys(target) { scans++; return Reflect.ownKeys(target); } });
+  const content = [{ type: "text" as const, text: "ONE_BODY" }];
+  manager.appendMessage({ role: "toolResult", toolCallId: "one", toolName: "read", isError: false,
+    details, content, timestamp: 2 });
+  emit("session_start", {});
+  const getEntry = t.mock.method(manager, "getEntry");
+  const getBranch = t.mock.method(manager, "getBranch");
+  const renderer = resolver("read", () => undefined)!;
+  const context = (): RenderContext => ({ ...keybindings, args, cwd: root, state: {},
+    toolCallId: "one", expanded: true, isPartial: false, isError: false, argsComplete: true, executionStarted: true,
+    durationMs: 2000, showImages: false, outputPad: 1, lastComponent: undefined, invalidate() {} });
+  const mount = () => renderer.renderCall!(args, theme, context());
+  const current = context();
+  const before = argumentScans;
+  const first = renderer.renderCall!(args, theme, current);
+  assert.equal(argumentScans - before, 1);
+  const baseline = scans;
+  assert.ok(baseline > 0);
+  const cards = [first, mount(), mount()];
+  assert.equal(compile.mock.callCount(), 0);
+  args.path = "changed.ts";
+  content[0]!.text = "CHANGED_AFTER_PUBLICATION";
+  for (const card of cards) for (const width of [80, 100]) {
+    const paint = card.render(width).map(stripTerminalSequences).join(" ");
+    assert.match(paint, /one\.ts.*ONE_BODY/);
+    assert.doesNotMatch(paint, /2\.0s/);
+  }
+  for (let i = 0; i < 3; i++) {
+    const stale = renderer.renderResult!({ content: [{ type: "text", text: "stale" }], details },
+      { expanded: true, isPartial: false }, theme, current);
+    assert.doesNotMatch(stale.render(100).join(" "), /stale/);
+  }
+  assert.equal(scans, baseline);
+  assert.equal(compile.mock.callCount(), 1);
+  assert.equal(getEntry.mock.callCount() + getBranch.mock.callCount(), 0);
+});
+
+test("optional child placement never changes the direct card or its next delivery", async () => {
+  async function trace(mount: "none" | "before" | "after" | "parts" | "snapshot", collision: boolean) {
+    const { root, manager, emit, resolver, close } = await nestedSession();
+    try {
+      manager.appendMessage(readDeclaration);
+      const parent: ToolCall = { type: "toolCall", id: "p", name: "codemode", arguments: {} };
+      const direct: ToolCall = { type: "toolCall", id: "direct", name: "read", arguments: { path: "direct.ts" } };
+      const message = assistant(parent);
+      message.content.push(direct);
+      emit("session_start", {});
+      emit("agent_start", {});
+      emit("message_start", { message });
+      manager.appendMessage(message);
+      emit("message_end", { message });
+      emit("tool_execution_start", { toolCallId: "p", toolName: "codemode", args: parent.arguments });
+
+      const renderer = resolver("read", () => undefined)!;
+      function place(id: string, args: unknown) {
+        const context: RenderContext = { ...keybindings, args, state: {}, toolCallId: id, cwd: root,
+          argsComplete: true, executionStarted: false, isPartial: false, isError: false, durationMs: undefined,
+          expanded: true, showImages: false, outputPad: 1, lastComponent: undefined, invalidate() {} };
+        const call = renderer.renderCall!(args, theme, context) as RowComponent;
+        let body: Component | undefined;
+        return {
+          call,
+          deliver(text: string) {
+            body = renderer.renderResult!({ content: [{ type: "text", text }], details: undefined },
+              { expanded: true, isPartial: false }, theme, context);
+          },
+          paint: () => [...call.render(100), ...body?.render(100) ?? []].map(stripTerminalSequences).join(" "),
+        };
+      }
+
+      const card = place(direct.id, direct.arguments);
+      const id = collision ? direct.id : "nested";
+      const edge = { toolCallId: id, toolName: "read", parentToolCallId: "p", args: { path: "nested.ts" } };
+      let child = mount === "before" ? place(id, edge.args) : undefined;
+      emit("tool_execution_start", edge);
+      if (mount !== "none") child ??= place(id, edge.args);
+      if (mount === "parts") child!.call[compositionParts].source.render(80);
+      if (mount === "snapshot") child!.call[compositionParts].admitNested({ identity: "p/n", arguments: { path: "owned.ts" }, complete: true });
+      emit("tool_execution_end", { ...edge, result: {}, isError: false });
+      child?.deliver("NESTED");
+      if (child && !collision && mount !== "snapshot") assert.match(child.paint(), /Read nested\.ts.*NESTED/);
+      card.deliver("CALLBACK");
+      const before = card.paint();
+
+      if (mount === "snapshot") child!.call[compositionParts].withdraw();
+      const saved = manager.appendMessage({ role: "toolResult", toolCallId: direct.id, toolName: "read",
+        isError: false, timestamp: 2, content: [{ type: "text", text: "STORED" }] });
+      emit("turn_end", { toolResultEntryIds: [saved] });
+      const after = card.paint();
+      card.deliver("LATE");
+      assert.equal(card.paint(), after);
+      return { before, after };
+    } finally { await close(); }
+  }
+
+  for (const collision of [true, false]) {
+    const standalone = await trace("none", collision);
+    assert.equal(standalone.before.includes("CALLBACK"), !collision);
+    assert.match(standalone.after, /Read direct\.ts.*STORED/);
+    for (const mount of ["before", "after", "parts", "snapshot"] as const) {
+      assert.deepEqual(await trace(mount, collision), standalone, mount);
+    }
+  }
+});
+
+test("a first write follows the current parent without suspending an older namesake", async t => {
+  const { manager, add, mount, emit, runChild } = await recordedSession(t);
+  add("parent", "previous", "previous.ts");
+  emit("session_start", {});
+  const older = mount("previous", "previous.ts", "PREVIOUS");
+  runChild();
+  const current = mount("child", "first.ts", "LIVE");
+  const message = parentResult("parent", "child", "first.ts");
+  for (const hook of ["message_start", "message_end"]) {
+    emit(hook, { message });
+    assert.match(current.paint(), /LIVE/);
+    assert.match(older.paint(), /PREVIOUS/);
+  }
+  manager.appendMessage(message);
+  emit("tool_execution_start", { toolCallId: "long", toolName: "waiting" });
+  assert.match(current.paint(), /LIVE/);
+  assert.match(older.paint(), /PREVIOUS/);
+});
+
+for (const order of ["before", "between", "after", "incomplete"] as const) {
+  test("first summary corrected " + order + " our handlers settles at the next sibling", async t => {
+    const { manager, mount, emit, runChild } = await recordedSession(t);
+    emit("session_start", {});
+    runChild();
+    const current = mount("child", "first.ts", "LIVE");
+    const message = parentResult("parent", "child", "first.ts");
+    const correct = () => { message.nestedCalls!.calls[0]!.arguments = { path: "corrected.ts" }; };
+    if (order === "before") correct();
+    if (order === "incomplete") message.nestedCalls = { complete: false, calls: [] };
+    emit("message_start", { message });
+    if (order === "between") correct();
+    emit("message_end", { message });
+    if (order === "after") correct();
+
+    if (order === "before" || order === "between") assert.equal(current.paint(), "");
+    else assert.match(current.paint(), /LIVE/);
+    manager.appendMessage(message);
+    emit("tool_execution_start", { toolCallId: "long", toolName: "waiting" });
+    if (order === "incomplete") {
+      assert.match(current.paint(), /first\.ts[\s\S]*LIVE/);
+    } else {
+      assert.match(current.paint(), /corrected\.ts/);
+      current.deliver("unproven");
+      assert.doesNotMatch(current.paint(), /first\.ts|LIVE|unproven/);
+    }
+  });
+}
+
+test("releasing one write cannot publish through a different parent's open write", async t => {
+  const { add, mount, emit } = await recordedSession(t);
+  const first = add("first", "one", "one.ts");
+  const second = add("second", "two", "two.ts");
+  emit("session_start", {});
+  const one = mount("one", "one.ts", "one body");
+  emit("message_start", { message: parentResult("first", "shared") });
+  emit("message_start", { message: parentResult("second", "shared") });
+  const late = mount("shared", "unknown.ts", "disputed");
+  assert.equal(late.paint(), "");
+  first.message = parentResult("first", "one", "corrected.ts");
+  emit("message_end", { message: first.message });
+  emit("tool_execution_start", { toolCallId: "next", toolName: "waiting" });
+  assert.equal(one.paint(), "", "a sibling start cannot close an existing-entry edit");
+  assert.equal(late.paint(), "");
+
+  second.message = parentResult("second", "shared", "restored.ts");
+  emit("message_end", { message: second.message });
+  emit("turn_end", {});
+  assert.match(one.paint(), /corrected\.ts/);
+  assert.match(late.paint(), /restored\.ts/);
+  assert.doesNotMatch(late.paint(), /disputed/);
+});
+
+test("a retry during another announcement cannot publish that intermediate record", async t => {
+  const { manager, add, emit, mount } = await recordedSession(t);
+  const parent = add("parent", "child", "first.ts");
+  emit("session_start", {});
+  const child = mount("child", "first.ts", "previous");
+  emit("message_end", { message: parent.message });
+  t.mock.method(manager, "getLeafId", () => { throw new Error("unavailable"); }, { times: 1 });
+  emit("turn_end", {});
+  parent.message = parentResult("parent", "child", "intermediate.ts");
+  emit("message_end", { message: parent.message });
+  assert.equal(child.paint(), "");
+  parent.message = parentResult("parent", "child", "confirmed.ts");
+  emit("agent_end", {});
+  assert.match(child.paint(), /confirmed\.ts/);
+  assert.doesNotMatch(child.paint(), /previous|intermediate/);
+});
+
+test("an unconsumed delivery cannot cross a correction at first append", async t => {
+  const { manager, emit, mount } = await recordedSession(t);
+  emit("session_start", {});
+  const message = assistant({ type: "toolCall", id: "parent", name: "codemode", arguments: {} });
+  emit("message_start", { message });
+  manager.appendMessage(message);
+  emit("message_end", { message });
+  const edge = { parentToolCallId: "parent", toolCallId: "child", toolName: "read" };
+  emit("tool_execution_start", { ...edge, args: { path: "first.ts" } });
+  const child = mount("child", "first.ts", "previous");
+  const content = [{ type: "text" as const, text: "stale delivery" }];
+  emit("tool_execution_end", { ...edge, result: { content }, isError: false });
+  const notice = parentResult("parent", "child", "first.ts");
+  emit("message_start", { message: notice });
+  emit("message_end", { message: notice });
+  manager.appendMessage(parentResult("parent", "child", "confirmed.ts"));
+  emit("turn_end", {});
+  child.redraw(content);
+  assert.match(child.paint(), /confirmed\.ts/);
+  assert.doesNotMatch(child.paint(), /previous|stale delivery/);
+});
+
+for (const started of [false, true]) {
+  test(`reused parent and child IDs require a current edge (start observed: ${started})`, async t => {
+    const { manager, add, mount, emit } = await recordedSession(t);
+    const parent = add("parent", "child", "older.ts");
+    emit("session_start", {});
+    const older = mount("child", "older.ts", "original");
+    emit("message_end", { message: parent.message });
+    emit("turn_end", {});
+
+    const message = assistant({ type: "toolCall", id: "parent", name: "codemode", arguments: {} });
+    emit("message_start", { message });
+    manager.appendMessage(message);
+    emit("message_end", { message });
+    emit("tool_execution_start", { toolCallId: "parent", toolName: "codemode" });
+    const edge = { parentToolCallId: "parent", toolCallId: "child", toolName: "read" };
+    if (started) emit("tool_execution_start", { ...edge, args: { path: "current.ts" } });
+    const current = started ? mount("child", "current.ts", "partial") : undefined;
+    if (current) assert.match(current.paint(), /current\.ts[\s\S]*partial/);
+
+    const content = [{ type: "text" as const, text: "new result" }];
+    emit("tool_execution_end", { ...edge, result: { content }, isError: false });
+    older.redraw(content);
+    assert.match(older.paint(), /older\.ts/);
+    assert.doesNotMatch(older.paint(), /original|partial|new result/);
+    if (current) {
+      assert.doesNotMatch(current.paint(), /partial/);
+      current.redraw(content);
+      assert.match(current.paint(), /current\.ts[\s\S]*new result/);
+    }
+  });
+}
+
+test("a bare end, a reused array or a copy cannot prove execution of a revised request", async t => {
+  const { add, mount, emit } = await recordedSession(t);
+  const parent = add("parent", "child", "first.ts");
+  emit("session_start", {});
+  const one = mount("child", "first.ts", "old", true);
+  const two = mount("child", "first.ts", "old", true);
+  parent.message = parentResult("parent", "child", "changed.ts");
+  emit("message_end", { message: parent.message });
+  const content = [{ type: "text" as const, text: "verified" }];
+  const delivery = { toolCallId: "child", toolName: "read", parentToolCallId: "parent", result: { content }, isError: false };
+  emit("tool_execution_end", delivery);
+  emit("turn_end", {});
+  one.redraw(content);
+  assert.doesNotMatch(one.paint(), /verified/);
+  emit("tool_execution_end", { ...delivery, parentToolCallId: "other" });
+  one.redraw(content);
+  assert.doesNotMatch(one.paint(), /verified/);
+  emit("tool_execution_end", delivery);
+  one.redraw(structuredClone(content));
+  two.deliver("unrelated");
+  assert.doesNotMatch(one.paint() + two.paint(), /verified|unrelated/);
+  one.redraw(content);
+  assert.match(one.paint(), /changed\.ts/);
+  assert.doesNotMatch(one.paint(), /verified/);
+  const fresh = [{ type: "text" as const, text: "bare end" }];
+  emit("tool_execution_end", { ...delivery, result: { content: fresh } });
+  two.redraw(fresh);
+  assert.doesNotMatch(two.paint(), /bare end/);
+  one.deliver("replay");
+  assert.doesNotMatch(one.paint(), /replay/);
+  assert.doesNotMatch(two.paint(), /verified/);
+});
+
+test("a late hint cannot reactivate a removed child, but an explicit snapshot can take over", async t => {
+  const { add, mount, emit } = await recordedSession(t);
+  const parent = add("parent", "child", "first.ts");
+  emit("session_start", {});
+  emit("message_start", { message: parent.message });
+  const late = mount("child", "first.ts", "disputed");
+  parent.message = parentResult("parent");
+  emit("message_end", { message: parent.message });
+  emit("agent_end", {});
+  late.deliver("copy");
+  assert.equal(late.paint(), "");
+  const parts = (late.call as RowComponent)[compositionParts];
+  assert.equal(parts.admitNested({ identity: "own", arguments: null, complete: true }), true);
+  late.deliver("stale");
+  assert.match(late.paint(), /null/);
+  assert.doesNotMatch(late.paint(), /first|copy|stale|disputed/);
+  parts.withdraw();
+  late.redraw();
+  assert.equal(late.paint(), "");
+  assert.equal(parts.admitNested({ identity: "other", arguments: null, complete: true }), false);
+  assert.equal(parts.admitNested({ identity: "own", arguments: { answer: 42 }, complete: true }), true);
+  emit("session_start", {});
+  assert.equal(parts.admitNested({ identity: "own", arguments: null, complete: true }), false);
+});
+
+test("generated child histories keep each delivered body with its own request and branch", async t => {
+  const { manager, add, emit, mount } = await recordedSession(t);
+  add("ancestor", "peer", "peer.ts");
+  const parent = add("parent", "child", "file0.ts");
+  assert.ok(parent.parentId);
+  manager.branch(parent.parentId);
+  const sibling = manager.appendMessage(parentResult("parent", "child", "sibling.ts"));
+  manager.branch(parent.parentId);
+  const incomplete = manager.appendMessage({ ...parentResult("parent"), nestedCalls: { complete: false, calls: [] } });
+
+  for (let seed = 1; seed <= 64; seed++) {
+    let state = Math.imul(seed, 0x9e3779b1);
+    const pick = <T>(...items: T[]) => {
+      state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+      return items[Math.floor(state / 2 ** 32 * items.length)]!;
+    };
+
+    let path = "file0.ts";
+    let paused = false, revised = false;
+    const lateBinding = seed % 4 === 0;
+    parent.message = parentResult("parent", lateBinding ? "other" : "child", path);
+    manager.branch(parent.id);
+    emit("session_start", {});
+
+    // The model tracks only the last accepted delivery for each mounted card.
+    const cards = new Map<ReturnType<typeof mount>, string | undefined>();
+    const trace: string[] = [];
+    const check = () => {
+      for (const [card, body] of cards) {
+        const text = card.paint();
+        const why = `seed ${seed}, ${trace.join(" → ")}: ${text}`;
+        if (paused) assert.equal(text, "", why);
+        else {
+          const expected = body === undefined ? [path] : [path, body];
+          assert.deepEqual(text.match(/\w+\.ts|BODY\d+/g), expected, why);
+        }
+      }
+    };
+
+    for (let i = 0; i < 16; i++) {
+      const action = i === 0 ? "mount" : i === 1 && lateBinding ? "announce"
+        : pick("announce", "omit", "mount", "deliver", "error", "partial", "redraw", "compact", "turn_end", "agent_end");
+      if (action === "turn_end" && pick(true, false)) {
+        const omit = pick(true, false);
+        trace.push(omit ? "context_edit:omit" : "context_edit:replace");
+        manager.appendContextEdit(parent.id, omit ? null : { content: [{ type: "text", text: "redacted" }] });
+      }
+      trace.push(action);
+      const body = `BODY${i}`;
+      if (action === "mount") {
+        cards.set(mount("child", path, body, pick(true, false)), paused || revised ? undefined : body);
+      } else if (action === "deliver") {
+        const card = pick(...cards.keys());
+        card.deliver(body);
+        if (!paused && cards.get(card) !== undefined) cards.set(card, body);
+      } else if (action === "error" || action === "partial") {
+        // The recorded child succeeded. Neither callback can replace the last accepted body.
+        pick(...cards.keys()).redraw([{ type: "text", text: body }], action);
+      } else if (action === "redraw") {
+        for (const card of cards.keys()) card.redraw();
+      } else if (action === "compact") {
+        const checkpoint = manager.appendCompaction("summary", parent.id, 1);
+        emit("session_compact", { compactionEntry: manager.getEntry(checkpoint) });
+      } else if (action === "announce" || action === "omit") {
+        paused = true;
+        for (const card of cards.keys()) cards.set(card, undefined);
+        const message = parentResult("parent", action === "omit" ? undefined : "child");
+        if (pick(true, false)) parent.message = message;
+        emit("message_end", { message });
+      } else {
+        if (paused) {
+          revised = true;
+          path = `file${i}.ts`;
+          parent.message = parentResult("parent", "child", path);
+        }
+        if (paused && pick(true, false)) {
+          trace.push("retry");
+          t.mock.method(manager, "getLeafId", () => { throw new Error("unavailable"); }, { times: 1 });
+          emit(action, {});
+          for (const card of cards.keys()) card.redraw();
+          check();
+          emit("session_tree", {});
+        } else emit(action, {});
+        paused = false;
+      }
+      await Promise.resolve();
+      check();
+    }
+
+    if (!paused && pick(true, false)) {
+      trace.push("collision");
+      emit("message_end", { message: parentResult("ancestor", "child") });
+      check();
+    }
+
+    for (const leaf of pick([sibling], [incomplete, sibling])) {
+      manager.branch(leaf);
+      emit("session_tree", {});
+      for (const card of cards.keys()) {
+        const why = `seed ${seed}, ${trace.join(" → ")} → ${leaf === sibling ? "sibling" : "incomplete"}`;
+        assert.equal(card.paint(), "", why);
+        card.redraw();
+        assert.equal(card.paint(), "", why);
+      }
+    }
+    emit("agent_end", {});
+    for (const card of cards.keys()) assert.equal(card.paint(), "", `seed ${seed}, after branch settlement`);
+    assert.match(mount("child", "sibling.ts", "FRESH").paint(), /sibling\.ts[\s\S]*FRESH/);
+  }
+});
+
+test("corrections and removals belong to a result pin, independently of mounted cards", async t => {
+  const { manager, fork, add, emit, mount } = await recordedSession(t);
+  const parent = add("parent", "child", "old.ts");
+  const pin = parent.id;
+  const slot = parent.parentId!;
+  manager.branch(slot);
+  const other = manager.appendMessage(parentResult("parent", "child", "other.ts"));
+  for (const count of [0, 1, 3]) for (const change of ["edit", "remove", "bytes", "same"]) {
+    manager.branch(pin);
+    parent.message = parentResult("parent", "child", "old.ts");
+    if (change === "bytes") {
+      parent.message.nestedCalls = { complete: false, calls: [{ id: "child", name: "read", argumentsBytes: 9100, status: "ok" }] };
+    }
+    emit("session_start", {});
+    const before = Array.from({ length: count }, () => mount("child", "old.ts", "original"));
+    emit("message_start", { message: parent.message });
+    const removed = change === "remove" || change === "bytes";
+    const path = change === "edit" ? "edited.ts" : "old.ts";
+    parent.message = removed ? { ...parentResult("parent"), nestedCalls: { calls: [], complete: false } }
+      : parentResult("parent", "child", path);
+    emit("message_end", { message: parent.message });
+    emit("turn_end", {});
+    for (const card of before) assert.doesNotMatch(card.paint(), /original/);
+
+    for (const returnToPin of [false, true]) {
+      if (returnToPin) {
+        manager.branch(fork);
+        emit("session_tree", {});
+        manager.branch(pin);
+        emit("session_tree", {});
+      }
+      for (const args of ["old.ts", "edited.ts"]) {
+        const card = mount("child", args, "replayed");
+        card.deliver("copy");
+        const rendered = card.paint();
+        assert.doesNotMatch(rendered, /original|replayed|copy/);
+        if (!removed) assert.ok(rendered.includes(path), [change, count, args, rendered].join(" "));
+        else if (args === "old.ts" || change === "bytes") assert.equal(rendered, "");
+        else assert.match(rendered, /edited\.ts/);
+      }
+    }
+    manager.branch(other);
+    emit("session_tree", {});
+    assert.match(mount("child", "other.ts", "independent").paint(), /other\.ts[\s\S]*independent/);
+    manager.branch(pin);
+    emit("session_start", {});
+    assert.match(mount("child", path, "new session").paint(), /new session/);
+  }
+});
+
+test("a direct start with the same ID cannot erase the live child or defeat a complete removal", async t => {
+  for (const first of ["direct", "child"]) for (const late of [false, true]) {
+    const { manager, emit, mount } = await recordedSession(t);
+    const parent: ToolCall = { type: "toolCall", id: "p", name: "codemode", arguments: {} };
+    const direct: ToolCall = { type: "toolCall", id: "p/1", name: "bash", arguments: { command: "true" } };
+    const message = assistant(parent);
+    message.content.push(direct);
+    emit("session_start", {});
+    emit("agent_start", {});
+    emit("message_start", { message });
+    emit("message_end", { message });
+    const messageEntryId = manager.appendMessage(message);
+    const start = (call: ToolCall) => emit("tool_execution_start", { toolCallId: call.id, toolName: call.name, args: call.arguments });
+    start(parent);
+    const edge = { parentToolCallId: "p", toolCallId: "p/1", toolName: "read" };
+    if (first === "direct") start(direct);
+    emit("tool_execution_start", { ...edge, args: { path: "child.ts" } });
+    const card = mount("p/1", "child.ts", "provisional");
+    if (first === "child") start(direct);
+    assert.match(card.paint(), /child\.ts/);
+
+    const end = () => emit("tool_execution_end", { ...edge, result: { content: [] }, isError: false });
+    if (!late) end();
+    const saved = { ...parentResult("p"), nestedCalls: { complete: true, calls: [] } };
+    emit("message_start", { message: saved });
+    emit("message_end", { message: saved });
+    const pin = manager.appendMessage(saved);
+    emit("turn_end", { messageEntryId, toolResultEntryIds: [pin] });
+    emit("agent_end", {});
+    if (late) end();
+    assert.equal(card.paint(), "");
+    assert.equal(mount("p/1", "child.ts", "replay").paint(), "");
+  }
+});
+
+test("a correction still protects a new card while the tip is unreadable and after a later removal", async t => {
+  for (const failure of ["getSessionId", "getLeafId", "getBranch"] as const) {
+    const { manager, add, emit, mount } = await recordedSession(t);
+    const parent = add("parent", "child", "original.ts");
+    emit("session_start", {});
+    const revise = (message: ToolResultMessage) => {
+      emit("message_start", { message: parent.message });
+      parent.message = message;
+      emit("message_end", { message });
+      emit("turn_end", {});
+    };
+    revise(parentResult("parent", "child", "corrected.ts"));
+
+    if (failure === "getBranch") manager.appendMessage({ role: "user", content: "append", timestamp: 3 });
+    if (failure === "getBranch") t.mock.method(manager, "getEntry", () => undefined, { times: 1 });
+    t.mock.method(manager, failure, () => { throw Error("offline"); }, { times: 1 });
+    emit("session_tree", {});
+    const during = mount("child", "original.ts", "stale");
+    assert.equal(during.paint(), "");
+    emit("session_tree", {});
+    assert.match(during.paint(), /corrected\.ts/);
+    assert.doesNotMatch(during.paint(), /stale|original\.ts/);
+
+    revise(parentResult("parent"));
+    for (const path of ["original.ts", "corrected.ts"]) assert.equal(mount("child", path, "replay").paint(), "");
+    const independent = mount("child", "other.ts", "unproven").paint();
+    assert.match(independent, /other\.ts/);
+    assert.doesNotMatch(independent, /unproven/);
+  }
+});
+
+test("another mount and a handoff cannot forget a revision or resurrect its discarded result", async t => {
+  const { add, emit, mount } = await recordedSession(t);
+  const parent = add("parent", "child", "a.ts");
+  emit("session_start", {});
+  const card = mount("child", "a.ts", "original");
+  for (const path of ["b.ts", "a.ts"]) {
+    parent.message = parentResult("parent", "child", path);
+    emit("message_end", { message: parent.message });
+    emit("turn_end", {});
+  }
+  const parts = (card.call as RowComponent)[compositionParts];
+  assert.ok(parts.admitNested({ identity: "explicit", arguments: null, complete: true }));
+  assert.match(card.paint(), /null/);
+  const late = mount("child", "a.ts", "original");
+  parts.withdraw();
+  assert.equal(card.paint(), "");
+  assert.match(late.paint(), /a\.ts/);
+  assert.doesNotMatch(late.paint(), /original/);
+});
+
+test("new duplicate parents do not revoke an older pin, but a concurrent edit does", async t => {
+  const { manager, add, emit, mount } = await recordedSession(t);
+  for (const id of ["", "parent"]) for (const edit of [false, true]) {
+    const previous = add(id, "previous", "old.ts");
+    emit("session_start", {});
+    const before = mount("previous", "old.ts", "EXISTING");
+    const call: ToolCall = { type: "toolCall", id, name: "codemode", arguments: {} };
+    const message = assistant(call);
+    message.content.push(structuredClone(call));
+    emit("message_start", { message });
+    const messageEntryId = manager.appendMessage(message);
+    emit("message_end", { message });
+    const toolResultEntryIds = [];
+    for (const child of ["a", "b"]) {
+      const result = parentResult(id, child, child + ".ts");
+      emit("message_start", { message: result });
+      emit("message_end", { message: result });
+      toolResultEntryIds.push(manager.appendMessage(result));
+    }
+    if (edit) emit("message_end", { message: previous.message });
+    emit("turn_end", { messageEntryId, toolResultEntryIds });
+    assert.equal(before.paint().includes("EXISTING"), !edit);
+  }
+});
+
+test("a failed read before the assistant commits preserves the original stream only", async t => {
+  const { manager, emit, mount } = await recordedSession(t);
+  for (const mode of ["original", "duplicate", "other"]) {
+    emit("session_start", {});
+    const parent: ToolCall = { type: "toolCall", id: "p", name: "codemode", arguments: {} };
+    const message = assistant(parent);
+    if (mode === "duplicate") message.content.push(structuredClone(parent));
+    emit("message_start", { message });
+    emit("message_end", { message });
+    const edge = { parentToolCallId: "p", toolCallId: "child", toolName: "read" };
+    t.mock.method(manager, "getLeafId", () => { throw new Error("retry"); }, { times: 1 });
+    emit("tool_execution_start", { ...edge, args: { path: "first.ts" } });
+    const content = [{ type: "text" as const, text: "SAMPLE" }];
+    emit("tool_execution_end", { ...edge, result: { content }, isError: false, durationMs: 1 });
+    if (mode === "other") emit("message_start", { message: structuredClone(message) });
+    manager.appendMessage(structuredClone(message));
+    emit("session_tree", {});
+    const card = mount("child", "first.ts", "stale");
+    card.redraw(content);
+    assert.equal(card.paint().includes("SAMPLE"), mode === "original", mode);
+    if (mode === "original") assert.match(card.paint(), /Read first\.ts/);
+  }
+});
+
+test("a dormant restriction cannot turn a failed read on another branch into a pending write", async t => {
+  const { manager, fork, add, emit, mount } = await recordedSession(t);
+  const old = add("old", "child", "old.ts");
+  emit("session_start", {});
+  emit("message_start", { message: old.message });
+  old.message = parentResult("old");
+  emit("message_end", { message: old.message });
+  emit("turn_end", {});
+
+  manager.branch(fork);
+  add("other", "child", "other.ts");
+  emit("session_tree", {});
+  t.mock.method(manager, "getLeafId", () => { throw Error("offline"); }, { times: 1 });
+  emit("session_tree", {});
+  const card = mount("child", "other.ts", "while offline");
+  assert.equal(card.paint(), "");
+  emit("session_tree", {});
+  card.deliver("current");
+  assert.match(card.paint(), /other\.ts[\s\S]*current/);
 });

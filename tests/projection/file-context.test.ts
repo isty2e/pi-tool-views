@@ -69,8 +69,8 @@ test("patch decoding is shared with semantic composition and does not change the
     properties: { input: { type: "string", description: "Patch text" } } } } };
   const prepared = new CallPreparations({ compile: compileProjection, compare: buildDiffPresentation }).prepare(declaration, { input: patch });
   const request = structuredClone(prepared.request);
-  const ordinary = buildDiffPresentation(prepared.request, undefined);
-  const reused = buildDiffPresentation(prepared.request, undefined, { prepared: prepared.changes! });
+  const ordinary = buildDiffPresentation(prepared.request, undefined, { timeoutMs: 500 });
+  const reused = buildDiffPresentation(prepared.request, undefined, { timeoutMs: 500, prepared: prepared.changes! });
   assert.deepEqual(reused, ordinary);
   assert.deepEqual(prepared.request, request);
   assert.equal(prepareFiles(prepared, directory).targets.length, 1);

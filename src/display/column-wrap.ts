@@ -5,6 +5,7 @@ import { isolateStyles, singleCellLineWidth } from "./text.ts";
 
 const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : undefined;
 const styles = /\x1b(?:\[[0-9;]*m|\]8;[^\x07\x1b]*(?:\x07|\x1b\\))/g;
+const singleColor = /^(?:38|48);(?:5;\d{1,3}|2;\d{1,3};\d{1,3};\d{1,3})$/;
 const unsupportedText = /[\x00-\x1f\x7f-\x9f]/;
 const attributes = new Set([0, 1, 2, 3, 4, 5, 7, 8, 9, 22, 23, 24, 25, 27, 28, 29, 39, 49]);
 
@@ -29,6 +30,43 @@ function canReopenStyle(style: string): boolean {
       && !(code >= 90 && code <= 97) && !(code >= 100 && code <= 107)) return false;
   }
   return true;
+}
+
+// For single-cell text, each escape just shifts the next cut. Only carry the
+// foreground and background; other styles need the host's full state tracker.
+function wrapColorColumns(text: string, width: number, remaining: number): string[] | undefined {
+  const rows: string[] = [];
+  let start = 0, cut = width;
+  let foreground = "", background = "", prefix = "";
+
+  const emitThrough = (end: number) => {
+    while (cut <= end && remaining > width) {
+      rows.push(isolateStyles(prefix + text.slice(start, cut)));
+      const colors = foreground && background ? foreground + ";" + background : foreground || background;
+      prefix = colors ? "\x1b[" + colors + "m" : "";
+      start = cut;
+      cut += width;
+      remaining -= width;
+    }
+  };
+
+  for (const match of text.matchAll(styles)) {
+    emitThrough(match.index);
+    const code = match[0].slice(2, -1);
+    if (code === "0") foreground = background = "";
+    else if (code === "39") foreground = "";
+    else if (code === "49") background = "";
+    else {
+      if (!singleColor.test(code) || /;0\d/.test(code) || !canReopenStyle(match[0])) return undefined;
+      if (code.startsWith("38;")) foreground = code;
+      else background = code;
+    }
+    cut += match[0].length;
+  }
+
+  emitThrough(text.length);
+  rows.push(isolateStyles(prefix + text.slice(start)));
+  return rows;
 }
 
 function wrapStyledRuns(text: string, width: number, singleCell: boolean): string[] | undefined {
@@ -86,6 +124,11 @@ export function wrapPaintedColumns(text: string, width: number): readonly string
   if (width <= 0) return [""];
   const columns = singleCellLineWidth(text);
   if ((columns ?? visibleWidth(text)) <= width) return [text];
+
+  if (segmenter && columns !== undefined && Number.isInteger(width)) {
+    const colored = wrapColorColumns(text, width, columns);
+    if (colored) return colored;
+  }
 
   const rows = wrapStyledRuns(text, width, columns !== undefined);
   // SDK 1.4 cannot reopen every SGR variant; preserve opaque styles through the existing slicer.

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createComparisonBudget, decorateSections } from "../../src/diff/compare.ts";
 import { buildDiffPresentation, renderDiffPresentation } from "../../src/diff/index.ts";
 import type { ChangedLinePair, DiffPresentation } from "../../src/diff/model.ts";
 import type { RequestView } from "../../src/presentation.ts";
@@ -40,6 +41,94 @@ const expected = [
   [before[2], after[4]],
   [undefined, after[5]],
 ];
+
+test("repeated ASCII matches keep the first alignment and disjoint emphasis", () => {
+  const [pair] = changedPairs(replacements(["c"], ["acbc"]));
+  assert.deepEqual(pair?.before?.emphasis, []);
+  assert.deepEqual(pair?.after?.emphasis, [{ startUtf16: 0, endUtf16: 1 }, { startUtf16: 2, endUtf16: 4 }]);
+});
+
+test("comparison counts graphemes but reports UTF-16 offsets for adjacent changes", () => {
+  const prefix = "\t👩🏾‍💻";
+  const oldLine = prefix + "e\u0301a", newLine = prefix + "bc";
+  const [pair] = changedPairs(replacements([oldLine], [newLine], 10));
+  assert.deepEqual(pair?.before?.emphasis, [{ startUtf16: prefix.length, endUtf16: oldLine.length }]);
+  assert.deepEqual(pair?.after?.emphasis, [{ startUtf16: prefix.length, endUtf16: newLine.length }]);
+  assert.equal(replacements([oldLine], [newLine], 9).units[0]?.coarseComparison, true);
+});
+
+function suppliedPairs(lines: readonly [string, string][], maxComparisonTokens?: number, maxEditLength = 1024) {
+  const pairs = lines.map(([oldText, newText], i) => ({
+    before: { text: oldText, line1: i + 12, lineEnding: "\r\n" as const, emphasis: [] },
+    after: { text: newText, line1: i + 5, locationLabel: "id-" + i, lineEnding: "\n" as const, emphasis: [] },
+  }));
+  const budget = createComparisonBudget({ timeoutMs: 500, maxEditLength, ...(maxComparisonTokens === undefined ? {} : { maxComparisonTokens }) });
+  const result = decorateSections([{ kind: "hunks", hunks: [{ blocks: [{ kind: "change", pairs: [pairs[0]!, ...pairs.slice(1)] }] }] }], budget);
+  const section = result.sections[0];
+  const block = section.kind === "hunks" && section.hunks[0]?.blocks[0];
+  assert.ok(block && block.kind === "change");
+  return { pairs: block.pairs, coarse: result.coarse, spent: budget.consumedTokens };
+}
+
+test("adjacent refinements match independent comparisons without borrowing line metadata", () => {
+  const lines: [string, string][] = [
+    ["alpha c", "alpha acbc"], ["bravo z", "bravo xzyz"],
+    ["delta z", "delta xyyz"], ["omega z", "omega xzyz"],
+    ["sigma q", "sigma xyzq"], ["gamma q", "gamma xqyq"],
+    ["phase a\u0301", "phase b\u0301"], ["phase ac", "phase bc"],
+    ["phase \r\nx", "phase \r\ny"], ["phase ppx", "phase ppy"],
+  ];
+  const result = suppliedPairs(lines);
+  assert.equal(result.coarse, false);
+  assert.equal(result.pairs.length, lines.length);
+  for (const [i, line] of lines.entries()) {
+    const reference = suppliedPairs([line]).pairs[0];
+    assert.deepEqual(result.pairs[i], {
+      before: { ...reference.before, line1: i + 12 },
+      after: { ...reference.after, line1: i + 5, locationLabel: "id-" + i },
+    });
+  }
+});
+
+test("equivalent pairs still spend their full budget before the next refinement", () => {
+  const lines: [string, string][] = [["p0: a", "p0: b"], ["p1: c", "p1: d"], ["p2: e", "p2: f"]];
+  const exact = suppliedPairs(lines);
+  const cost = 4 * 4 + 30 + 30; // Alignment grid, input lengths and grapheme comparisons.
+  assert.equal(exact.spent, cost);
+  assert.equal(exact.coarse, false);
+  const short = suppliedPairs(lines, cost - 1);
+  assert.equal(short.spent, cost - 1);
+  assert.equal(short.coarse, true);
+  assert.deepEqual(short.pairs.slice(0, 2), exact.pairs.slice(0, 2));
+  assert.deepEqual(short.pairs[2]?.after?.emphasis, [{ startUtf16: 0, endUtf16: 5 }]);
+  const limited = suppliedPairs(lines, cost, 1);
+  assert.equal(limited.coarse, true);
+  assert.equal(limited.spent, cost);
+  for (const pair of limited.pairs) assert.deepEqual(pair.before?.emphasis, [{ startUtf16: 0, endUtf16: 5 }]);
+});
+
+test("an embedded CRLF in supplied change cells counts as one grapheme", () => {
+  const pair = { before: { text: "a\r\nx", emphasis: [] }, after: { text: "a\r\ny", emphasis: [] } };
+  const result = decorateSections([{ kind: "hunks", hunks: [{ blocks: [{ kind: "change", pairs: [pair] }] }] }],
+    createComparisonBudget({ maxComparisonTokens: 6, timeoutMs: 500 }));
+  assert.equal(result.coarse, false);
+});
+
+test("expired comparisons and oversized ASCII prefixes skip segmentation and keep full emphasis", t => {
+  const segment = t.mock.method(Intl.Segmenter.prototype, "segment");
+  for (const [text, options] of [["한글", { timeoutMs: 0 }], ["123456789🙂", { maxComparisonTokens: 8 }]] as const) {
+    const pair = { before: { text, emphasis: [] }, after: { text: "a", emphasis: [] } };
+    const result = decorateSections([{ kind: "hunks", hunks: [{ blocks: [{ kind: "change", pairs: [pair] }] }] }],
+      createComparisonBudget(options));
+    assert.equal(result.coarse, true);
+    const section = result.sections[0];
+    const block = section.kind === "hunks" && section.hunks[0]?.blocks[0];
+    assert.ok(block && block.kind === "change");
+    assert.deepEqual(block.pairs[0].before?.emphasis, [{ startUtf16: 0, endUtf16: text.length }]);
+    assert.deepEqual(block.pairs[0].after?.emphasis, [{ startUtf16: 0, endUtf16: 1 }]);
+  }
+  assert.equal(segment.mock.callCount(), 0);
+});
 
 test("replacement, Codex, unified and numbered changes share insertion-aware correspondence", () => {
   const codex: RequestView = { kind: "change.patch", format: "codex", text: [

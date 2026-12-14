@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { CallPreparations } from "../../src/host/prepared.ts";
+import { keybindings } from "../host/render-context.ts";
 import { createRequire } from "node:module";
-import type { Theme, ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { initTheme, type Theme, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import { ToolViewRow } from "../../src/display/row.ts";
 import type { LocalChoices, RenderContext, RowServices } from "../../src/display/row.ts";
@@ -20,7 +22,7 @@ const theme = { fg: (_name: string, value: string) => value, bg: (_name: string,
   bold: (value: string) => value } as Theme;
 
 function context(args: unknown = {}): RenderContext {
-  return { args, state: {}, toolCallId: "test", cwd: "/fixture", argsComplete: true, executionStarted: true,
+  return { ...keybindings, args, state: {}, toolCallId: "test", cwd: "/fixture", argsComplete: true, executionStarted: true,
     isPartial: false, isError: false, durationMs: 10, expanded: true, showImages: true, outputPad: 1,
     lastComponent: undefined, invalidate() {} };
 }
@@ -32,7 +34,7 @@ function fixture(request: RequestView = { kind: "program.javascript", source: "f
   const choices = new Map<string, LocalChoices>();
   const services: RowServices = {
     settings: () => settings, initialSettings: () => defaults, home: "/fixture", now: () => 100,
-    choices: (key, value) => { if (!choices.has(key)) choices.set(key, value); return choices.get(key)!; },
+    choices,
     compile: () => ({ request: () => { projections++; return request; }, result: result => ({ parts: [{ kind: "original-content" }] }) }),
     compare: (_request, result) => { comparisons++; return { units: request.kind === "change.patch"
       ? [{ scope: { kind: "call" }, origin: "request", sections: [{ kind: "raw", sources: [{ text: request.text }] }] }] : [],
@@ -43,7 +45,7 @@ function fixture(request: RequestView = { kind: "program.javascript", source: "f
   const ctx = context(args);
   let invalidations = 0;
   ctx.invalidate = () => { invalidations++; };
-  const row = new ToolViewRow("some_tool", "test", args, ctx, theme, services, native, "fallback");
+  const row = new ToolViewRow("some_tool", "test", ctx, theme, services, native);
   row.parts.admitNested({ identity: "owner/child", arguments: args, complete: true });
   return { row, ctx, args, services, setSettings(value: Partial<Settings>) { settings = { ...settings, ...value }; },
     get counts() { return { comparisons, projections, invalidations }; } };
@@ -57,6 +59,27 @@ function click(component: { handleMouse?(event: TuiMouseEvent): unknown }, lines
   return component.handleMouse?.({ type: "click", button: "left", x, y, screenX: x, screenY: y,
     width: 80, height: lines.length, shift: false, ctrl: false, alt: false });
 }
+
+test("remounts keep the first visibility choice and only siblings follow a toggle", () => {
+  const f = fixture();
+  const services = { ...f.services, initialSettings: () => ({ ...defaults, codeInitiallyVisible: true }) };
+  function mount(identity: string) {
+    const row = new ToolViewRow("some_tool", "test", context(f.args), theme, services, undefined);
+    row.parts.admitNested({ identity, arguments: f.args, complete: true });
+    return row;
+  }
+  const visible = (row: ToolViewRow) => row.callComponent.render(80).some(line => line.includes("second();"));
+  const peer = mount("owner/child");
+  const other = mount("other/child");
+  assert.equal(visible(peer), false);
+  assert.equal(visible(other), true);
+
+  peer.toggle("codeSource");
+  assert.equal(visible(f.row), true);
+  f.row.toggle("codeSource");
+  assert.equal(visible(peer), false);
+  assert.equal(visible(other), true);
+});
 
 test("source, arguments and output controls are independent of host expansion", () => {
   const f = fixture();
@@ -101,7 +124,7 @@ test("read range and source numbering reflect admitted request facts and the sha
   const args = { path: "module.ts", offset: 11, limit: 2 };
   const f = fixture();
   const services: RowServices = { ...f.services, compile: compileProjection };
-  const row = new ToolViewRow("read", "read-call", args, context(args), theme, services, undefined, "read-fallback");
+  const row = new ToolViewRow("read", "read-call", context(args), theme, services, undefined);
   row.parts.admitNested({ identity: "owner/read", arguments: args, complete: true, declaration: {
     description: "Read the contents of a file.", input: { kind: "json", schema: {
       type: "object", required: ["path"], properties: {
@@ -133,7 +156,7 @@ test("source style isolation preserves an enabled card backdrop through the fina
   const f = fixture();
   const background = "\x1b[48;2;34;51;68m";
   const painted = { fg: theme.fg, bg: (_key: string, text: string) => background + text + "\x1b[49m", getBgAnsi: () => background } as unknown as Theme;
-  const row = new ToolViewRow("script", "backdrop-call", f.args, context(f.args), painted, f.services, undefined, "backdrop");
+  const row = new ToolViewRow("script", "backdrop-call", context(f.args), painted, f.services, undefined);
   row.parts.admitNested({ identity: "owner/backdrop", arguments: f.args, complete: true,
     declaration: { description: "Execute JavaScript.", input: { kind: "json", schema: { type: "object" } } } });
   f.setSettings({ backdrop: true });
@@ -155,7 +178,7 @@ test("pure redraw and width changes reuse semantic facts; changed snapshots rebu
   const before = f.counts;
   f.row.callComponent.render(30);
   f.row.resultComponent.render(80);
-  f.row.capture(f.args, { ...f.ctx, expanded: false }, theme);
+  f.row.layout({ ...f.ctx, expanded: false }, theme);
   f.row.callComponent.render(70);
   assert.deepEqual(f.counts, before);
   f.row.parts.admitNested({ identity: "owner/child", arguments: f.args, complete: true,
@@ -176,10 +199,13 @@ test("read-only inspection exposes full data without changing card choices or ad
   assert.deepEqual(f.row.inspectionLines("result", 80), ["This card is no longer active."]);
 
   const args = { value: "previous argument" };
-  const row = new ToolViewRow("raw", "same-id", args, context(args), theme, f.services, undefined, "unbound-test");
+  const row = new ToolViewRow("raw", "same-id", context(args), theme, f.services, undefined);
+  const ordinary = { kind: "ordinary" as const, input: args, result: undefined,
+    argsComplete: true, executionStarted: true, isPartial: true, isError: false, durationMs: undefined };
+  row.publish(ordinary, 0);
   assert.ok(row.inspectionLines("arguments", 80).some(line => line.includes("previous argument")));
   assert.ok(row.inspectionLines("source", 80).some(line => line.includes("No source or diff")));
-  row.capture(undefined, context(undefined), theme);
+  row.publish({ ...ordinary, input: undefined, result: { content: [], isError: false } }, 0);
   assert.deepEqual(row.inspectionLines("arguments", 80), ["Arguments are unavailable."]);
   row.retire();
   assert.deepEqual(row.inspectionLines("arguments", 80), ["This card is no longer active."]);
@@ -220,7 +246,8 @@ test("an owning snapshot preserves explicit null input and does not borrow an ab
       return { render: () => ["Native"], invalidate() {} };
     },
   });
-  f.row.capture(f.args, f.ctx, theme, { content: [{ kind: "text", text: "stale host result" }], isError: false });
+  f.row.parts.admitNested({ identity: "owner/child", arguments: f.args, complete: true,
+    result: { content: [{ kind: "text", text: "stale body" }], isError: false } });
   f.row.parts.admitNested({ identity: "owner/child", arguments: null, complete: true });
   assert.deepEqual(f.row.inspectionLines("arguments", 80).map(stripTerminalSequences), ["null"]);
   assert.deepEqual(f.row.inspectionLines("result", 80), ["No result has been supplied."]);
@@ -346,8 +373,8 @@ test("failed source results show supplied selections and replace them when the r
   const args = { path: "src/math.ts", line: 6, maxLines: 2 };
   const f = fixture();
   f.setSettings({ horizontalRules: "none", resultRows: null });
-  const row = new ToolViewRow("read_enclosing", "failed-source", args, context(args), theme,
-    { ...f.services, compile: compileProjection }, undefined, "failed-source-fallback");
+  const row = new ToolViewRow("read_enclosing", "failed-source", context(args), theme,
+    { ...f.services, compile: compileProjection }, undefined);
   const declaration = { description: "Read the enclosing symbol", input: { kind: "json" as const, schema: {
     type: "object", required: ["path", "line"], properties: {
       path: { type: "string", description: "Absolute or workspace-relative path to the source file." },
@@ -387,7 +414,7 @@ test("located source updates the real Read title and follows it without a blank 
   const f = fixture();
   f.setSettings({ horizontalRules: "none", resultRows: null });
   const services: RowServices = { ...f.services, compile: compileProjection };
-  const row = new ToolViewRow("read_enclosing", "source-call", args, context(args), theme, services, undefined, "source-fallback");
+  const row = new ToolViewRow("read_enclosing", "source-call", context(args), theme, services, undefined);
   const declaration = { description: "Read the enclosing symbol", input: { kind: "json" as const, schema: {
     type: "object", required: ["path", "line"], properties: {
       path: { type: "string", description: "Absolute or workspace-relative path to the source file." },
@@ -424,8 +451,8 @@ test("failed enclosing reads show the error and reported nested outline", () => 
   const args = { path: "src/math.ts", line: 10, maxLines: 2 };
   const f = fixture();
   f.setSettings({ horizontalRules: "none", resultRows: null });
-  const row = new ToolViewRow("read_enclosing", "source-outline", args, context(args), theme,
-    { ...f.services, compile: compileProjection }, undefined, "source-fallback");
+  const row = new ToolViewRow("read_enclosing", "source-outline", context(args), theme,
+    { ...f.services, compile: compileProjection }, undefined);
   const declaration = { description: "Read the enclosing symbol", input: { kind: "json" as const, schema: {
     type: "object", required: ["path", "line"], properties: {
       path: { type: "string", description: "Absolute or workspace-relative path to the source file." },
@@ -458,8 +485,8 @@ test("source warnings from result metadata appear before the code and retire on 
   const args = { path: "src/math.ts", line: 3 };
   const f = fixture();
   f.setSettings({ horizontalRules: "none", resultRows: null });
-  const row = new ToolViewRow("read_enclosing", "source-warning", args, context(args), theme,
-    { ...f.services, compile: compileProjection }, undefined, "source-fallback");
+  const row = new ToolViewRow("read_enclosing", "source-warning", context(args), theme,
+    { ...f.services, compile: compileProjection }, undefined);
   const declaration = { description: "Read the enclosing symbol", input: { kind: "json" as const, schema: {
     type: "object", required: ["path", "line"], properties: {
       path: { type: "string", description: "Absolute or workspace-relative path to the source file." },
@@ -514,9 +541,9 @@ test("streaming output renders without final metadata and replaces the previous 
   const args = { command: "long-running-command" };
   const f = fixture();
   const ctx = { ...context(args), isPartial: true };
-  const row = new ToolViewRow("execute", "stream", args, ctx, theme,
-    { ...f.services, compile: compileProjection }, undefined, "stream-fallback");
-  row.bind({ key: "session/entry/0", entryId: "entry", ordinal: 0, eligible: true,
+  const row = new ToolViewRow("execute", "stream", ctx, theme,
+    { ...f.services, compile: compileProjection }, undefined);
+  const source = { key: "session/entry/0", entryId: "entry", ordinal: 0, eligible: true,
     call: { type: "toolCall", id: "stream", name: "execute", arguments: args },
     resultEntryId: undefined, declaration: {
       description: "Execute a shell command.", input: { kind: "json", schema: {
@@ -524,21 +551,23 @@ test("streaming output renders without final metadata and replaces the previous 
           command: { type: "string", description: "Shell command to execute." },
         },
       } },
-    } });
+    } } as const;
   const plain = (lines: readonly string[]) => lines.map(stripTerminalSequences).join("\n");
+  const publish = (result: SuppliedToolResult, isPartial: boolean) => row.publish({
+    kind: "attributed", invocation: { kind: "direct", source }, input: args, result, argsComplete: true,
+    executionStarted: true, isPartial, isError: false, durationMs: undefined,
+  }, 0);
 
-  row.capture(args, ctx, theme, { content: [{ kind: "text", text: "first wave" }], isError: false });
+  publish({ content: [{ kind: "text", text: "first wave" }], isError: false }, true);
   assert.ok(plain(row.resultComponent.render(100)).includes("first wave"));
   assert.ok(plain(row.callComponent.render(100)).includes("Running"));
 
-  row.capture(args, ctx, theme, { content: [{ kind: "text", text: "second wave" }], isError: false });
+  publish({ content: [{ kind: "text", text: "second wave" }], isError: false }, true);
   const current = plain(row.resultComponent.render(100));
   assert.ok(current.includes("second wave"));
   assert.ok(!current.includes("first wave"), "the renderer must not concatenate superseded snapshots");
 
-  row.capture(args, { ...ctx, isPartial: false }, theme, {
-    content: [{ kind: "text", text: "final failure" }], details: { exit_code: 7 }, isError: false,
-  });
+  publish({ content: [{ kind: "text", text: "final failure" }], details: { exit_code: 7 }, isError: false }, false);
   assert.ok(plain(row.callComponent.render(100)).includes("Run failed"));
   assert.ok(plain(row.resultComponent.render(100)).includes("final failure"));
   assert.ok(!plain(row.resultComponent.render(100)).includes("second wave"));
@@ -548,20 +577,24 @@ test("streaming output renders without final metadata and replaces the previous 
 test("an unreadable committed result never promotes an earlier partial payload", () => {
   const args = { command: "sample" };
   const ctx = { ...context(args), isPartial: true };
-  const row = new ToolViewRow("execute", "call", args, ctx, theme, fixture().services, undefined, "test");
-  row.capture(args, ctx, theme, { content: [{ kind: "text", text: "partial payload" }], isError: false });
+  const row = new ToolViewRow("execute", "call", ctx, theme, fixture().services, undefined);
+  const source = { key: "session/entry/0", entryId: "entry", ordinal: 0, eligible: true, declaration: undefined,
+    call: { type: "toolCall", id: "call", name: "execute", arguments: args }, resultEntryId: undefined } as const;
+  const previous = { kind: "attributed", invocation: { kind: "direct", source }, input: args,
+    result: { content: [{ kind: "text", text: "partial payload" }], isError: false },
+    argsComplete: true, executionStarted: true, isPartial: true, isError: false, durationMs: undefined } as const;
+  row.publish(previous, 0);
   assert.ok(row.resultComponent.render(80).some(line => line.includes("partial payload")));
 
-  row.bind({ key: "session/entry/0", entryId: "entry", ordinal: 0, eligible: true, declaration: undefined,
-    call: { type: "toolCall", id: "call", name: "execute", arguments: args }, resultEntryId: "final" });
+  row.publish({ ...previous, isPartial: false, result: undefined }, 1);
   assert.ok(!row.resultComponent.render(80).some(line => line.includes("partial payload")));
 });
 
 test("a returned persistent process is not titled as exited when its exit code is absent", () => {
   const args = { cmd: "node interactive.js", tty: true };
   const f = fixture();
-  const row = new ToolViewRow("execute", "persistent", args, context(args), theme,
-    { ...f.services, compile: compileProjection }, undefined, "persistent-fallback");
+  const row = new ToolViewRow("execute", "persistent", context(args), theme,
+    { ...f.services, compile: compileProjection }, undefined);
   const snapshot = { identity: "owner/persistent", arguments: args, complete: true, declaration: {
     description: "Run shell commands; may return session_id", input: { kind: "json" as const, schema: {
       type: "object", required: ["cmd"], properties: {
@@ -591,8 +624,8 @@ test("a returned persistent process is not titled as exited when its exit code i
 test("a search advisory does not prevent structured rows from rendering alongside its original text", () => {
   const args = { pattern: "export", path: "schema.ts" };
   const f = fixture();
-  const row = new ToolViewRow("search", "mixed-search", args, context(args), theme,
-    { ...f.services, compile: compileProjection }, undefined, "mixed-search-fallback");
+  const row = new ToolViewRow("search", "mixed-search", context(args), theme,
+    { ...f.services, compile: compileProjection }, undefined);
   row.parts.admitNested({ identity: "owner/search", arguments: args, complete: true, declaration: {
     description: "Search file contents.", input: { kind: "json", schema: {
       type: "object", required: ["pattern"], properties: {
@@ -650,11 +683,134 @@ test("Native uses owner arguments in both positions and retains delegate-owned p
   assert.deepEqual(f.ctx.args, f.args);
 });
 
+test("Native reads only the active frame and cannot reuse a withdrawn delegate", () => {
+  const calls: { args: unknown; context: RenderContext }[] = [];
+  const results: { partial: boolean; context: RenderContext }[] = [];
+  let clicks = 0;
+  const native: ToolRenderers = {
+    renderShell: "self",
+    renderCall(args, _theme, ctx) {
+      calls.push({ args, context: ctx });
+      return { render: () => ["native call"], invalidate() {}, handleMouse() { clicks++; return { handled: true }; } };
+    },
+    renderResult(value, options, _theme, ctx) {
+      if (value.details && typeof value.details === "object") Object.assign(value.details, { note: "native" });
+      results.push({ partial: options.isPartial, context: ctx });
+      return { render: () => ["native body"], invalidate() {} };
+    },
+  };
+  const f = fixture({ kind: "change.patch", text: "patch", format: "codex" }, native);
+  f.setSettings({ diffMode: "native" });
+  const { row } = f;
+  const before = row.callComponent.render(80);
+  const first = calls[0]!.context;
+  assert.equal(first.isPartial, true);
+  assert.equal(first.durationMs, undefined);
+  assert.notEqual(first.state, f.ctx.state);
+
+  const snapshot = { identity: "owner/child", arguments: null, complete: true,
+    result: { content: [], isError: true, durationMs: 0, details: { note: "original" } } };
+  row.parts.admitNested(snapshot);
+  row.callComponent.render(80);
+  row.resultComponent.render(80);
+  assert.equal(snapshot.result.details.note, "original");
+  assert.equal(calls[1]!.args, null);
+  assert.ok(calls[1]!.context.lastComponent);
+  for (const ctx of [calls[1]!.context, results[0]!.context]) {
+    assert.equal(ctx.args, null);
+    assert.equal(ctx.isError, true);
+    assert.equal(ctx.argsComplete, true);
+    assert.equal(ctx.isPartial, false);
+    assert.equal(ctx.durationMs, 0);
+    assert.equal(ctx.state, first.state);
+  }
+  assert.equal(results[0]!.partial, false);
+  row.parts.withdraw();
+  row.parts.admitNested(snapshot);
+  const count = f.counts.invalidations;
+  first.invalidate();
+  assert.equal(f.counts.invalidations, count);
+  row.callComponent.handleMouse({ type: "click", button: "left", x: 0, y: before.indexOf("native call"),
+    screenX: 0, screenY: 0, width: 80, height: 40, shift: false, ctrl: false, alt: false });
+  assert.equal(clicks, 0);
+  row.callComponent.render(80);
+  row.resultComponent.render(80);
+  assert.notEqual(calls[2]!.context.state, first.state);
+  assert.equal(calls[2]!.context.lastComponent, undefined);
+  assert.equal(results[1]!.context.lastComponent, undefined);
+});
+
+test("omitting a snapshot result revokes its Native component and shared data", () => {
+  const native: ToolRenderers = {
+    renderShell: "self",
+    renderCall(_args, _theme, ctx) {
+      return { render: () => [String(ctx.state.body ?? "request")], invalidate() {} };
+    },
+    renderResult(value, _options, _theme, ctx) {
+      const first = value.content[0];
+      const text = first?.type === "text" ? first.text : "";
+      ctx.state.body = text;
+      return ctx.lastComponent ?? { render: () => [text], invalidate() {} };
+    },
+  };
+  const { row, args, setSettings } = fixture({ kind: "change.patch", text: "patch", format: "codex" }, native);
+  setSettings({ diffMode: "native" });
+  const snapshot = { identity: "owner/child", arguments: args, complete: true };
+  const supply = (text: string) => row.parts.admitNested({ ...snapshot,
+    result: { content: [{ kind: "text", text }], isError: false } });
+  supply("previous");
+  assert.deepEqual(row.resultComponent.render(80), ["previous"]);
+  row.parts.admitNested(snapshot);
+  assert.deepEqual(row.callComponent.render(80), ["request"]);
+  assert.deepEqual(row.resultComponent.render(80), []);
+  supply("replacement");
+  assert.deepEqual(row.resultComponent.render(80), ["replacement"]);
+});
+
+test("host invalidation refreshes retained Native components and isolates a failed delegate", () => {
+  let generation = 1;
+  let calls = 0;
+  const native: ToolRenderers = {
+    renderShell: "self",
+    renderCall: (_args, _theme, ctx) => {
+      if (ctx.lastComponent) return ctx.lastComponent;
+      calls++;
+      let paint = generation;
+      return { render: () => ["call " + paint], invalidate() { paint = generation; ctx.invalidate(); } };
+    },
+    renderResult: (_result, _options, _theme, ctx) => {
+      const text = "result " + generation;
+      return ctx.lastComponent ?? { render: () => [text], invalidate() { throw new Error("unavailable"); } };
+    },
+  };
+  const { row, args, ctx, setSettings } = fixture({ kind: "change.patch", text: "patch", format: "codex" }, native);
+  setSettings({ diffMode: "native" });
+  row.parts.admitNested({ identity: "owner/child", arguments: args, complete: true, result: { content: [], isError: false } });
+  ctx.invalidate = () => row.callComponent.invalidate();
+  const draw = () => [...row.callComponent.render(80), ...row.resultComponent.render(80)];
+  try {
+    assert.deepEqual(draw(), ["call 1", "result 1"]);
+    generation++;
+    row.parts.header.invalidate();
+    generation++;
+    row.parts.result.invalidate();
+    assert.deepEqual(draw(), ["call 3", "result 3"]);
+    assert.equal(calls, 1);
+
+    row.parts.withdraw();
+    generation++;
+    row.parts.header.invalidate();
+    assert.deepEqual(draw(), []);
+    row.parts.admitNested({ identity: "owner/child", arguments: args, complete: true, result: { content: [], isError: false } });
+    assert.deepEqual(draw(), ["call 4", "result 4"]);
+  } finally { row.retire(); }
+});
+
 test("outline cards show symbols while result inspection retains the complete supplied data", () => {
   const f = fixture();
   const args = { paths: ["src"] };
-  const row = new ToolViewRow("outline", "outline-call", args, context(args), theme,
-    { ...f.services, compile: compileProjection }, undefined, "outline-fallback");
+  const row = new ToolViewRow("outline", "outline-call", context(args), theme,
+    { ...f.services, compile: compileProjection }, undefined);
   const text = JSON.stringify({ outline: [{ path: "src/a.ts", items: [{ name: "run", symbolType: "function" }] }] }) + "\nsource footer";
   row.parts.admitNested({ identity: "owner/outline", arguments: args, complete: true, declaration: {
     description: "Inspect source structure.", input: { kind: "json", schema: {
@@ -677,8 +833,8 @@ test("outline cards show symbols while result inspection retains the complete su
 test("module reports display symbols and graph availability without discarding the original result", () => {
   const f = fixture();
   const args = { path: "src/a.ts" };
-  const row = new ToolViewRow("report", "report-call", args, context(args), theme,
-    { ...f.services, compile: compileProjection }, undefined, "report-fallback");
+  const row = new ToolViewRow("report", "report-call", context(args), theme,
+    { ...f.services, compile: compileProjection }, undefined);
   const text = JSON.stringify({ available: true, staleness: "fresh", path: "src/a.ts",
     api: [{ name: "run", kind: "function", startLine: 3, endLine: 5, signature: "()" }],
     callGraph: { available: false, reason: "stale" } });
@@ -700,8 +856,8 @@ test("module reports display symbols and graph availability without discarding t
 test("navigation cards group reported locations and retain the original producer result", () => {
   const f = fixture();
   const args = { operation: "references", path: "/workspace/a.ts", line: 3 };
-  const row = new ToolViewRow("navigation", "navigation-call", args, context(args), theme,
-    { ...f.services, compile: compileProjection }, undefined, "navigation-fallback");
+  const row = new ToolViewRow("navigation", "navigation-call", context(args), theme,
+    { ...f.services, compile: compileProjection }, undefined);
   const uri = "file:///workspace/a.ts";
   const raw = (line: number) => ({ uri, range: { start: { line, character: 2 }, end: { line, character: 5 } } });
   const reported = (line: number) => ({ uri, filePath: "/workspace/a.ts", range: {
@@ -728,8 +884,8 @@ test("located edits display the supplied anchor and unknown before content as an
   const f = fixture();
   f.setSettings({ horizontalRules: "none", resultRows: null, diffMode: "unified" });
   const args = { path: "src/math.ts", edits: [{ op: "replace", pos: "9#KT", lines: ["console.log('hello');"] }] };
-  const row = new ToolViewRow("edit", "located-edit", args, context(args), theme,
-    { ...f.services, compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff }, undefined, "edit-fallback");
+  const row = new ToolViewRow("edit", "located-edit", context(args), theme,
+    { ...f.services, compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff }, undefined);
   const declaration = { description: "Edit anchored lines", input: { kind: "json" as const, schema: {
     type: "object", required: ["path", "edits"], properties: { path: { type: "string" }, edits: { type: "array", items: {
       anyOf: [{ type: "object", required: ["op", "pos", "lines"], properties: {
@@ -753,8 +909,8 @@ test("located edits display the supplied anchor and unknown before content as an
 test("ranked search cards present result facts and keep the original result inspectable", () => {
   const f = fixture();
   const args = { query: "add" };
-  const row = new ToolViewRow("symbol_search", "symbol-search-call", args, context(args), theme,
-    { ...f.services, compile: compileProjection }, undefined, "search-fallback");
+  const row = new ToolViewRow("symbol_search", "symbol-search-call", context(args), theme,
+    { ...f.services, compile: compileProjection }, undefined);
   const payload = { available: true, query: "add", coverage: { files: 4, truncated: false }, results: [
     { file: "src/app.ts", score: 1.089231283737057, hits: 2, startLine: 3, endLine: 5, annotations: { fanIn: 1 } },
   ] };
@@ -785,8 +941,8 @@ test("ranked search cards present result facts and keep the original result insp
 test("grouped search results retain pagination without inserting a blank line before locations", () => {
   const f = fixture();
   const args = { lang: "typescript", pattern: "call($X)", paths: ["src"] };
-  const row = new ToolViewRow("search", "search-call", args, context(args), theme,
-    { ...f.services, compile: compileProjection }, undefined, "search-fallback");
+  const row = new ToolViewRow("search", "search-call", context(args), theme,
+    { ...f.services, compile: compileProjection }, undefined);
   const text = "1 file, 1 match:\nsrc/a.ts (1): L4:2\n\n(Use skip=1 for the next page.)";
   row.parts.admitNested({ identity: "owner/search", arguments: args, complete: true, declaration: {
     description: "Search source syntax.", input: { kind: "json", schema: { type: "object", properties: {
@@ -835,8 +991,8 @@ test("structural search presents its selector and scope without treating it as f
 test("hover cards display reported code and location while preserving the original result", () => {
   const f = fixture();
   const args = { operation: "hover", path: "/workspace/a.ts", line: 3 };
-  const row = new ToolViewRow("hover", "hover-call", args, context(args), theme,
-    { ...f.services, compile: compileProjection }, undefined, "hover-fallback");
+  const row = new ToolViewRow("hover", "hover-call", context(args), theme,
+    { ...f.services, compile: compileProjection }, undefined);
   const text = JSON.stringify({ operation: "hover", ok: true, status: "success", filePath: "/workspace/a.ts", resultCount: 1,
     result: { contents: { kind: "markdown", value: "\n```typescript\nfunction add(a: number): number\n```\n" },
       range: { start: { line: 2, character: 4 }, end: { line: 2, character: 7 } } } });
@@ -870,8 +1026,8 @@ test("reported edit keeps its diff and warnings without the model-facing anchor 
   const original = "--- Anchors 1-4 ---\n1#WY:before\n2#HJ:\n3#MP:new\n4#HQ:after\n\nWarnings:\nchanged elsewhere";
   const result: SuppliedToolResult = { content: [{ kind: "text", text: original }], isError: false,
     details: { classification: "applied", diff: "  1#WY:before\n  2#HJ:\n- 3    old\n+ 3#MP:new\n  4#HQ:after" } };
-  const row = new ToolViewRow("edit", "anchor-output", args, context(args), theme,
-    { ...f.services, compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff }, undefined, "edit-fallback");
+  const row = new ToolViewRow("edit", "anchor-output", context(args), theme,
+    { ...f.services, compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff }, undefined);
   row.parts.admitNested({ identity: "owner/anchor", arguments: args, complete: true, declaration, result });
 
   for (const [settings, divider] of [
@@ -908,8 +1064,8 @@ test("transfer requests show anchor intent and retain genuine failure output", (
       direction: { type: "string", description: "after places the block below the anchor line, before above it" },
     },
   } } };
-  const row = new ToolViewRow("copy", "transfer", args, context(args), theme,
-    { ...f.services, compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff }, undefined, "copy-fallback");
+  const row = new ToolViewRow("copy", "transfer", context(args), theme,
+    { ...f.services, compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff }, undefined);
   row.parts.admitNested({ identity: "owner/transfer", arguments: args, complete: true, declaration });
   const preview = row.callComponent.render(120).map(stripTerminalSequences).join("\n");
   assert.match(preview, /Copy abcde–fghij → after klmno · supplied path example\.ts/);
@@ -939,8 +1095,8 @@ test("recognized settled edit receipts are hidden but qualified summaries and un
   const details = { diff: numbered, patch, diffData: { version: 1, entries: [], stats: { added: 1, removed: 0 } },
     ptcValue: { ok: true, tool: "edit", summary: "Updated src/app.ts", diff: numbered }, contextHygiene: { schemaVersion: 1, classification: "mutation" } };
   const result: SuppliedToolResult = { content: [{ kind: "text", text }], details, isError: false };
-  const row = new ToolViewRow("edit", "receipt", args, context(args), theme,
-    { ...f.services, compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff }, undefined, "receipt-fallback");
+  const row = new ToolViewRow("edit", "receipt", context(args), theme,
+    { ...f.services, compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff }, undefined);
   row.parts.admitNested({ identity: "owner/receipt", arguments: args, complete: true, declaration, result });
 
   const call = row.callComponent.render(120).map(stripTerminalSequences).join("\n");
@@ -969,4 +1125,135 @@ test("recognized settled edit receipts are hidden but qualified summaries and un
   }
 
   row.retire();
+});
+
+test("inline Native settlement keeps both interactive regions but expires old publications", () => {
+  for (const wrapped of [false, true]) {
+    const f = fixture({ kind: "change.patch", text: "requested", format: "codex" });
+    f.setSettings({ diffMode: "native", horizontalRules: "both" });
+    const contexts: RenderContext[] = [];
+    const clicks: string[] = [];
+    function slot(name: string, ctx: RenderContext) {
+      contexts.push(ctx);
+      return { render: () => [name], invalidate() {},
+        handleMouse(event: TuiMouseEvent) {
+          clicks.push([name, event.x, event.y, event.height].join(":"));
+          return { handled: true };
+        } };
+    }
+    const row = new ToolViewRow("patch", "test", f.ctx, theme, f.services, {
+      ...(wrapped ? {} : { renderShell: "self" as const }),
+      renderCall: (_args, _theme, ctx) => slot("native-call", ctx),
+      renderResult: (_result, _options, _theme, ctx) => slot("native-result", ctx),
+    });
+    const call = row.callComponent;
+    const source = { key: "session/entry/0", entryId: "entry", ordinal: 0, eligible: true, declaration: undefined,
+      call: { type: "toolCall", id: "test", name: "patch", arguments: f.args }, resultEntryId: "saved" } as const;
+    const initial = { kind: "attributed", invocation: { kind: "direct", source }, input: f.args, result: undefined,
+      argsComplete: true, executionStarted: true, isPartial: true, isError: false, durationMs: undefined } as const;
+    row.publish(initial, 0);
+    call.render(80);
+    const original = contexts[0]!;
+    row.publish({ kind: "hidden" }, 0, undefined, true);
+    call.invalidate();
+    assert.deepEqual(call.render(80), []);
+
+    const prepared = new CallPreparations(f.services).capture(source, () => ({ content: [], isError: false, durationMs: 0 }));
+    const final = { ...initial, result: prepared.result, durationMs: 0, isPartial: false };
+    row.publish(final, 0, prepared);
+    for (const width of [80, 55]) {
+      const lines = call.render(width).map(stripTerminalSequences);
+      assert.ok(lines.some(line => line.includes("native-result")));
+      const x = wrapped ? 1 : 0;
+      for (const y of lines.keys()) {
+        for (const column of [x, width, ...(wrapped ? [0] : [])]) {
+          call.handleMouse({ type: "click", button: "left", x: column, y, screenX: column, screenY: y,
+            width, height: lines.length, shift: false, ctrl: false, alt: false });
+        }
+      }
+      assert.deepEqual(clicks.splice(0), ["native-call:0:0:1", "native-result:0:0:1"]);
+    }
+    const count = f.counts.invalidations;
+    original.invalidate();
+    assert.equal(f.counts.invalidations, count);
+    assert.ok(contexts[1]!.lastComponent);
+    assert.equal(contexts[1]!.state, original.state);
+    assert.equal(contexts[2]!.state, original.state);
+    assert.equal(contexts[2]!.durationMs, 0);
+    row.publish({ ...final, durationMs: 1 }, 0, prepared);
+    call.render(80);
+    assert.ok(contexts.at(-1)!.lastComponent);
+    row.publish(initial, 1);
+    call.render(80);
+    assert.notEqual(contexts.at(-1)!.state, original.state);
+    assert.equal(contexts.at(-1)!.lastComponent, undefined);
+  }
+});
+
+test("a source preview and its promoted layout belong to one placement and publication", () => {
+  initTheme("dark", false);
+  const f = fixture({ kind: "source.lines", path: "a.ts" });
+  f.setSettings({ resultRows: 4, lineNumbers: true });
+  const services: RowServices = { ...f.services, compile: () => ({
+    request: () => ({ kind: "source.lines", path: "a.ts" }),
+    result: result => {
+      const first = result.content[0];
+      assert.ok(first?.kind === "text");
+      return { parts: [{ kind: "source", path: "a.ts", source: { text: first.text, firstLine1: 1 } }] };
+    },
+  }) };
+  const body = (name: string): SuppliedToolResult => ({ isError: false, content: [
+    { kind: "text", text: Array.from({ length: 64 }, (_, i) => `const ${name}${i} = ${i};`).join("\n") },
+  ] });
+  let colors = {}, dim = 31;
+  const facade = { ...theme, get colors() { return colors; },
+    fg: (role: string, value: string) => role === "dim" && value ? `\x1b[${dim}m${value}\x1b[39m` : value } as unknown as Theme;
+  const row = new ToolViewRow("read", "test", f.ctx, facade, services, undefined);
+  const peer = new ToolViewRow("read", "test", f.ctx, theme, services, undefined);
+  const source = { key: "session/read/0", entryId: "entry", ordinal: 0, eligible: true, declaration: undefined,
+    call: { type: "toolCall", id: "test", name: "read", arguments: f.args }, resultEntryId: "saved" } as const;
+  const prepared = new CallPreparations(services).capture(source, () => body("old"));
+  const frame = { kind: "attributed", invocation: { kind: "direct", source }, input: f.args, result: prepared.result,
+    argsComplete: true, executionStarted: true, isPartial: false, isError: false, durationMs: undefined } as const;
+  row.publish(frame, 0, prepared);
+  peer.publish(frame, 0, prepared);
+  const parts = getToolViewParts(row.callComponent)!;
+  const render = (width: number) => parts.result.render(width).map(stripTerminalSequences).join("\n");
+  assert.match(render(80), /old0[\s\S]+Show full result/);
+  assert.ok(parts.result.render(80)[0]!.includes("\x1b[31m"));
+  colors = {};
+  dim = 32;
+  assert.ok(parts.result.render(80)[0]!.includes("\x1b[32m"));
+  dim = 33;
+  row.callComponent.invalidate();
+  assert.ok(parts.result.render(80)[0]!.includes("\x1b[33m"));
+  f.setSettings({ lineNumbers: false });
+  assert.match(render(80), /^const old0/);
+  f.setSettings({ lineNumbers: true });
+  assert.match(render(80), /^\s*1 const old0/);
+  assert.match(peer.callComponent.render(80).map(stripTerminalSequences).join("\n"), /old0/);
+
+  row.publish({ kind: "hidden" }, 0, undefined, true);
+  parts.result.invalidate();
+  assert.equal(render(12), "");
+  assert.deepEqual(row.inspectionLines("result", 80), ["This card is no longer active."]);
+  row.publish({ ...frame, result: body("fixed") }, 0);
+  assert.match(render(80), /fixed0/);
+  assert.doesNotMatch(render(12), /old/);
+  click(parts.result, parts.result.render(80), "Show full result");
+  assert.match(render(80), /fixed63/);
+  assert.doesNotMatch(render(80), /old/);
+  assert.match(peer.parts.result.render(80).map(stripTerminalSequences).join("\n"), /old0/);
+
+  const nested = { identity: "owner/read", arguments: f.args, complete: true, result: body("nested") };
+  assert.ok(parts.admitNested(nested));
+  assert.match(render(80), /nested0/);
+  parts.withdraw();
+  assert.equal(render(12), "");
+  assert.ok(parts.admitNested(nested));
+  row.retire();
+  assert.equal(parts.admitNested(nested), false);
+  assert.equal(render(80), "");
+  peer.retire();
+  f.row.retire();
 });

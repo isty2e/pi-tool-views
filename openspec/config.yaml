@@ -1,0 +1,4 @@
+schema: spec-driven
+context: |
+  Write repository artifacts in English. Keep proposed architecture in a named
+  LikeC4 diff under architecture/ until the corresponding code changes.

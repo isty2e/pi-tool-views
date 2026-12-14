@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 const root = process.argv[2];
 if (!root) throw new Error("Supply one isolated native case directory.");
@@ -76,6 +77,58 @@ if (fixture.scenario === "normal") {
   const settings = read("workspace/.pi/tool-views.json");
   assert.equal(settings.titleMode, "tool");
   assert.equal(settings.diffMode, "split");
+} else if (["control", "cross", "dupe"].includes(fixture.scenario)) {
+  const duplicate = fixture.scenario === "dupe";
+  const id = duplicate ? "same" : fixture.scenario === "cross" ? "p/1" : "direct";
+  const results = readFileSync(join(root, "sessions/native.jsonl"), "utf8").trim().split("\n")
+    .map(line => JSON.parse(line).message).filter(message => message?.role === "toolResult");
+  const stored = results.filter(message => message.toolCallId === id).map(message => message.content[0].text);
+  assert.deepEqual(stored.sort(), duplicate ? ["DIRECT_ONLY", "OTHER_ONLY"] : ["DIRECT_ONLY"]);
+  if (!duplicate) {
+    const parent = results.find(message => message.toolCallId === "p");
+    assert.equal(parent.content[0].text, "PARENT_ONLY");
+    assert.equal(parent.nestedCalls.calls[0].id, "p/1");
+    assert.ok(events.some(event => event.event === "execution-update" && event.id === "p/1" && event.parent === "p"));
+  }
+
+  for (const replay of [false, true]) {
+    const phase = replay ? "replay" : "live";
+    const rows = paints(replay).filter(row => row.name === "sample_leaf");
+    assert.ok(rows.some(row => row.id === id && row.phase === "call"));
+    const trace = rows.map(row => plain(row.lines.join(" "))).join("\n");
+    const call = latest(rows, id, "call").join(" ");
+    const result = latest(rows, id, "result").join(" ");
+    const terminal = stripVTControlCharacters(readFileSync(join(root, `${phase}.pty`), "utf8")).replace(/\s+/g, " ");
+    assert.doesNotMatch(trace, /FOREIGN_|nested|PARENT_ONLY/);
+    assert.doesNotMatch(terminal, /FOREIGN_/);
+
+    // PiG may paint its own transcript before invoking any extension renderer.
+    const menu = terminal.indexOf("Inspect tool");
+    assert.notEqual(menu, -1);
+    const inspection = terminal.slice(menu);
+    if (duplicate) {
+      assert.doesNotMatch(trace + inspection, /DIRECT_ONLY|OTHER_ONLY/);
+      if (fixture.host === "pig") {
+        assert.equal((call + result).trim(), "");
+        assert.match(inspection, /No tool cards are available/);
+      } else {
+        assert.match(call, /"kind":\s*"other"/);
+        if (replay) assert.match(call, /"kind":\s*"direct"/);
+        assert.match(inspection, /sample_leaf · arguments [^{]*\{\s*"kind":\s*"other"/);
+        assert.match(inspection, /sample_leaf · result [^↑]*No result has been supplied/);
+      }
+    } else if (fixture.host === "pig" && !replay && fixture.scenario === "cross") {
+      assert.equal((call + result).trim(), "");
+      assert.doesNotMatch(inspection, /DIRECT_ONLY/);
+      assert.match(inspection, /sample_orch · arguments [^{]*\{\s*"kind":\s*"parent"/);
+      assert.match(inspection, /sample_orch · result [^↑]*PARENT_ONLY/);
+    } else {
+      assert.match(call, /"kind":\s*"direct"/);
+      assert.match(result, /DIRECT_ONLY/);
+      assert.match(inspection, /sample_leaf · arguments [^{]*\{\s*"kind":\s*"direct"/);
+      assert.match(inspection, /sample_leaf · result [^↑]*DIRECT_ONLY/);
+    }
+  }
 } else if (fixture.scenario === "image") {
   for (const replay of [false, true]) {
     const rows = paints(replay);

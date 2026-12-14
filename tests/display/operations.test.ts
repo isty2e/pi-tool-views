@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { keybindings } from "../host/render-context.ts";
 import type { Theme, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { buildDiffPresentation } from "../../src/diff/index.ts";
@@ -16,16 +17,16 @@ const plain = (lines: readonly string[]) => lines.map(stripTerminalSequences);
 
 function fixture(request: RequestView, resultView?: ResultView, native?: ToolRenderers, nativeMode = false) {
   const args = { request: "opaque original input" };
-  const context: RenderContext = { args, state: {}, toolCallId: "actual-call", cwd: "/fixture", argsComplete: true,
+  const context: RenderContext = { ...keybindings, args, state: {}, toolCallId: "actual-call", cwd: "/fixture", argsComplete: true,
     executionStarted: true, isPartial: true, isError: false, expanded: true, showImages: true, outputPad: 1,
     lastComponent: undefined, durationMs: 12, invalidate() {} };
   let settings: Settings = { ...defaults, diffMode: nativeMode ? "native" as const : "unified" as const,
     horizontalRules: "both" as const, resultRows: null };
   const services: RowServices = { settings: () => settings, initialSettings: () => settings,
-    choices: (_key, fallback) => fallback, compile: () => ({ request: () => request,
+    choices: new Map(), compile: () => ({ request: () => request,
       result: () => resultView ?? { parts: [{ kind: "original-content" }] } }),
     compare: buildDiffPresentation, renderDiff: renderToolDiff, home: "/fixture", now: () => 100 };
-  const row = new ToolViewRow("original_batch_tool", "actual-call", args, context, theme, services, native, "actual-call");
+  const row = new ToolViewRow("original_batch_tool", "actual-call", context, theme, services, native);
   row.parts.admitNested({ identity: "actual-owner/call", arguments: args, complete: true,
     ...(resultView ? { result: { isError: false, content: [{ kind: "text", text: "aggregate receipt" }] } } : {}) });
   return { row, context, args, setSettings(value: Partial<Settings>) { settings = { ...settings, ...value }; },
@@ -103,6 +104,8 @@ test("narrow compound titles prioritize the file and duration over the secondary
     { path: "source/deeply/nested/common.ts", oldText: "beforeTwo", newText: "afterTwo" },
   ] };
   const f = fixture(request);
+  f.row.parts.admitNested({ identity: "actual-owner/call", arguments: f.args, complete: true,
+    result: { content: [], isError: false, durationMs: 12 } });
   f.setSettings({ horizontalRules: "none", showDuration: true });
   for (const titleMode of ["action", "tool"] as const) {
     f.setSettings({ titleMode });
@@ -441,8 +444,9 @@ test("Native mode delegates the one real callback pair instead of synthetic chil
   assert.ok(plain(row.resultComponent.render(100)).includes("native actual result"));
   assert.equal(calls.length, 1);
   assert.equal(results.length, 1);
-  assert.deepEqual((calls[0] as unknown[]).slice(0, 3), [args, args, context.state]);
-  assert.equal(results[0], context.state);
+  assert.deepEqual((calls[0] as unknown[]).slice(0, 2), [args, args]);
+  assert.equal(results[0], (calls[0] as unknown[])[2]);
+  assert.notEqual(results[0], context.state);
 });
 
 test("Native call without a native result still exposes the reported diff", () => {

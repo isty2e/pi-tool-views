@@ -9,6 +9,7 @@ import type { Settings } from "../settings/model.ts";
 import { isolateStyles, safeText, singleCellLineWidth } from "./text.ts";
 import { coalescedEmphasis, pairedEmphasis } from "./emphasis.ts";
 import type { DisplayCell } from "./emphasis.ts";
+import type { DiffSyntax } from "./diff-syntax.ts";
 import { wrapPaintedColumns } from "./column-wrap.ts";
 import { terminalControls } from "./terminal-controls.ts";
 
@@ -18,11 +19,13 @@ const displayCells = new WeakMap<DiffCell, DisplayCell>();
 function displayCell(cell: DiffCell): DisplayCell {
   const cached = displayCells.get(cell);
   if (cached) return cached;
+
   const raw = cell.text;
-  const offsets = new Uint32Array(raw.length + 1);
+  let offsets: Uint32Array | undefined;
   let text = "";
   let previous = 0;
   for (const { startUtf16: start, endUtf16: end } of terminalControls(raw)) {
+    offsets ??= new Uint32Array(raw.length + 1);
     for (let index = previous; index <= start; index++) offsets[index] = text.length + index - previous;
     text += raw.slice(previous, start);
     const replacement = raw[start] === "\t" ? "    " : raw[start] === "\r" ? "\n" : "";
@@ -30,6 +33,8 @@ function displayCell(cell: DiffCell): DisplayCell {
     text += replacement;
     previous = end;
   }
+  if (!offsets) return { text: raw, spans: cell.emphasis };
+
   for (let index = previous; index <= raw.length; index++) offsets[index] = text.length + index - previous;
   text += raw.slice(previous);
   const spans = cell.emphasis.flatMap(span => {
@@ -43,23 +48,32 @@ function displayCell(cell: DiffCell): DisplayCell {
 }
 
 function emphasize(syntax: string, spans: readonly ChangedSpan[], open: string): string {
+  if (!spans.length) return syntax;
+
   let text = "";
   let position = 0;
   let spanIndex = 0;
   let active = false;
-  for (const match of syntax.matchAll(/\x1b\[[\d;:]*m|[\s\S]/gu)) {
+  for (const match of syntax.matchAll(/\x1b(?:\[[\d;:]*m)?|[^\x1b]+/g)) {
     const token = match[0];
     if (token.startsWith("\x1b")) {
       text += token + (active ? open : "");
       continue;
     }
-    while (spanIndex < spans.length && spans[spanIndex]!.endUtf16 <= position) spanIndex++;
-    const span = spans[spanIndex];
-    const changed = span !== undefined && span.startUtf16 <= position && span.endUtf16 > position;
-    if (changed !== active) text += changed ? open : "\x1b[49m";
-    active = changed;
-    text += token;
-    position += token.length;
+
+    const start = position, end = start + token.length;
+    while (position < end) {
+      while (spanIndex < spans.length && spans[spanIndex]!.endUtf16 <= position) spanIndex++;
+      const span = spans[spanIndex];
+      const changed = span !== undefined && span.startUtf16 <= position;
+      if (changed !== active) text += changed ? open : "\x1b[49m";
+      active = changed;
+
+      const boundary = changed ? span.endUtf16 : span?.startUtf16;
+      const next = Math.min(boundary ?? end, end);
+      text += token.slice(position - start, next - start);
+      position = next;
+    }
   }
   return text + (active ? "\x1b[49m" : "");
 }
@@ -71,7 +85,8 @@ function dividerBand(theme: Theme): string {
     : theme.fg("borderMuted", "\x1b[7m \x1b[27m");
 }
 
-export function renderToolDiff(plan: DiffPresentation, width: number, settings: Settings, theme: Theme, captionedPath?: string, operationCard = false, hideReportedHeading = false, observed?: ObservedHunks): string[] {
+export function renderToolDiff(plan: DiffPresentation, width: number, settings: Settings, theme: Theme, captionedPath?: string,
+  operationCard = false, hideReportedHeading = false, observed?: ObservedHunks, syntax?: DiffSyntax): string[] {
   const splitDivider = settings.diffSplitDivider === "ascii" ? "|"
     : settings.diffSplitDivider === "band" ? dividerBand(theme) : undefined;
   const pairedSpans = new WeakMap<ChangedLinePair, ReturnType<typeof pairedEmphasis>>();
@@ -105,7 +120,7 @@ export function renderToolDiff(plan: DiffPresentation, width: number, settings: 
           const source = cells.map(cell => displayCell(cell).text);
           if (!language) return source.map(isolateStyles);
           try {
-            const highlighted = highlightCode(source.join("\n"), language);
+            const highlighted = syntax ? syntax.highlight(source, language) : highlightCode(source.join("\n"), language);
             return (highlighted.length === source.length ? highlighted : source).map(isolateStyles);
           }
           catch { return source.map(isolateStyles); }

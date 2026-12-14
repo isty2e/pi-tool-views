@@ -23,6 +23,8 @@ async function cells(rows: readonly string[]) {
 
 test("forward painted wrapping preserves bounded legacy terminal-cell attributes and whitespace", async () => {
   const samples = ["abc def ghi  ", "A界B😀C", "á👩🏽‍💻z", "\x1b[31mabc def ghij\x1b[0m",
+    "\x1b[38;2;0;123;255mab\x1b[48;5;42mc  def\x1b[39mghi\x1b[49mj ",
+    "\x1b[48;2;1;2;3m\x1b[38;5;0mabcdef\x1b[0mghijkl\x1b[0m",
     "\x1b[1;2;3;4;5;7;8;9;38;2;1;2;3;48;5;200mabc defgh\x1b[0m", "a\x1b[31mbcd\x1b[39mefgh",
     "\x1b[90;107mabc\x1b[22;23;24;25;27;28;29;39;49mdefgh"];
   for (const sample of samples) for (const width of [2, 3, 5, 10]) {
@@ -35,6 +37,7 @@ test("forward painted wrapping preserves bounded legacy terminal-cell attributes
 
 test("opaque or noncanonical styles keep their original slicing interpretation", () => {
   const samples = ["\x1b[21mabcdefgh\x1b[24m", "\x1b[58;2;1;2;3mabcdefgh\x1b[59m",
+    "abcd\x1b[21mef\x1b[24m", "\x1b[38;5;12mabcd\x1b[48;2;255;0;256mef",
     "\x1b[53mabcdefgh\x1b[55m", "\x1b[38:2::1:2:3mabcdefgh", "\x1b[1;;31mabcdefgh",
     "\x1b[38;02;1;2;3mabcdefgh", "\x1b[38;2;1mabcdefgh", "\x1b[38;5;256mabcdefgh", "a\tbcd", "ab\ncd", "ab\rcd",
     "\x1b[2Kabcdefgh", "\x1b]8;unterminatedabcdefgh", "\x1b]8;invalid\x07abcdefgh",

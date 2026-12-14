@@ -18,8 +18,9 @@ results look, not how tools execute or what they return.
 
 ## Install
 
-Requires Node.js 22.18 or newer and a Pi host compatible with the 1.4.0 extension
-APIs.
+Tool Views requires Node.js 22.18 or newer and a host that supports Pi’s
+renderer API. Check the host’s Node.js requirement too: Pi 1.4.0 and 1.10.0
+both require at least 22.19.0.
 
 Live diff previews can read local target files before the editing tool's approval;
 see [file context and read limits](docs/tools.md#live-file-context).
@@ -40,9 +41,8 @@ Pi saves the package in personal settings; add `-l` for the current project only
 
 ## Supported tools
 
-Tool Views formats built-in tools and compatible third-party tools. These are
-examples, not an exhaustive list. Install third-party tools separately, with their
-own authentication and provider setup.
+Tool Views formats Pi’s built-in tools and compatible third-party tools.
+Install and configure third-party tools separately.
 
 Each group below has a light/dark pair. Open an image at full size to inspect the
 text. The captures replay saved calls with illustrative paths, URLs and labels,
@@ -74,12 +74,8 @@ File discovery and directory results use path lists.
 
 Pi `write` / `edit`, `apply_patch` tools, Hashline edits and Mitsupi replacements.
 The same edit is shown in Unified and Split layouts with inline change emphasis.
-Patch batches can keep multiple file-operation sections together in one card.
-
-During live execution, matching local file observations can fill in missing line
-numbers and surrounding context. This does not reconstruct past file contents
-when reopening old sessions. See [live file context](docs/tools.md#live-file-context)
-for read timing and limits.
+See [live file context](docs/tools.md#live-file-context) for how Tool Views
+fills in line numbers and surrounding text during execution.
 
 | Layout | Light | Dark |
 | --- | --- | --- |
@@ -159,9 +155,8 @@ click the bracketed controls to open the parts you want to see:
 Type `/tool-views` followed by a space to see `inspect` and `help` suggestions.
 Run `/tool-views help` for usage.
 
-Opening the outer Pi card does not automatically open its command or source.
-Expansion choices last for the current session; see
-[card expansion](docs/settings.md#card-expansion) for their lifetime and defaults.
+Opening a Pi card leaves its command and source controls unchanged.
+See [card expansion](docs/settings.md#card-expansion) for when your choices reset.
 
 For keyboard access, run `/tool-views inspect`, select a call with ↑/↓, and press
 Enter. Use ←/→ to switch between arguments, source/diff and result; ↑/↓ scrolls.
@@ -175,30 +170,44 @@ and partial-application information remain visible.
 
 ## Customize
 
-Run `/tool-views` to choose a diff layout, adjust preview length, toggle line
-numbers, or change initial source visibility. Display settings preview existing
-cards before you **Save** or **Cancel**. Initial source-visibility defaults apply
-only to new cards after Save.
-
-Defaults use Auto diffs, line numbers and a 12-row result preview. Whole-row diff
-tint is off. Auto uses Split where width and a paired before/after change allow it,
-otherwise Unified.
-
-See the [settings reference](docs/settings.md) for every option, configuration
-files and save behavior.
+Run `/tool-views` to preview diff layouts, adjust result length or toggle line
+numbers. Initial source visibility applies to new cards after **Save**.
+See [settings](docs/settings.md) for defaults, configuration files and save behavior.
 
 ## Compatibility
 
-- The Pi integration targets the 1.4.0 APIs and requires Node.js 22.18 or newer.
-- Not every tool result has a specialized view; other data keeps a general
-  argument/result presentation.
-- Pi still handles images. If Tool Views cannot place a bottom rule after them,
-  it leaves that rule out.
-- The PiG frontend has limited support: card mouse controls and Native renderers are
-  unavailable. Use `/tool-views inspect` to read full data.
+Tool Views runs on its own. You don’t need a separate transcript extension.
 
-For maintainers, [releasing](docs/releasing.md) covers GitHub-to-npm publishing
-setup, version tags and failure recovery.
+- If a host passes a copy of a call and Tool Views can’t link it to a saved
+  request, you can still inspect the supplied arguments and result in a general
+  view when they belong together.
+- When calls share an ID, the host can send output to the wrong card. Tool
+  Views omits disputed output and timing. If Pi saves a unique result for a
+  confirmed direct call, the card picks it up even if the host missed the
+  result callback.
+- After a parent revises a nested call, the card may show just the confirmed
+  request. Repainting an earlier result doesn’t restore it.
+- For cards with images, see [rule placement](docs/settings.md#rules-and-images).
+- On PiG, use `/tool-views inspect` instead of mouse controls. PiG doesn’t
+  provide Native renderers. When it copies arguments and reuses an ID, even the
+  request can be ambiguous. A card hidden during execution may become readable
+  when you reopen the session. PiG may briefly show its own transcript first,
+  including results that Tool Views omits because it can’t tell which call
+  they belong to.
+
+## For maintainers
+
+In a repository checkout, `openspec/specs/` covers card attribution, inspection
+and optional composition. `openspec/changes/` holds proposals. Run
+`openspec validate --all --strict` to check both.
+
+The LikeC4 model in `architecture/` opens on standalone rendering. The
+composition view shows how an extension can mount or arrange a card.
+Run `likec4 start architecture` to browse the model or
+`likec4 diff list architecture` to see proposed changes.
+Neither CLI is required to use Tool Views.
+
+See [releasing](docs/releasing.md) for publishing setup, version tags and retries.
 
 ## License
 

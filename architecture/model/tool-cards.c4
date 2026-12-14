@@ -1,0 +1,71 @@
+model {
+  pi = system 'Pi host' {
+    description 'Runs tools, records the session, mounts renderer components and handles native media. The renderer uses the Pi interfaces exposed by the host.'
+  }
+
+  toolViews = system 'Tool Views' {
+    runtime = component 'Host runtime' {
+      description 'src/host/runtime.ts pairs renderer callbacks by shared state. Placements share runtime services and keep visibility choices by invocation. It attaches early mounts to the first session, retires them on later transitions and transfers delivery conflicts on reload. It rechecks pending cards and affected saved calls before redraw.'
+    }
+    source = component 'Session sources' {
+      description 'src/host/source.ts indexes direct slots, parent and child occurrences, result entries and the declarations available at each request. It applies checkpoints and context edits in branch order.'
+    }
+    continuity = component 'Invocation continuity' {
+      description 'src/host/invocation-continuity.ts tracks parent edges separately from senders on each route. A pinned delivery can confirm a live request when Pi keeps only its byte count. src/host/result.ts tracks array identity separately from sample fingerprints and completion times. src/host/parent-writes.ts reconciles notices with stored records and keeps corrections in force even when no card is mounted.'
+    }
+    attribution = component 'Card attribution' {
+      description 'src/host/card-attribution.ts binds one placement, matches receipts to execution progress and selects the fields it may display. It performs no I/O.'
+    }
+    observations = component 'Live file context' {
+      description 'src/host/file-observations.ts captures local files for eligible live changes. src/host/observed-material.ts keeps matched locations and excerpts for the same request and literal hunks. The runtime checks the source revision and bounds retention even before a card mounts.'
+    }
+    row = component 'Card and inspector' {
+      description 'src/display/row.ts owns each placement’s joins, clipping and controls and allocates paint caches on demand. The inspector reads the supplied result independently of clipping.'
+    }
+    sourceLayout = component 'Result source layout' {
+      description 'src/display/text.ts measures a highlighted block. Previews keep the styled ends and the hidden count and maximum width, with compressed syntax paint for disclosure. A missed preview becomes a full layout until invalidation.'
+    }
+    preparations = component 'Direct presentations' {
+      description 'src/host/prepared.ts captures a direct request and its saved result. Placements share the projection and diff when first needed.'
+    }
+    presentation = component 'Presentation and diffs' {
+      description 'src/projection, src/operations.ts and src/diff/compose.ts interpret supplied facts and plan change views without host I/O.'
+    }
+    comparison = component 'Line matching and emphasis' {
+      description 'src/diff/compare.ts aligns changed lines and refines graphemes under one comparison budget. Equivalent line pairs can share emphasis spans within a block.'
+    }
+    settings = component 'Display settings' {
+      description 'src/settings loads personal and project settings and manages preview, save and cancel.'
+    }
+    parts = component 'Optional parts API' {
+      description 'src/composition.ts exposes the parts of an existing card. A consumer can supply a nested snapshot for that card.'
+    }
+
+    runtime -> source 'Refreshes the branch and obtains affected IDs or a full rebuild'
+    runtime -> continuity 'Tracks execution and asks which evidence applies to each placement'
+    continuity -> source 'Checks assistant slots, result entries and recorded children'
+    runtime -> attribution 'Checks one placement against that evidence and its own renderer receipts'
+    runtime -> preparations 'Captures direct evidence and prepares live file requests'
+    runtime -> observations 'Requests captures and applies verified matches to current or later placements'
+    runtime -> settings 'Opens the menu and observes settings'
+    runtime -> row 'Publishes the selected frame before requesting redraw'
+    preparations -> source 'Reads the indexed result only during capture'
+    preparations -> presentation 'Projects and compares once per shared snapshot'
+    presentation -> comparison 'Refines selected changes under the plan budget'
+    row -> preparations 'Requests the presentation for the published snapshot'
+    row -> presentation 'Projects live, nested and consumer-supplied facts and plans diffs'
+    parts -> row 'Exposes slots, controls and per-card snapshot admission'
+    row -> sourceLayout 'Lays out a published source part at the requested width and preview window'
+    row -> runtime 'Detaches the placement from Pi on first admission or withdrawal'
+  }
+
+  pi -> toolViews.runtime 'Delivers events and renderer callbacks'
+  toolViews.source -> pi 'Reads the visible branch'
+  toolViews.row -> pi 'Delegates Native rendering when available'
+
+  consumer = system 'Optional layout extension' {
+    description 'Can mount a child through the host without using the parts API. It owns any nested snapshot it explicitly supplies.'
+  }
+  consumer -> pi 'Mounts an ordinary child through the host renderer'
+  consumer -> toolViews.parts 'Requests parts for an existing component'
+}

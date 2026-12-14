@@ -33,22 +33,42 @@ npm requires a new configuration to complete its first successful publish within
 two days. See [npm's trusted-publishing instructions](https://docs.npmjs.com/trusted-publishers/)
 for setup and expiry details.
 
+## Check the npm package locally
+
+With the locked dependencies installed, run these commands from the repository
+root:
+
+```sh
+npm run pack:release
+node tests/integration/check-package.mjs dist/pi-tool-views.tgz
+```
+
+The first command compiles the TypeScript implementation in a temporary
+directory and packs it with its type declarations. The second unpacks the
+archive and loads it in Pi alongside another extension that uses the card
+composition API. A plain `npm pack` from the checkout would ship the source
+instead.
+
+The npm package keeps `src/index.ts` and `src/composition.ts` as entry points.
+They load JavaScript from `src/v<version>/` so that `/reload` picks up changes
+in nested modules after a package update. Git installs still use the TypeScript
+source directly. Neither install method requires a local build.
+
 ## Publish a version
 
 Commit the intended package version, lockfile and release documentation before
 creating its tag. The tagged commit must include the workflow. Publish a GitHub
 Release for `v<package.json version>`, selecting pre-release when appropriate.
 
-The workflow checks out the release event's immutable commit for both jobs. It
-validates release metadata, installs locked dependencies, runs type checking and
-tests, and previews the package contents. Only after those checks succeed does a
-separate job receive permission to publish using npm's short-lived OIDC identity.
+The `check` job checks out the release commit, validates the release metadata,
+installs locked dependencies and runs the type checker and tests. It then runs
+the two commands above and uploads the tested archive.
 
-The package ships source and needs no build step. The publishing job does not
-install dependencies or run package lifecycle scripts. GitHub-hosted Node.js 24
-supplies the npm CLI required for trusted publishing; no long-lived npm token is
-stored. npm automatically adds provenance for public packages published this way
-from public GitHub repositories.
+Only the `publish` job can request a short-lived OIDC token. It downloads the
+archive by its GitHub Actions artifact ID and passes it directly to `npm publish`
+without rebuilding, installing dependencies or running package lifecycle scripts.
+GitHub-hosted Node.js 24 supplies the npm CLI for trusted publishing. npm adds
+provenance for public packages published this way from public GitHub repositories.
 
 ## Failures and retries
 
@@ -56,7 +76,8 @@ A failed npm publish leaves the GitHub Release in place and the workflow marked
 as failed. Publishing is not atomic across the two services, and the workflow
 does not roll back either release or unpublish npm versions.
 
-Fix the reported cause before rerunning a failed job. If npm accepted a version
+Fix the reported cause before rerunning a failed job. If the archive has
+expired, rerun both jobs to build and test it again. If npm accepted a version
 before the job failed, that version cannot be overwritten; check the registry
 before retrying. The workflow does not silently treat an existing version as a
 successful publish.

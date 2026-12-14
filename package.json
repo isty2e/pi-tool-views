@@ -23,7 +23,8 @@
   },
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test \"tests/**/*.test.ts\""
+    "test": "node --experimental-strip-types --test \"tests/**/*.test.ts\"",
+    "pack:release": "node scripts/pack-release.mjs"
   },
   "dependencies": {
     "diff": "8.0.4"
