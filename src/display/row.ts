@@ -115,10 +115,10 @@ interface Facts {
   readonly committed?: CommittedPresentation;
 }
 
-function argumentPreview(facts: Facts, width: number) {
+function argumentPreview(facts: Facts, width: number, surface: "card" | "list") {
   if (facts.request.kind !== "uninterpreted") return undefined;
   return facts.args === undefined ? { text: "[Arguments unavailable]", clipped: false }
-    : previewJson(facts.args, Math.max(8, width * 2));
+    : previewJson(facts.args, Math.max(8, width * 2), surface === "list" ? width : undefined);
 }
 
 function diffLayoutKey(settings: Settings): string {
@@ -446,7 +446,7 @@ export class ToolViewRow {
       if (!nativeCall || !delegate(nativeCall)) {
         nativeMode = false;
         line(this.titleLine(title, width, settings));
-        const previewed = argumentPreview(facts, width);
+        const previewed = argumentPreview(facts, width, "card");
         if (previewed) {
           if (this.choices.argsFull && facts.args !== undefined && this.fullArguments?.args !== facts.args) {
             this.fullArguments = { args: facts.args, text: JSON.stringify(facts.args, null, 2) };
@@ -538,7 +538,8 @@ export class ToolViewRow {
     const facts = this.interpret();
     const settings = this.services.settings();
     const title = this.titleLine(this.title(this.frame, facts, settings), width, settings);
-    const preview = argumentPreview(facts, width);
+    const remaining = width - visibleWidth(title) - 1;
+    const preview = remaining > 0 ? argumentPreview(facts, remaining, "list") : undefined;
     return preview ? `${title} ${this.theme.fg("muted", preview.text)}` : title;
   }
 

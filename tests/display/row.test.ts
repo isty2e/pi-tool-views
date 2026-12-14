@@ -217,6 +217,38 @@ test("inspection follows title settings and only adds JSON to general cards", ()
   assert.doesNotMatch(list(), /some_tool|general-command/);
 });
 
+test("inspection keeps both ends of a long JSON string even before later fields", () => {
+  const directory = "/workspaces/frontend-monorepo/packages/home-dashboard/src/display/";
+  const files = ["row.ts", "inspection.ts"];
+  const rows = files.map(file => {
+    const { row } = fixture({ kind: "uninterpreted" });
+    row.parts.admitNested({ identity: "owner/child", arguments: { path: directory + file, offset: 10 }, complete: true });
+    return row;
+  });
+  const menu = new InspectionMenu(rows, theme, () => {}, () => {}, () => 12);
+  const list = menu.render(80).map(stripTerminalSequences);
+  for (const [index, file] of files.entries()) {
+    const line = list[index + 1]!;
+    assert.ok(visibleWidth(line) <= 80);
+    assert.match(line, /"path":"\/workspaces\/.*…/);
+    assert.ok(line.includes(file), line);
+  }
+
+  menu.handleInput("\x1b[B");
+  menu.handleInput("\r");
+  assert.ok(menu.render(140).map(stripTerminalSequences).join("\n").includes(directory + "inspection.ts"));
+});
+
+test("inspection samples the actual string ends with JSON escaping and terminal widths", () => {
+  const { row } = fixture({ kind: "uninterpreted" });
+  const value = '한글"' + "가".repeat(20_000) + "\n완료";
+  row.parts.admitNested({ identity: "owner/child", arguments: { labels: [value] }, complete: true });
+  const menu = new InspectionMenu([row], theme, () => {}, () => {}, () => 12);
+  const line = stripTerminalSequences(menu.render(70)[1]!);
+  assert.ok(visibleWidth(line) <= 70);
+  assert.match(line, /한글\\".*….*\\n완료"/);
+});
+
 test("read-only inspection exposes full data without changing card choices or admitting an incomplete source", () => {
   const f = fixture();
   f.row.parts.admitNested({ identity: "owner/child", arguments: f.args, complete: true,

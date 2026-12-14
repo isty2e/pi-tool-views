@@ -9,3 +9,7 @@
 ## 2. Integration
 
 - [x] 2.1 Run the type check and full suite. Exercise the packaged inspector on resumed PiG sessions in default and fullscreen modes, including repeated inputs and a transcript rebuild.
+
+## 3. Narrow lists
+
+- [x] 3.1 Shorten overflowing JSON strings in the list, clarify the user docs, and check narrow-screen selection with the packaged inspector.

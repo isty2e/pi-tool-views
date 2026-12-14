@@ -346,6 +346,12 @@ include a result excerpt.
 - **THEN** the list shows each target next to its own number
 - **AND** opening either entry inspects that card even if the titles later coincide
 
+#### Scenario: A long argument distinguishes two calls
+
+- **WHEN** a string value in the JSON preview overflows the space left on the line
+- **THEN** the list shows both ends of the value with an ellipsis between them when space permits
+- **AND** the arguments view retains the original value
+
 #### Scenario: Shell command previews are disabled
 
 - **WHEN** the list contains a recognized shell launch and a general card with a JSON `command` field

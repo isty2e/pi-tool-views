@@ -159,10 +159,14 @@ Opening a Pi card leaves its command and source controls unchanged.
 See [card expansion](docs/settings.md#card-expansion) for when your choices reset.
 
 For keyboard access, run `/tool-views inspect`. Each entry shows the current
-card title. General cards also show a short JSON argument preview, which can
-include a command even with `commandPreview` off. Numbers indicate positions
-in the list, which can differ from transcript order. After a rebuild, you may
-see repeated entries when Tool Views can’t confirm they’re the same call.
+Tool Views title. If Tool Views can’t interpret a request, the list also
+previews its JSON arguments. Long strings show both ends when space permits,
+so you can still see a filename at the end of a long path. This preview can
+include commands even with `commandPreview` off.
+
+Numbers indicate list positions, which can differ from transcript order.
+You may see repeated entries when Tool Views can’t confirm that two cards
+represent the same call.
 
 Select a call with ↑/↓ and press Enter. Use ←/→ to switch between arguments,
 source/diff and result. Scroll with ↑/↓. Press Esc to return to the list and

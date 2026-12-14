@@ -25,6 +25,11 @@ cards, infer missing inputs or introduce a dependency on another extension.
 - Reserve space for the selection marker and number before fitting the title.
   Keep the short tool name in the detail header so the view and scroll
   position remain visible.
+- Fit the JSON preview in the space left after the title. Shorten an
+  overflowing string inside its quotes, before any later fields. Keeping
+  the end of the whole object instead could show a trailing option rather
+  than the filename. Sample bounded ends of the string so a redraw does
+  not serialize a large argument in full. Keep the card’s prefix preview.
 
 ## Risks / Trade-offs
 
