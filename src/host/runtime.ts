@@ -181,10 +181,7 @@ export class ToolViewsRuntime {
         this.ensure(ctx);
         if (!this.store) return;
         if (subcommand?.value === "inspect") {
-          const items = this.inspectionRows().map((row, index) => ({
-            label: `${index + 1}. ${row.name}`,
-            lines: (view: Parameters<ToolViewRow["inspectionLines"]>[0], width: number) => row.inspectionLines(view, width),
-          }));
+          const items = this.inspectionRows();
           await ctx.ui.custom<void>((tui, theme, _keys, done) => new InspectionMenu(items, theme,
             () => tui.requestRender(), () => done(), () => tui.terminal?.rows ?? 24));
           return;

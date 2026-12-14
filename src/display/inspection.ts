@@ -1,4 +1,4 @@
-import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Component } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { safeText } from "./text.ts";
@@ -6,8 +6,9 @@ import { safeText } from "./text.ts";
 export type InspectionView = "arguments" | "source" | "result";
 
 export interface InspectionItem {
-  readonly label: string;
-  readonly lines: (view: InspectionView, width: number) => readonly string[];
+  readonly name: string;
+  inspectionSummary(width: number): string;
+  inspectionLines(view: InspectionView, width: number): readonly string[];
 }
 
 const views: readonly InspectionView[] = ["arguments", "source", "result"];
@@ -44,17 +45,21 @@ export class InspectionMenu implements Component {
     let help: string;
     if (this.opened && item) {
       const view = views[this.view]!;
-      body = item.lines(view, width);
+      body = item.inspectionLines(view, width);
       this.maximumOffset = Math.max(0, body.length - count);
       this.offset = Math.min(this.offset, this.maximumOffset);
-      title = `Inspect ${item.label} · ${view} · ${this.offset + 1}/${Math.max(1, body.length)}`;
+      title = `Inspect ${this.selected + 1}. ${item.name} · ${view} · ${this.offset + 1}/${Math.max(1, body.length)}`;
       body = body.slice(this.offset, this.offset + count);
       help = "↑/↓ scroll · ←/→ arguments/source/result · Esc back";
     } else {
       title = "Inspect tool";
       const start = Math.max(0, Math.min(this.items.length - count, this.selected - Math.floor(count / 2)));
-      body = this.items.length ? this.items.slice(start, start + count).map((row, index) =>
-        `${start + index === this.selected ? "›" : " "} ${row.label}`) : ["No tool cards are available in this runtime."];
+      body = this.items.length ? this.items.slice(start, start + count).map((row, index) => {
+        const position = start + index;
+        const prefix = `${position === this.selected ? "›" : " "} ${position + 1}. `;
+        const remaining = width - visibleWidth(prefix);
+        return remaining > 0 ? prefix + row.inspectionSummary(remaining) : prefix;
+      }) : ["No tool cards are available in this runtime."];
       help = "↑/↓ select · Enter inspect · Esc close";
     }
     if (available < 3) return [body[0] ?? title, help].slice(0, available).map(fit);

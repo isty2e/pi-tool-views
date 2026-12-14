@@ -15,7 +15,7 @@ import type { OperationPresentation } from "../operations.ts";
 import type { Settings } from "../settings/model.ts";
 import { applicationText, clipRows, compactTarget, isolateStyles, layoutResultSource, PreviewEdges, previewJson, safeText, sourceLines, wrap } from "./text.ts";
 import type { ClippedRows, ResultSource } from "./text.ts";
-import { titleFacts } from "./title.ts";
+import { titleFacts, type TitleFacts } from "./title.ts";
 import { operationTitle, queryObservationLines } from "./operations.ts";
 import { outlineLines } from "./outline.ts";
 import { structuredLines } from "./structured.ts";
@@ -113,6 +113,12 @@ interface Facts {
   readonly operations: OperationPresentation;
   readonly observed?: ObservedHunks;
   readonly committed?: CommittedPresentation;
+}
+
+function argumentPreview(facts: Facts, width: number) {
+  if (facts.request.kind !== "uninterpreted") return undefined;
+  return facts.args === undefined ? { text: "[Arguments unavailable]", clipped: false }
+    : previewJson(facts.args, Math.max(8, width * 2));
 }
 
 function diffLayoutKey(settings: Settings): string {
@@ -382,6 +388,28 @@ export class ToolViewRow {
     this.context = { ...this.context, args: undefined, state: {}, lastComponent: undefined, invalidate() {} };
   }
 
+  private title(frame: VisibleFrame, facts: Facts, settings: Settings): TitleFacts {
+    const complete = this.resultSettled(facts.result)
+      || (frame.kind === "attributed" && frame.executionStarted && !frame.isPartial && !facts.result);
+    const title = titleFacts(this.name, facts.request, facts.resultView, frame.executionStarted, complete,
+      frame.isError, settings.titleMode === "tool", settings.commandPreview, facts.operations.items);
+    return frame.statusUnknown ? { ...title, label: `${this.name} · status unknown` } : title;
+  }
+
+  private titleLine(title: TitleFacts, width: number, settings: Settings): string {
+    const theme = this.theme;
+    const color = title.state === "error" ? "error" : title.state === "partial" || title.warning ? "warning"
+      : title.state === "complete" ? "success" : title.state === "pending" ? "muted" : "accent";
+    const icon = title.state === "error" ? "×" : title.state === "partial" || title.warning ? "!" : title.state === "complete" ? "✓" : "•";
+    const timing = settings.showDuration ? this.duration() : "";
+    const label = theme.fg(color, `${icon} ${safeText(title.label, false)}`);
+    const available = Math.max(1, width - visibleWidth(label) - visibleWidth(timing) - 2);
+    const target = title.target ? compactTarget(title.target, available, this.home) : "";
+    const detail = title.detail && visibleWidth(target) + visibleWidth(title.detail) + 3 <= available
+      ? theme.fg("dim", ` · ${title.detail}`) : "";
+    return label + (target ? ` ${target}` : "") + detail + (timing ? ` ${theme.fg("dim", timing)}` : "");
+  }
+
   render(part: Part, width: number): Rendered {
     if (!this.frame) return { lines: [], buttons: [], native: [] };
     this.refreshPaintTheme();
@@ -400,10 +428,7 @@ export class ToolViewRow {
     const hasImage = facts.result?.content.some(content => content.kind === "image" || content.kind === "unavailable") ?? false;
     const bottom = () => { if (!hasImage && (settings.horizontalRules === "bottom" || settings.horizontalRules === "both")) rule(); };
     const knownDiff = facts.plan.units.length > 0;
-    const complete = this.resultSettled(facts.result)
-      || (this.frame.kind === "attributed" && this.frame.executionStarted && !this.frame.isPartial && !facts.result);
-    const title = titleFacts(this.name, facts.request, facts.resultView, this.frame.executionStarted, complete,
-      this.frame.isError, settings.titleMode === "tool", settings.commandPreview, facts.operations.items);
+    const title = this.title(this.frame, facts, settings);
     let nativeMode = !this.frame.statusUnknown && settings.diffMode === "native" && knownDiff && !!this.native?.renderCall;
     const nativeCall = nativeMode ? this.nativeComponent("call", facts) : undefined;
     const delegate = (component: Component): boolean => {
@@ -420,20 +445,9 @@ export class ToolViewRow {
       if (settings.horizontalRules === "top" || settings.horizontalRules === "both") rule();
       if (!nativeCall || !delegate(nativeCall)) {
         nativeMode = false;
-        const color = title.state === "error" ? "error" : title.state === "partial" || title.warning ? "warning"
-          : title.state === "complete" ? "success" : title.state === "pending" ? "muted" : "accent";
-        const icon = title.state === "error" ? "×" : title.state === "partial" || title.warning ? "!" : title.state === "complete" ? "✓" : "•";
-        const timing = settings.showDuration ? this.duration() : "";
-        const caption = this.frame.statusUnknown ? `${this.name} · status unknown` : title.label;
-        const label = theme.fg(color, `${icon} ${safeText(caption, false)}`);
-        const available = Math.max(1, width - visibleWidth(label) - visibleWidth(timing) - 2);
-        const target = title.target ? compactTarget(title.target, available, this.home) : "";
-        const detail = title.detail && visibleWidth(target) + visibleWidth(title.detail) + 3 <= available
-          ? theme.fg("dim", ` · ${title.detail}`) : "";
-        line(label + (target ? ` ${target}` : "") + detail + (timing ? ` ${theme.fg("dim", timing)}` : ""));
-        if (facts.request.kind === "uninterpreted") {
-          const previewed = facts.args === undefined ? { text: "[Arguments unavailable]", clipped: false }
-            : previewJson(facts.args, Math.max(8, width * 2));
+        line(this.titleLine(title, width, settings));
+        const previewed = argumentPreview(facts, width);
+        if (previewed) {
           if (this.choices.argsFull && facts.args !== undefined && this.fullArguments?.args !== facts.args) {
             this.fullArguments = { args: facts.args, text: JSON.stringify(facts.args, null, 2) };
           }
@@ -517,6 +531,15 @@ export class ToolViewRow {
         + " ".repeat(Math.max(0, width - visibleWidth(text))))));
     }
     return output;
+  }
+
+  inspectionSummary(width: number): string {
+    if (!this.frame) return "[Inactive]";
+    const facts = this.interpret();
+    const settings = this.services.settings();
+    const title = this.titleLine(this.title(this.frame, facts, settings), width, settings);
+    const preview = argumentPreview(facts, width);
+    return preview ? `${title} ${this.theme.fg("muted", preview.text)}` : title;
   }
 
   inspectionLines(view: InspectionView, width: number): readonly string[] {

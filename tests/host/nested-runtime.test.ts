@@ -301,7 +301,10 @@ test("inspection lists rebuilt occurrences once without merging namesakes or loc
   const current = rebuild();
   const menu = await inspector();
   const paint = () => menu.render(100).map(stripTerminalSequences).join("\n");
-  assert.equal(paint().match(/\d+\. read/g)?.length, 4);
+  const list = paint();
+  assert.equal(list.match(/\d+\. /g)?.length, 4);
+  assert.deepEqual(list.match(/(?:same|child)\.ts/g)?.sort(), ["child.ts", "child.ts", "same.ts", "same.ts"]);
+  assert.doesNotMatch(list, /STORED|FIRST|SECOND/);
   const results: string[] = [];
   for (let i = 0; i < 4; i++) {
     menu.handleInput("\r");
@@ -633,17 +636,29 @@ test("repainting a released child does not replay the previous result into its n
 });
 
 test("paused children disclose no arguments in either an open or a newly opened inspector", async t => {
-  const { add, emit, mount, inspect } = await recordedSession(t);
+  const { add, emit, mount, inspect, inspector } = await recordedSession(t);
   const parent = add("parent", "child", "first.ts");
   emit("session_start", {});
   const child = mount("child", "first.ts", "old body");
-  const open = await inspect();
+  const menu = await inspector();
+  const open = () => menu.render(100).map(stripTerminalSequences).join("\n");
   assert.match(open(), /first\.ts/);
+  menu.handleInput("\r");
+  assert.match(open(), /first\.ts/);
+
   parent.message = parentResult("parent");
   emit("message_end", { message: parent.message });
   assert.equal(child.paint(), "");
   assert.doesNotMatch(open(), /first\.ts/);
+  menu.handleInput("\x1b");
+  assert.doesNotMatch(open(), /first\.ts/);
+  assert.match(open(), /inactive/i);
   assert.doesNotMatch((await inspect())(), /first\.ts/);
+
+  parent.message = parentResult("parent", "child", "final.ts");
+  emit("agent_end", {});
+  assert.match(open(), /final\.ts/);
+  assert.doesNotMatch(open(), /first\.ts/);
 });
 
 test("a live child keeps its first partial result but cannot follow a sibling during an ID collision", async t => {

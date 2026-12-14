@@ -42,7 +42,7 @@ earlier ones. For example:
 | `horizontalRules` | `"none"` | `"none"`, `"top"`, `"bottom"`, `"both"` |
 | `resultRows` | `12` | Nonnegative safe integer, or `null` for unlimited |
 | `shellWindow` | `"head-tail"` | `"head"`, `"tail"`, `"head-tail"` |
-| `commandPreview` | `true` | Boolean; controls the command excerpt in the title |
+| `commandPreview` | `true` | Boolean; controls shell command excerpts in card and inspector titles. General JSON argument previews are unaffected. |
 | `shellSourceInitiallyVisible` | `false` | Boolean |
 | `codeInitiallyVisible` | `false` | Boolean |
 | `diffMode` | `"auto"` | `"native"`, `"unified"`, `"split"`, `"auto"` |

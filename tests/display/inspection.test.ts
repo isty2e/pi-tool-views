@@ -1,35 +1,62 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Theme } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { InspectionMenu } from "../../src/display/inspection.ts";
 import type { InspectionView } from "../../src/display/inspection.ts";
 
 const theme = { bold: (text: string) => text } as Theme;
 
 test("keyboard inspection selects the actual item and reads every view without a card mouse handler", () => {
-  const reads: { item: number; view: InspectionView }[] = [];
+  const reads: number[] = [];
+  const summaries = ["read one.ts", "read two.ts"];
   let closed = false;
-  const menu = new InspectionMenu([0, 1].map(item => ({ label: `${item + 1}. same-name`,
-    lines(view: InspectionView) { reads.push({ item, view }); return [`${item}:${view}`]; },
+  const menu = new InspectionMenu([0, 1].map(item => ({
+    name: "same-name",
+    inspectionSummary: () => summaries[item]!,
+    inspectionLines(view: InspectionView) { reads.push(item); return [`${item}:${view}`]; },
   })), theme, () => {}, () => { closed = true; }, () => 24);
-  menu.render(80);
+  assert.match(menu.render(80).join("\n"), /2\. read two\.ts/);
   menu.handleInput("\x1b[B");
+  summaries[1] = "read one.ts";
+  assert.match(menu.render(80).join("\n"), /› 2\. read one\.ts/);
+
   menu.handleInput("\r");
-  assert.ok(menu.render(80).includes("1:arguments"));
+  const detail = menu.render(80);
+  assert.match(detail[0]!, /Inspect 2\. same-name · arguments/);
+  assert.ok(detail.includes("1:arguments"));
   menu.handleInput("\x1b[C");
   assert.ok(menu.render(80).includes("1:source"));
   menu.handleInput("\x1b[C");
   assert.ok(menu.render(80).includes("1:result"));
-  assert.deepEqual(reads.map(read => read.item), [1, 1, 1]);
+  assert.deepEqual(reads, [1, 1, 1]);
   menu.handleInput("\x1b");
   assert.equal(closed, false);
   menu.handleInput("\x1b");
   assert.equal(closed, true);
 });
 
+test("the list asks only visible cards for summaries and fits one terminal line per entry", () => {
+  const shown = new Set<number>();
+  const menu = new InspectionMenu([0, 1, 2].map(item => ({
+    name: "read",
+    inspectionSummary() { shown.add(item); return `file${item}\n긴 파일 이름입니다`; },
+    inspectionLines: () => assert.fail("opening the list must not read details"),
+  })), theme, () => {}, () => {}, () => 8);
+
+  const lines = menu.render(15);
+  assert.match(lines[1]!, /1\. file0/);
+  assert.ok(lines.every(line => !line.includes("\n") && visibleWidth(line) <= 15));
+  assert.deepEqual(shown, new Set([0]));
+  menu.handleInput("\x1b[A");
+  assert.match(menu.render(15)[1]!, /3\. file2/);
+  assert.deepEqual(shown, new Set([0, 2]));
+});
+
 test("small-screen inspection scrolls to the final supplied row and handles an empty runtime", () => {
-  const menu = new InspectionMenu([{ label: "1. output", lines: () => Array.from({ length: 40 }, (_, index) => `line ${index}`) }],
-    theme, () => {}, () => {}, () => 8);
+  const menu = new InspectionMenu([{ name: "output", inspectionSummary: () => "output",
+    inspectionLines: () => Array.from({ length: 40 }, (_, index) => `line ${index}`),
+  }], theme, () => {}, () => {}, () => 8);
   menu.handleInput("\r");
   assert.equal(menu.render(40).length, 3);
   for (let index = 0; index < 45; index++) { menu.handleInput("\x1b[B"); menu.render(40); }

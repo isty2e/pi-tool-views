@@ -1,0 +1,11 @@
+# Tasks
+
+## 1. Inspection summaries
+
+- [x] 1.1 Cover current titles, general arguments, selection and withdrawal in inspector tests. Confirm the name-only menu misses the expected targets.
+- [x] 1.2 Share card formatting and use live rows in the menu. Run the display and host inspection tests, including narrow screens.
+- [x] 1.3 Document what the list exposes and check the examples against the rendered menus.
+
+## 2. Integration
+
+- [x] 2.1 Run the type check and full suite. Exercise the packaged inspector on resumed PiG sessions in default and fullscreen modes, including repeated inputs and a transcript rebuild.
