@@ -1,69 +1,134 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { ExtensionAPI, ExtensionContext, Theme, ToolRenderers } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme, ToolRenderers, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { ToolViewRow } from "../display/row.ts";
-import type { LocalChoices, RenderContext, RowServices } from "../display/row.ts";
+import { DiffSyntaxPool } from "../display/diff-syntax.ts";
+import type { LocalChoices, ObservationMaterial, RenderContext, RowServices } from "../display/row.ts";
 import { SettingsStore } from "../settings/store.ts";
 import { defaults } from "../settings/model.ts";
 import { SettingsMenu } from "../settings/menu.ts";
 import { InspectionMenu } from "../display/inspection.ts";
-import { SourceIndex } from "./source.ts";
-import { suppliedResult } from "./result.ts";
+import { toJson } from "../json.ts";
+import type { Json } from "../presentation.ts";
+import { InvocationContinuity, type CardOrigin, type ReloadHistory } from "./invocation-continuity.ts";
+import { advanceCard, newCard, repeatsDelivery } from "./card-attribution.ts";
+import type { CardObservation, CardState, Supply } from "./card-attribution.ts";
+import { captureSample, suppliedResult } from "./result.ts";
 import { CallPreparations } from "./prepared.ts";
-import type { PreparedRequest } from "./prepared.ts";
-import type { CallSource, ChildSource } from "./source.ts";
-import { FileObservations } from "./file-observations.ts";
+import type { CallbackInput, CommittedPresentation, PreparedRequest } from "./prepared.ts";
+import type { BranchUpdate, CallSource, ChildSource } from "./source.ts";
+import { FileObservations, type CapturedFiles } from "./file-observations.ts";
 import { prepareFiles } from "./file-targets.ts";
-import { observedMaterial } from "./observed-material.ts";
-import { observeDiffContext } from "../diff/observed-context.ts";
-import type { ObservedHunks } from "../diff/observed-context.ts";
+import { MatchedContext } from "./observed-material.ts";
+import type { DiffPresentation } from "../diff/model.ts";
 import { settingsChoices } from "../settings/model.ts";
 
 export type PresentationEngine = Pick<RowServices, "compile" | "compare" | "renderDiff">;
-interface RowRecord {
+interface Placement {
+  readonly origin: CardOrigin;
+  input: Json | undefined;
+  state: CardState;
+}
+
+function hasStoredResult(pi: Placement): boolean {
+  const binding = pi.state.binding;
+  return binding?.kind === "direct" && binding.source.resultEntryId !== undefined;
+}
+
+// Pi can mount both slots before this runtime receives its first session.
+// Only the first argument object is identity evidence. Never reread its fields.
+interface EarlyMount {
+  readonly args: unknown;
+  readonly input: Json | undefined;
+  readonly slots: { supply: Supply; sample: ReturnType<typeof captureSample> }[];
+}
+
+interface RuntimeServices extends RowServices {
+  readonly stopWatching: (ref: RowRef) => void;
+}
+
+class RowRecord {
   readonly row: ToolViewRow;
-  resultContent: unknown;
-  resultDetails: unknown;
-  resultError: boolean | undefined;
-  resultDuration: number | undefined;
-  resultPartial: boolean | undefined;
-  resultStale: boolean;
+  readonly ref: RowRef;
+  private readonly services: RuntimeServices;
+  pi: Placement | EarlyMount | undefined;
+  queued = false;
+
+  constructor(name: string, context: RenderContext, theme: Theme, native: ToolRenderers | undefined,
+    services: RuntimeServices, pi: Placement | EarlyMount) {
+    this.services = services;
+    this.pi = pi;
+    this.ref = { id: context.toolCallId, record: new WeakRef(this) };
+    this.row = new ToolViewRow(name, this.ref.id, context, theme, services, native, this);
+  }
+
+  detach(): void {
+    this.services.stopWatching(this.ref);
+    this.pi = undefined;
+  }
+}
+
+interface RowRef {
+  readonly id: string;
+  readonly record: WeakRef<RowRecord>;
 }
 type CaptureBinding =
   | { readonly kind: "direct"; readonly source: CallSource; readonly id: string; readonly name: string; readonly key: string }
   | { readonly kind: "child"; readonly source: ChildSource; readonly parent: CallSource; readonly parentId: string; readonly id: string; readonly name: string; readonly key: string };
-interface RetainedObservation { readonly rows: readonly WeakRef<ToolViewRow>[]; readonly observed: WeakRef<ObservedHunks>; readonly bytes: number }
+interface RetainedObservation {
+  readonly source: WeakRef<CallSource | ChildSource>;
+  readonly id: string;
+  readonly matches: MatchedContext;
+  bytes: number;
+}
+
+// Pi replaces the extension modules on reload, but keeps its session
+// manager. Only negative delivery evidence crosses that boundary.
+type Manager = ExtensionContext["sessionManager"];
+// Bump the key for incompatible handoffs so reload treats prior deliveries as unknown.
+const reloadKey = Symbol.for("pi-tool-views.pending-deliveries.v1");
+const realm = globalThis as typeof globalThis & { [reloadKey]?: WeakMap<Manager, ReloadHistory> };
 
 export class ToolViewsRuntime {
   private readonly pi: ExtensionAPI;
-  private readonly engine: PresentationEngine;
-  private readonly source = new SourceIndex();
+  private readonly services: RuntimeServices;
+  private source = new InvocationContinuity();
+  private manager: Manager | undefined;
+  private readonly diffSyntax = new DiffSyntaxPool();
   private readonly preparations: CallPreparations;
   private readonly observations: FileObservations;
   private readonly captures = new Map<string, CaptureBinding>();
   private readonly scheduledCaptures = new Map<string, number>();
-  private readonly retainedObservations = new Map<number, RetainedObservation>();
-  private readonly observationIds = new WeakMap<ObservedHunks, number>();
-  private observationCounter = 0;
+  private readonly retainedObservations = new Map<string, RetainedObservation>();
   private observationBytes = 0;
   private observationEpoch = 0;
   private enrichment = Promise.resolve();
   private readonly localChoices = new Map<string, LocalChoices>();
-  private rows = new WeakMap<object, RowRecord>();
-  private readonly activeRows = new Set<WeakRef<RowRecord>>();
+  private readonly rows = new WeakMap<object, RowRecord>();
+  private readonly activeRows = new Set<RowRef>();
+  private readonly unsettledRows = new Set<RowRef>();
+  private readonly releasedRows = new FinalizationRegistry<RowRef>(ref => this.release(ref));
+  private readonly rowsById = new Map<string, RowRef | Set<RowRef>>();
+  private readonly timedRows = new Set<RowRef>();
   private readonly stops: (() => void)[] = [];
   private store: SettingsStore | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
-  private rowCounter = 0;
-  private directStart: { readonly id: string; readonly name: string } | undefined;
-  private nestedRevalidate = false;
   private lastDiagnostic: string | undefined;
   private stopped = false;
 
   constructor(pi: ExtensionAPI, engine: PresentationEngine, observations = new FileObservations()) {
     this.pi = pi;
-    this.engine = engine;
+    this.services = {
+      ...engine, diffSyntax: this.diffSyntax, choices: this.localChoices,
+      settings: () => this.store?.effective ?? defaults, initialSettings: () => this.store?.committed ?? defaults,
+      get home() { return homedir(); }, now: () => Date.now(),
+      stopWatching: ref => {
+        this.timedRows.delete(ref);
+        this.unsettledRows.delete(ref);
+      },
+    };
     this.preparations = new CallPreparations(engine);
     this.observations = observations;
   }
@@ -75,27 +140,10 @@ export class ToolViewsRuntime {
       return {
         renderShell: "self",
         renderCall: (args: unknown, theme: Theme, context: RenderContext) => {
-          const record = this.record(name, args, context, theme, native);
-          record.row.capture(args, context, theme);
-          this.associate(record.row);
-          return record.row.callComponent;
+          return this.receive(name, args, context, theme, native).callComponent;
         },
         renderResult: (result, _options, theme: Theme, context: RenderContext) => {
-          const record = this.record(name, context.args, context, theme, native);
-          const recheckCall = record.resultStale || record.resultPartial !== context.isPartial
-            || record.resultError !== context.isError || record.resultDuration !== context.durationMs;
-          const changed = record.resultStale || record.resultContent !== result.content || record.resultDetails !== result.details
-            || record.resultError !== context.isError || record.resultDuration !== context.durationMs;
-          record.row.capture(context.args, context, theme, changed ? suppliedResult(result, context.isError, context.durationMs) : undefined);
-          record.resultContent = result.content;
-          record.resultDetails = result.details;
-          record.resultError = context.isError;
-          record.resultDuration = context.durationMs;
-          record.resultPartial = context.isPartial;
-          record.resultStale = record.row.childPaused;
-          this.associate(record.row);
-          if (recheckCall && !record.row.childPaused) queueMicrotask(() => record.row.invalidate());
-          return record.row.resultComponent;
+          return this.receive(name, context.args, context, theme, native, result).resultComponent;
         },
       };
     });
@@ -133,11 +181,9 @@ export class ToolViewsRuntime {
         this.ensure(ctx);
         if (!this.store) return;
         if (subcommand?.value === "inspect") {
-          const records = new Map<string | ToolViewRow, RowRecord>();
-          this.each(record => { if (record.row.acceptsInput) records.set(record.row.sourceKey ?? record.row, record); });
-          const items = [...records.values()].map((record, index) => ({
-            label: `${index + 1}. ${record.row.name}`,
-            lines: (view: Parameters<ToolViewRow["inspectionLines"]>[0], width: number) => record.row.inspectionLines(view, width),
+          const items = this.inspectionRows().map((row, index) => ({
+            label: `${index + 1}. ${row.name}`,
+            lines: (view: Parameters<ToolViewRow["inspectionLines"]>[0], width: number) => row.inspectionLines(view, width),
           }));
           await ctx.ui.custom<void>((tui, theme, _keys, done) => new InspectionMenu(items, theme,
             () => tui.requestRender(), () => done(), () => tui.terminal?.rows ?? 24));
@@ -149,91 +195,66 @@ export class ToolViewsRuntime {
       },
     });
 
-    this.stops.push(this.pi.on("session_start", (_event, ctx) => {
-      this.retire();
-      this.ensure(ctx);
+    this.stops.push(this.pi.on("session_start", (event, ctx) => {
+      const manager = ctx.sessionManager;
+      const previous = event?.reason === "reload"
+        ? realm[reloadKey]?.get(manager) ?? (this.manager === manager ? this.source.forReload() : "unknown")
+        : undefined;
+      realm[reloadKey]?.delete(manager);
+      if (this.manager) this.retire(previous);
+      else this.source = new InvocationContinuity(previous);
+      this.manager = manager;
       this.refresh(ctx);
+      this.attachMounts();
     }));
     this.stops.push(this.pi.on("message_start", (event, ctx) => {
-      this.ensure(ctx);
-      if (event.message.role !== "assistant") return;
-      this.refresh(ctx);
-      this.directStart = undefined;
-      this.source.start(event.message);
+      if (event.message.role === "toolResult") this.announce(ctx, event.message, false);
+      else {
+        const update = this.refresh(ctx);
+        if (event.message.role === "assistant") this.source.start(event.message);
+        this.reconcile(this.affected(update));
+      }
     }));
     this.stops.push(this.pi.on("message_update", (event, ctx) => {
       this.ensure(ctx);
       if (event.message.role !== "assistant") return;
-      this.source.observe(event.message);
-      this.each(record => { if (this.source.observed(record.row.identity)) { record.row.live = true; record.row.markDirty(); } });
+      const ids = new Set(this.source.observe(event.message).map(call => call.id));
+      this.reconcile(this.byId(ids));
     }));
     this.stops.push(this.pi.on("message_end", (event, ctx) => {
-      this.ensure(ctx);
-      if (event.message.role === "assistant") this.source.observe(event.message);
-      else if (event.message.role === "toolResult" && this.source.hasChildParent(event.message.toolCallId)) {
-        const parentId = event.message.toolCallId;
-        if (this.source.hasRecordedParent(parentId)) {
-          this.nestedRevalidate = true;
-          this.each(record => {
-            if (record.row.childParentId === parentId) {
-              record.resultStale = true;
-              record.row.quarantineChild();
-            }
-          });
-          this.refresh(ctx, true);
-          this.reconcile();
-        }
-      }
+      if (event.message.role === "assistant") {
+        const ids = new Set(this.source.observe(event.message).map(call => call.id));
+        this.reconcile(this.affected(ids));
+      } else if (event.message.role === "toolResult") this.announce(ctx, event.message, true);
     }));
     this.stops.push(this.pi.on("tool_execution_start", (event, ctx) => {
-      this.ensure(ctx);
-      if (event.parentToolCallId) {
-        this.refresh(ctx);
-        this.source.commitOccurrence();
-        this.source.startChild(event.parentToolCallId, event.toolCallId, event.toolName, event.args);
-        this.each(record => { if (this.associate(record.row)) record.row.invalidate(); });
-        return;
-      }
-      this.directStart = { id: event.toolCallId, name: event.toolName };
-      this.refresh(ctx);
-      this.source.commitOccurrence();
-      this.each(record => {
-        if (this.associate(record.row)) record.row.invalidate();
-      });
+      const { parentToolCallId: parent, toolCallId: id, toolName: name } = event;
+      const update = this.refresh(ctx);
+      this.source.startExecution(parent, id, name, event.args);
+      if (update !== "all") update.add(id);
+      this.reconcile(this.affected(update));
     }));
-    this.stops.push(this.pi.on("tool_execution_update", (event, ctx) => {
-      this.ensure(ctx);
-      if (event.parentToolCallId && !this.source.updateChild(event.parentToolCallId, event.toolCallId, event.toolName)) {
-        this.each(record => {
-          if (record.row.id === event.toolCallId && this.associate(record.row)) record.row.invalidate();
-        });
-        return;
-      }
-      this.each(record => {
-        if (record.row.id === event.toolCallId && record.row.name === event.toolName
-          && (event.parentToolCallId ? record.row.childBound : record.row.running)) {
-          record.resultStale = true;
-          if (event.parentToolCallId) record.row.invalidateChildResult();
-          record.row.markDirty();
-        }
-      });
+    this.stops.push(this.pi.on("tool_execution_update", event => {
+      const { parentToolCallId: parent, toolCallId: id, toolName: name } = event;
+      this.source.execution(parent, id, name, true, false, this.source.samples.observe(event.partialResult, true, false));
+      this.reconcile(this.byId([id]));
     }));
     this.stops.push(this.pi.on("tool_call", async (event, ctx) => {
-      this.refresh(ctx);
-      this.source.commitOccurrence();
-      if (!event.parentToolCallId) this.recheckPreparation(event.toolCallId, event.toolName, event.input);
+      this.reconcile(this.affected(this.refresh(ctx)));
+      if (event.parentToolCallId === undefined) this.recheckPreparation(event.toolCallId, event.toolName, event.input);
       const binding = this.captureBinding(event.toolCallId, event.toolName, event.input, event.parentToolCallId);
       if (!binding) return;
       const prepared = this.executionPreparation(binding, event.input);
       if (!prepared.changes?.targets.some(target => target?.path)) return;
+      this.forgetObservations(binding.key);
       this.captures.set(binding.key, binding);
       await this.observations.preflight(binding.key, prepareFiles(prepared, ctx.cwd));
       if (this.observations.directory(binding.key) === undefined && this.captures.get(binding.key) === binding) this.captures.delete(binding.key);
     }));
     this.stops.push(this.pi.on("tool_result", async event => {
-      if (!event.parentToolCallId) this.recheckPreparation(event.toolCallId, event.toolName, event.input);
+      if (event.parentToolCallId === undefined) this.recheckPreparation(event.toolCallId, event.toolName, event.input);
       const binding = this.activeCapture(event.toolCallId, event.toolName, event.parentToolCallId);
-      if (!binding || !this.validCapture(binding)) return;
+      if (!binding || !this.captureSource(binding)) return;
       const directory = this.observations.directory(binding.key);
       if (directory === undefined) return;
       await this.observations.executed(binding.key, prepareFiles(this.executionPreparation(binding, event.input), directory));
@@ -244,51 +265,37 @@ export class ToolViewsRuntime {
         this.observations.finish(binding.key);
         if (this.observations.directory(binding.key) === undefined) this.captures.delete(binding.key);
       }
-      if (!event.parentToolCallId) return;
-      this.ensure(ctx);
-      this.source.endChild(event.parentToolCallId, event.toolCallId, event.toolName, event.isError);
-      this.each(record => {
-        if (record.row.id === event.toolCallId) {
-          const changed = this.associate(record.row);
-          if (record.row.name !== event.toolName && !changed) return;
-          record.resultStale = true;
-          record.row.invalidateChildResult();
-          record.row.markDirty();
-          record.row.invalidate();
-        }
-      });
+      const { parentToolCallId: parent, toolCallId: id, toolName: name } = event;
+      this.source.execution(parent, id, name, false, event.isError,
+        this.source.samples.observe(event.result, false, event.isError, event.durationMs), event.durationMs);
+      this.reconcile(this.byId([id]));
     }));
-    this.stops.push(this.pi.on("turn_end", (_event, ctx) => {
-      this.observations.completeTurn();
-      this.refresh(ctx, this.nestedRevalidate);
-      this.source.finish();
-      this.source.finishChildren();
-      this.nestedRevalidate = false;
-      this.reconcile();
-      this.each(record => { if (record.row.releaseChild()) record.row.invalidate(); });
-      this.scheduleObservations();
-    }));
+    this.stops.push(this.pi.on("turn_end", (event, ctx) => this.finishTurn(ctx, event)));
     this.stops.push(this.pi.on("agent_end", (_event, ctx) => {
-      this.observations.completeTurn();
-      this.refresh(ctx, this.nestedRevalidate);
-      this.source.finish();
-      this.source.finishChildren();
-      this.nestedRevalidate = false;
-      this.reconcile();
-      this.each(record => { if (record.row.releaseChild()) record.row.invalidate(); });
-      this.scheduleObservations();
-      this.directStart = undefined;
+      this.finishTurn(ctx);
+      this.source.endRun();
       this.stopTimer();
     }));
     this.stops.push(this.pi.on("agent_start", (_event, ctx) => {
       this.ensure(ctx);
+      this.source.beginRun();
       this.stopTimer();
-      this.timer = setInterval(() => this.each(record => { if (record.row.running) record.row.invalidate(); }), 200);
+      this.timer = setInterval(() => this.each(({ row }) => {
+        if (row.running) row.invalidate();
+      }, this.timedRows), 200);
       this.timer.unref();
     }));
-    this.stops.push(this.pi.on("session_compact", (_event, ctx) => { this.refresh(ctx); this.reconcile(); }));
-    this.stops.push(this.pi.on("session_tree", (_event, ctx) => { this.refresh(ctx); this.reconcile(); }));
-    this.stops.push(this.pi.on("session_shutdown", () => this.dispose()));
+    this.stops.push(this.pi.on("session_compact", (_event, ctx) => this.reconcile(this.affected(this.refresh(ctx)))));
+    this.stops.push(this.pi.on("session_tree", (_event, ctx) => {
+      this.refresh(ctx);
+      this.reconcile(this.activeRows);
+    }));
+    this.stops.push(this.pi.on("session_shutdown", event => {
+      if (event?.reason === "reload" && this.manager) {
+        (realm[reloadKey] ??= new WeakMap()).set(this.manager, this.source.forReload());
+      }
+      this.dispose();
+    }));
   }
 
   dispose(): void {
@@ -299,6 +306,29 @@ export class ToolViewsRuntime {
     this.stops.length = 0;
   }
 
+  private inspectionRows(): ToolViewRow[] {
+    const rows: ToolViewRow[] = [];
+    const positions = new Map<string, number[]>();
+    this.each(({ row }) => {
+      if (!row.acceptsInput) return;
+      const key = row.sourceKey;
+      if (key !== undefined) {
+        // A rebuild need not release old components. Keep the newest equivalent
+        // placement in its original position, never a different local receipt.
+        const group = positions.get(key);
+        const index = group?.find(i => row.sameInspection(rows[i]!));
+        if (index !== undefined) {
+          rows[index] = row;
+          return;
+        }
+        if (group) group.push(rows.length);
+        else positions.set(key, [rows.length]);
+      }
+      rows.push(row);
+    });
+    return rows;
+  }
+
   private ensure(ctx: ExtensionContext): void {
     if (!this.store) {
       this.store = new SettingsStore(join(getAgentDir(), "tool-views.json"), join(ctx.cwd, ".pi", "tool-views.json"));
@@ -306,93 +336,242 @@ export class ToolViewsRuntime {
     }
   }
 
-  private record(name: string, args: unknown, context: RenderContext, theme: Theme, native: ToolRenderers | undefined): RowRecord {
+  private receive(name: string, args: unknown, context: RenderContext, theme: Theme, native: ToolRenderers | undefined,
+    result?: { content: unknown }): ToolViewRow {
     const state = context.state;
-    const existing = state && typeof state === "object" ? this.rows.get(state) : undefined;
-    if (existing) return existing;
-    const settings = () => this.store?.effective ?? defaults;
-    const row = new ToolViewRow(name, context.toolCallId, args, context, theme, {
-      ...this.engine, settings, initialSettings: () => this.store?.committed ?? defaults,
-      prepared: source => this.preparations.request(source),
-      committed: source => this.preparations.committed(source, this.source.readResult),
-      choices: (key, fallback) => {
-        if (key.startsWith("unbound-")) return fallback;
-        let choice = this.localChoices.get(key);
-        if (!choice) { choice = { ...fallback }; this.localChoices.set(key, choice); }
-        return choice;
-      },
-      home: homedir(), now: () => Date.now(),
-    }, native, `unbound-${++this.rowCounter}`);
-    const record: RowRecord = { row, resultContent: undefined, resultDetails: undefined,
-      resultError: undefined, resultDuration: undefined, resultPartial: undefined, resultStale: true };
+    let record = state && typeof state === "object" ? this.rows.get(state) : undefined;
+    let current: CallbackInput | undefined;
+    if (!record) {
+      current = { raw: args, input: toJson(args) };
+      record = this.mount(name, current, context, theme, native);
+    } else if (record.pi) record.row.layout(context, theme);
+
+    const { row, pi } = record;
+    if (result && pi) row.mountResult();
+    if (!pi || row.redrawing) return row;
+
+    // A pinned direct result supersedes even a large image passed back on every layout.
+    if ("origin" in pi && hasStoredResult(pi)) {
+      if (this.unsettledRows.has(record.ref)) this.advance(record, pi, { kind: "refresh" });
+    } else {
+      this.capture(record, pi, context, current ?? { raw: args, input: toJson(args) }, result);
+    }
+    return row;
+  }
+
+  private mount(name: string, current: CallbackInput, context: RenderContext, theme: Theme, native: ToolRenderers | undefined): RowRecord {
+    const { raw: args, input } = current;
+    const { state, toolCallId: id } = context;
+    const record = new RowRecord(name, context, theme, native, this.services, this.manager
+      ? { origin: this.source.origin({ id, name, args }), input, state: newCard() }
+      : { args, input, slots: [] });
     if (state && typeof state === "object") this.rows.set(state, record);
-    this.activeRows.add(new WeakRef(record));
-    row.live = this.source.observed(row.identity) || (this.directStart?.id === row.id && this.directStart.name === row.name);
+    const ref = record.ref;
+    this.activeRows.add(ref);
+    this.releasedRows.register(record, ref);
+    // An ID narrows dispatch, not identity. Most IDs need only one weak reference.
+    const group = this.rowsById.get(id);
+    if (group instanceof Set) group.add(ref);
+    else this.rowsById.set(id, group ? new Set([group, ref]) : ref);
+    if (this.stopped) {
+      record.row.retire();
+      record.pi = undefined;
+    }
     return record;
   }
 
-  private associate(row: ToolViewRow): boolean {
-    const bound = row.sourceKey ? this.source.source(row.sourceKey) : undefined;
-    const direct = bound ?? this.source.associate(row.identity, row.live);
-    const child = this.source.associateChild(row.id, row.name);
-    if (direct && child) return row.childBound ? row.bindChild(undefined) : row.bind(undefined);
-    if (!child && row.childBound && this.source.parentIncomplete(row.childParentKey)) return row.demoteChild();
-    if (child || row.childBound) return row.bindChild(child);
-    return row.bind(direct);
+  private attachMounts(): void {
+    const notify: ToolViewRow[] = [];
+    this.each(record => {
+      const early = record.pi;
+      if (!early || "origin" in early) return;
+      const { row } = record;
+      const origin = this.source.origin({ id: row.id, name: row.name, args: early.args });
+      const pi: Placement = { origin, input: early.input, state: newCard() };
+      record.pi = pi;
+      row.initializeVisibility();
+
+      for (const { supply, sample } of early.slots) {
+        this.advance(record, pi, { kind: "capture", supply, sample: this.source.samples.identify(sample) });
+        if (record.pi !== pi || hasStoredResult(pi)) break;
+      }
+      if (row.acceptsInput) notify.push(row);
+    });
+
+    for (const row of notify) row.invalidate();
   }
 
-  private refresh(ctx: ExtensionContext, force = false): void {
-    this.ensure(ctx);
-    try {
-      const generation = this.source.generation;
-      this.source.refresh(ctx.sessionManager, force);
-      this.lastDiagnostic = undefined;
-      if (generation !== this.source.generation) {
-        this.resetObservations();
-        this.preparations.reset();
-        this.each(record => {
-          record.row.live = false;
-          this.associate(record.row);
-          record.row.invalidate();
-        });
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Session source lookup is unavailable.";
-      if (this.lastDiagnostic !== message) this.lastDiagnostic = message;
-      this.source.reset();
-      this.preparations.reset();
-      this.resetObservations();
-      this.each(record => {
-        record.row.live = false;
-        if (record.row.childBound ? record.row.bindChild(undefined) : record.row.bind(undefined)) record.row.invalidate();
-      });
+  private capture(record: RowRecord, pi: Placement | EarlyMount, context: RenderContext, current: CallbackInput,
+    result?: { content: unknown }): void {
+    const supply: Supply = {
+      input: current.input, result: result && suppliedResult(result, context.isError, context.durationMs),
+      argsComplete: context.argsComplete, executionStarted: context.executionStarted,
+      isPartial: context.isPartial, isError: context.isError, durationMs: context.durationMs,
+    };
+    // Layout can redeliver both slots. Only coalesce a repeat while the
+    // index routes changes to this exact child and the receipt is current.
+    const state = "origin" in pi && pi.state.binding?.kind === "child" && !this.unsettledRows.has(record.ref)
+      ? pi.state : undefined;
+    const prior = state?.receipt && state.supply?.result ? { sample: state.receipt, result: state.supply.result } : undefined;
+    const sample = result && captureSample(result, context.isPartial, context.isError, context.durationMs, supply.result, prior);
+
+    if (!("origin" in pi)) {
+      // Keep the latest call and result in receipt order. Rejecting a
+      // replayed result must not erase an independent call.
+      const previous = pi.slots.findIndex(slot => !!slot.supply.result === !!result);
+      if (previous >= 0) pi.slots.splice(previous, 1);
+      pi.slots.push({ supply, sample });
+      return;
+    }
+
+    const identified = this.source.samples.identify(sample);
+    if (state && prior && (!result || identified) && repeatsDelivery(state, current.input, identified)) return;
+
+    const changed = this.advance(record, pi, { kind: "capture", supply, sample: identified }, current);
+    // In Pi 1.10 the callback itself can run inside render(width).
+    if (!result || !changed || record.queued) return;
+    record.queued = true;
+    queueMicrotask(() => {
+      record.queued = false;
+      if (record.pi === pi && record.row.acceptsInput) record.row.invalidate();
+    });
+  }
+
+  private advance(record: RowRecord, pi: Placement, observation: CardObservation, current?: CallbackInput): boolean {
+    const { row } = record;
+    const input = observation.kind === "capture" ? observation.supply.input : pi.state.supply?.input;
+    const evidence = this.source.evidence(pi.origin, pi.input, pi.state.binding, input);
+    const check = evidence.check;
+    const direct = check.kind === "present" && check.invocation.kind === "direct" ? check.invocation.source : undefined;
+    const prepared = direct && this.preparations.capture(direct, this.source.branch.readResult, current);
+    const state = advanceCard(pi.state, observation, evidence, prepared?.result, prepared);
+    if (state.retired) {
+      row.retire();
+      record.pi = undefined;
+      this.release(record.ref);
+      return true;
+    }
+    pi.state = state;
+    if (state.binding?.kind === "direct") pi.input = undefined;
+
+    if (this.canSkipUnrelated(pi)) this.unsettledRows.delete(record.ref);
+    else this.unsettledRows.add(record.ref);
+
+    const changed = row.publish(state.frame, state.edition, state.frame.kind === "attributed" ? prepared : undefined,
+      state.suspended.size > 0 || check.kind === "unavailable");
+    if (changed && state.binding && state.frame.kind === "attributed" && state.frame.result && this.retainedObservations.size) {
+      this.applyObservations(row, state.binding.source);
+    }
+    if (row.running) this.timedRows.add(record.ref);
+    else this.timedRows.delete(record.ref);
+    return changed;
+  }
+
+  private canSkipUnrelated(pi: Placement): boolean {
+    const { binding, frame } = pi.state;
+    if (frame.kind !== "attributed" || (pi.origin.stream && pi.origin.stream.entryId === undefined)) return false;
+    if (hasStoredResult(pi)) return !!frame.result;
+
+    // A recorded child still needs its own renderer callbacks. Only skip
+    // background refreshes while the index can route changes to this exact member.
+    return binding?.kind === "child" && binding.source.settled
+      && (!frame.result || frame.result.isError === frame.isError)
+      && this.source.branch.associateChild(pi.origin.id, pi.origin.name) === binding.source;
+  }
+
+  private *byId(ids: Iterable<string>): Iterable<RowRef> {
+    for (const id of ids) {
+      const group = this.rowsById.get(id);
+      if (group instanceof Set) yield* group;
+      else if (group) yield group;
     }
   }
 
-  private reconcile(): void {
+  private *affected(update: BranchUpdate): Iterable<RowRef> {
+    if (update === "all") {
+      yield* this.activeRows;
+      return;
+    }
+    for (const ref of this.unsettledRows) if (!update.has(ref.id)) yield ref;
+    yield* this.byId(update);
+  }
+
+  private reconcile(refs: Iterable<RowRef>): void {
+    const notify: ToolViewRow[] = [];
     this.each(record => {
-      if (this.associate(record.row)) record.row.invalidate();
-    });
+      const pi = record.pi;
+      if (pi && "origin" in pi && this.advance(record, pi, { kind: "refresh" })) notify.push(record.row);
+    }, refs);
+
+    for (const row of notify) row.invalidate();
+  }
+
+  private announce(ctx: ExtensionContext, message: ToolResultMessage, end: boolean): void {
+    const before = end ? undefined : this.refresh(ctx);
+    this.source.announce(message, end);
+    if (before && before !== "all") {
+      // A write can suspend the previous children before the replacement
+      // exists. At message_end, refresh already includes old and new IDs.
+      const { branch } = this.source;
+      for (const key of branch.recordedParents(message.toolCallId) ?? []) {
+        for (const id of branch.childIds(key)) before.add(id);
+      }
+    }
+    this.reconcile(this.affected(before ?? this.refresh(ctx)));
+  }
+
+  private refresh(ctx: ExtensionContext, turn?: TurnEndEvent): BranchUpdate {
+    this.ensure(ctx);
+    const { branch } = this.source;
+    let update: BranchUpdate;
+    try {
+      update = branch.refresh(ctx.sessionManager, this.source.rechecks());
+      this.lastDiagnostic = undefined;
+    } catch (error) {
+      this.lastDiagnostic = error instanceof Error ? error.message : "Session source lookup is unavailable.";
+      this.preparations.reset();
+      this.resetObservations();
+      return "all";
+    }
+    if (update === "all") {
+      this.resetObservations();
+      this.preparations.reset();
+    }
+    const invalidated = this.source.reconcile(turn?.messageEntryId);
+    if (invalidated.size) for (const [key, entry] of this.retainedObservations) {
+      const source = entry.source.deref();
+      if (!source || invalidated.has("parentKey" in source ? source.parentKey : key)) this.forgetObservations(key);
+    }
+    if (invalidated.size) for (const [key, binding] of this.captures) {
+      if (!invalidated.has(binding.kind === "child" ? binding.parent.key : binding.key)) continue;
+      this.captures.delete(key);
+      this.observations.discard(key);
+    }
+    if (update !== "all") for (const id of this.source.activeIds()) update.add(id);
+    return update;
+  }
+
+  private finishTurn(ctx: ExtensionContext, turn?: TurnEndEvent): void {
+    this.observations.completeTurn();
+    this.source.closeWrites(turn);
+    this.reconcile(this.affected(this.refresh(ctx, turn)));
+    this.scheduleObservations();
   }
 
   private recheckPreparation(id: string, name: string, args: unknown): void {
-    const source = this.source.associate({ id, name, args }, true);
+    const source = this.source.associate({ id, name, args });
     if (!source) return;
     this.preparations.invalidate(source);
-    this.each(record => {
-      if (record.row.sourceKey === source.key) {
-        record.row.markDirty();
-      }
-    });
+    this.reconcile(this.byId([id]));
   }
 
   private captureBinding(id: string, name: string, args: unknown, parentId?: string): CaptureBinding | undefined {
-    if (parentId) {
+    if (parentId !== undefined) {
       const child = this.source.associateChild(id, name);
-      const parent = child && this.source.source(child.parentKey);
-      return child && child.arguments !== undefined && parent?.eligible ? { kind: "child", source: child, parent, parentId, id, name, key: child.key } : undefined;
+      const parent = child && this.source.branch.source(child.parentKey);
+      return child && child.parentId === parentId && child.arguments !== undefined && parent?.eligible ? { kind: "child", source: child, parent, parentId, id, name, key: child.key } : undefined;
     }
-    const source = this.source.associate({ id, name, args }, true);
+    const source = this.source.associate({ id, name, args });
     return source?.eligible ? { kind: "direct", source, id, name, key: source.key } : undefined;
   }
 
@@ -402,10 +581,14 @@ export class ToolViewsRuntime {
     return matches.length === 1 ? matches[0] : undefined;
   }
 
-  private validCapture(binding: CaptureBinding): boolean {
-    if (binding.kind === "direct") return this.source.source(binding.key)?.call === binding.source.call;
-    return this.source.source(binding.source.parentKey)?.call === binding.parent.call
-      && this.source.associateChild(binding.id, binding.name)?.key === binding.key;
+  private captureSource(binding: CaptureBinding): CallSource | ChildSource | undefined {
+    if (binding.kind === "direct") {
+      const source = this.source.branch.source(binding.key);
+      return source?.call === binding.source.call ? source : undefined;
+    }
+    if (this.source.branch.source(binding.source.parentKey)?.call !== binding.parent.call) return undefined;
+    const source = this.source.associateChild(binding.id, binding.name);
+    return source?.key === binding.key ? source : undefined;
   }
 
   private executionPreparation(binding: CaptureBinding, input: unknown): PreparedRequest {
@@ -429,71 +612,91 @@ export class ToolViewsRuntime {
     if (epoch !== this.observationEpoch) return;
     const binding = this.captures.get(key);
     const directory = this.observations.directory(key);
-    if (!binding || directory === undefined || !this.validCapture(binding)) {
-      this.observations.discard(key);
-      this.captures.delete(key);
-      return;
-    }
-    let prepared: PreparedRequest;
-    if (binding.kind === "direct") {
-      const source = this.source.source(key);
-      if (!source) { this.observations.discard(key); this.captures.delete(key); return; }
-      prepared = this.preparations.request(source);
-    } else {
-      const source = this.source.associateChild(binding.id, binding.name);
-      if (!source) { this.observations.discard(key); this.captures.delete(key); return; }
-      prepared = this.preparations.prepare(source.declaration, source.arguments);
-    }
-    const files = prepareFiles(prepared, directory);
-    const captured = this.observations.take(key, files);
-    if (!captured) { this.captures.delete(key); return; }
-    const current = () => epoch === this.observationEpoch && this.captures.get(key) === binding && this.validCapture(binding);
+    let captured: CapturedFiles | undefined;
     try {
-      const rows: ToolViewRow[] = [];
-      this.each(record => { if (record.row.sourceKey === key) rows.push(record.row); });
-      const ready = new Map<object, ObservedHunks>();
-      for (const row of rows) {
-        const material = row.observationMaterial();
-        if (!material || JSON.stringify(material.request) !== JSON.stringify(prepared.request) || !current()) continue;
-        let observed = ready.get(material.plan);
-        if (!observed) {
-          const matching = observedMaterial(material, files, captured);
-          const preset = Math.max(...settingsChoices("diffContext").filter((value): value is number => typeof value === "number"));
-          observed = await observeDiffContext(matching.plan, matching.observations, Math.min(1000, Math.max(preset, this.store?.effective.diffContext ?? defaults.diffContext)), current);
-          ready.set(material.plan, observed);
-        }
-        if (current() && row.publishObservations(material, observed)) this.retainObservation(row, observed);
+      const source = binding && this.captureSource(binding);
+      if (!binding || directory === undefined || !source) return;
+      // A size-only record can nominate the executed input for matching,
+      // but only card attribution can admit that input for display.
+      const prepared = "call" in source
+        ? this.preparations.capture(source, this.source.branch.readResult).prepare()
+        : this.preparations.prepare(source.declaration,
+          source.omittedBytes !== undefined && binding.kind === "child" ? binding.source.arguments : source.arguments);
+      const files = prepareFiles(prepared, directory);
+      captured = this.observations.take(key, files);
+      if (!captured || (!captured.before.size && !captured.after.size)) return;
+
+      const current = () => epoch === this.observationEpoch && this.captures.get(key) === binding && this.captureSource(binding) === source;
+      const preset = Math.max(...settingsChoices("diffContext").filter((value): value is number => typeof value === "number"));
+      const radius = Math.min(1000, Math.max(preset, this.store?.effective.diffContext ?? defaults.diffContext));
+      const materials = new Map<DiffPresentation, ObservationMaterial>();
+      this.each(({ row, pi }) => {
+        const material = pi && "origin" in pi && pi.state.binding?.source === source && row.observationMaterial();
+        if (material) materials.set(material.plan, material);
+      }, this.byId([binding.id]));
+
+      const candidates = materials.size ? materials.values() : [this.observationPreview(prepared)];
+      const matches = await MatchedContext.locate(files, captured, candidates, radius, current);
+      const payload = matches.bytes;
+      if (!current() || !payload) return;
+
+      const bytes = payload + 256 + 2 * (key.length + binding.id.length);
+      this.retainedObservations.set(key, { source: new WeakRef(source), id: binding.id, matches, bytes });
+      this.observationBytes += bytes;
+      this.pruneObservations();
+
+      // Matching can yield. Publish to the placements that exist now, not
+      // the ones that happened to be present when the job started.
+      const notify: ToolViewRow[] = [];
+      this.each(({ row, pi }) => {
+        if (pi && "origin" in pi && pi.state.binding?.source === source && this.applyObservations(row, source)) notify.push(row);
+      }, this.byId([binding.id]));
+      for (const row of notify) row.invalidate();
+    } finally {
+      if (this.captures.get(key) === binding && epoch === this.observationEpoch) {
+        if (captured) captured.release();
+        else this.observations.discard(key);
+        this.captures.delete(key);
       }
-    } finally { captured.release(); if (this.captures.get(key) === binding) this.captures.delete(key); }
+    }
   }
 
-  private retainObservation(row: ToolViewRow, observed: ObservedHunks): void {
-    let key = this.observationIds.get(observed);
-    if (key === undefined) { key = ++this.observationCounter; this.observationIds.set(observed, key); }
-    const prior = this.retainedObservations.get(key);
-    if (prior) {
-      this.retainedObservations.set(key, { ...prior, rows: [...prior.rows, new WeakRef(row)], bytes: prior.bytes + 32 });
-      this.observationBytes += 32;
-      this.pruneObservations();
-      return;
-    }
-    const cells = new Set([...observed.values()].flatMap(hunk => hunk.blocks.flatMap(block => block.kind === "observed-context"
-      ? [block.before, block.after].filter(cell => cell !== undefined) : [])));
-    const overhead = [...observed.values()].reduce((total, hunk) => total + 128 + hunk.blocks.reduce((size, block) => size
+  private observationPreview(prepared: PreparedRequest | CommittedPresentation) {
+    const { request, changes } = prepared;
+    if ("result" in prepared) return { request, plan: prepared.plan, inline: [...prepared.inline?.values() ?? []] };
+    return { request, plan: this.services.compare(request, undefined, changes ? { prepared: changes } : {}), inline: [] };
+  }
+
+  private applyObservations(row: ToolViewRow, source: CallSource | ChildSource): boolean {
+    const entry = this.retainedObservations.get(source.key);
+    if (!entry || entry.source.deref() !== source) return false;
+    const material = row.observationMaterial();
+    if (!material) return false;
+
+    const observed = entry.matches.project(material);
+    if (!row.publishObservations(material, observed)) return false;
+    const bytes = [...observed.values()].reduce((total, hunk) => total + 128 + hunk.blocks.reduce((size, block) => size
       + (block.kind === "change" ? 64 + block.pairs.length * 192 : 128), 0), 160);
-    const bytes = [...cells].reduce((total, cell) => total + 80 + cell.text.length * 2, overhead);
-    this.retainedObservations.set(key, { rows: [new WeakRef(row)], observed: new WeakRef(observed), bytes });
+    entry.bytes += bytes;
     this.observationBytes += bytes;
     this.pruneObservations();
+    return true;
+  }
+
+  private forgetObservations(key: string): void {
+    const entry = this.retainedObservations.get(key);
+    if (!entry) return;
+    this.retainedObservations.delete(key);
+    this.observationBytes -= entry.bytes;
+    this.each(({ row }) => {
+      if (row.sourceKey === key) row.clearObservations();
+    }, this.byId([entry.id]));
   }
 
   private pruneObservations(): void {
-    for (const [oldKey, entry] of this.retainedObservations) {
-      const retained = entry.observed.deref();
-      if (retained && this.observationBytes <= 16 * 1024 * 1024) continue;
-      for (const ref of entry.rows) if (retained) ref.deref()?.clearObservations(retained);
-      this.observationBytes -= entry.bytes;
-      this.retainedObservations.delete(oldKey);
+    for (const key of this.retainedObservations.keys()) {
+      if (this.observationBytes <= 16 * 1024 * 1024) break;
+      this.forgetObservations(key);
     }
   }
 
@@ -501,33 +704,48 @@ export class ToolViewsRuntime {
     this.observationEpoch++;
     this.observations.reset();
     this.captures.clear();
-    this.retainedObservations.clear();
-    this.observationBytes = 0;
+    for (const key of this.retainedObservations.keys()) this.forgetObservations(key);
   }
 
-  private each(visit: (record: RowRecord) => void): void {
-    for (const ref of this.activeRows) {
-      const record = ref.deref();
-      if (!record) this.activeRows.delete(ref);
-      else visit(record);
+  private release(ref: RowRef): void {
+    if (!this.activeRows.delete(ref)) return;
+    this.services.stopWatching(ref);
+    const group = this.rowsById.get(ref.id);
+    if (group instanceof Set) {
+      group.delete(ref);
+      if (group.size) return;
+    }
+    this.rowsById.delete(ref.id);
+  }
+
+  private each(visit: (record: RowRecord, ref: RowRef) => void, refs: Iterable<RowRef> = this.activeRows): void {
+    for (const ref of refs) {
+      const record = ref.record.deref();
+      if (record) visit(record, ref);
+      else this.release(ref);
     }
   }
 
   private stopTimer(): void { if (this.timer) clearInterval(this.timer); this.timer = undefined; }
 
-  private retire(): void {
+  private retire(reload?: ReloadHistory | "unknown"): void {
+    this.manager = undefined;
     this.stopTimer();
-    this.each(record => record.row.retire());
+    this.each(record => {
+      record.pi = undefined;
+      record.row.retire();
+    });
     this.activeRows.clear();
-    this.rows = new WeakMap();
+    this.unsettledRows.clear();
+    this.rowsById.clear();
+    this.timedRows.clear();
+    this.diffSyntax.clear();
     this.localChoices.clear();
-    this.source.reset();
+    this.source = new InvocationContinuity(reload);
     this.preparations.reset();
     this.resetObservations();
     this.store?.dispose();
     this.store = undefined;
-    this.directStart = undefined;
-    this.nestedRevalidate = false;
   }
 
 }

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { initTheme } from "@earendil-works/pi-coding-agent";
+import { keybindings } from "../host/render-context.ts";
+import { highlightCode, initTheme } from "@earendil-works/pi-coding-agent";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { Container, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { getToolViewParts } from "../../src/composition.ts";
 import { buildDiffPresentation } from "../../src/diff/index.ts";
 import { renderToolDiff } from "../../src/display/diff.ts";
+import { DiffSyntaxPool } from "../../src/display/diff-syntax.ts";
 import { ToolViewRow } from "../../src/display/row.ts";
 import type { RenderContext, RowServices } from "../../src/display/row.ts";
 import type { Json, RequestView } from "../../src/presentation.ts";
@@ -15,22 +18,96 @@ const theme = { fg: (_role: string, value: string) => value, bg: (_role: string,
   bold: (value: string) => value } as Theme;
 const plain = (lines: readonly string[]) => lines.map(stripTerminalSequences).join("\n");
 
-function fixture(request: () => RequestView, args: Json = { value: "input" }) {
+function fixture(request: () => RequestView, args: Json = { value: "input" }, diffSyntax = new DiffSyntaxPool()) {
   let now = 100;
   let settings = { ...defaults, codeInitiallyVisible: true, shellSourceInitiallyVisible: true };
-  const context: RenderContext = { toolCallId: "source-cache", args, state: {}, cwd: "/fixture", expanded: true, isPartial: true,
+  const context: RenderContext = { ...keybindings, toolCallId: "source-cache", args, state: {}, cwd: "/fixture", expanded: true, isPartial: true,
     argsComplete: true, executionStarted: true, isError: false, durationMs: undefined, showImages: false, outputPad: 0, lastComponent: undefined, invalidate() {} };
   const services: RowServices = {
     settings: () => settings, initialSettings: () => settings, home: "/fixture",
-    choices: (_key, fallback) => fallback,
-    compile: () => ({ request, result: () => ({ parts: [{ kind: "original-content" }] }) }), compare: buildDiffPresentation, renderDiff: renderToolDiff,
-    now: () => now,
+    choices: new Map(),
+    compile: () => ({ request, result: () => ({ parts: [{ kind: "original-content" }] }) }),
+    compare: (input, result, options) => buildDiffPresentation(input, result, { ...options, timeoutMs: 500 }),
+    renderDiff: renderToolDiff,
+    diffSyntax, now: () => now,
   };
-  const row = new ToolViewRow("source", "source-cache", args, context, theme, services, undefined, "fallback");
-  row.capture(args, context, theme);
+  const row = new ToolViewRow("source", "source-cache", context, theme, services, undefined);
   row.parts.admitNested({ identity: "owned/source", arguments: args, complete: true });
   return { row, args, context, advance() { now = 500; }, settings(value: typeof settings) { settings = value; } };
 }
+
+test("composed diff parts and inspection share syntax until a palette change or host invalidation", () => {
+  let calls = 0;
+  const pool = new DiffSyntaxPool(undefined, (code, language) => {
+    calls++;
+    return highlightCode(code, language);
+  });
+  const request = (): RequestView => ({ kind: "change.replacements", requestedEdits: [
+    { path: "a.ts", oldText: "const 이름 = 42;", newText: "const 이름 = 123;" },
+  ] });
+  const cached = fixture(request, {}, pool);
+  const fresh = fixture(request, {}, new DiffSyntaxPool(0));
+  const parts = getToolViewParts(cached.row.callComponent)!;
+  const composed = new Container();
+  composed.addChild(parts.header);
+  composed.addChild(parts.source);
+  let palette = {};
+  const proxy = { ...theme, get colors() { return palette; } } as Theme;
+  const compare = (width: number) => {
+    assert.deepEqual(composed.render(width), fresh.row.callComponent.render(width));
+    assert.deepEqual(cached.row.inspectionLines("source", width), fresh.row.inspectionLines("source", width));
+  };
+  try {
+    cached.row.layout({ ...cached.context, invalidate: () => composed.invalidate() }, proxy);
+    fresh.row.layout(fresh.context, proxy);
+    compare(110);
+    const first = calls;
+    assert.ok(first > 0);
+    compare(110);
+    cached.row.invalidate();
+    compare(110);
+    assert.equal(calls, first);
+
+    for (const f of [cached, fresh]) f.settings({ ...defaults, lineNumbers: false, diffEmphasisGap: 0 });
+    compare(32);
+    assert.equal(calls, first);
+
+    initTheme("dark", false);
+    palette = {};
+    compare(80);
+    assert.equal(calls, first * 2);
+    initTheme("light", false);
+    parts.header.invalidate();
+    fresh.row.callComponent.invalidate();
+    compare(80);
+    assert.equal(calls, first * 3);
+  } finally { cached.row.retire(); fresh.row.retire(); initTheme("light", false); }
+});
+
+test("changing diff context frees space for the replacement streams before resizing", () => {
+  const lines = Array.from({ length: 15 }, (_, i) => String(i).padEnd(100, "x"));
+  const request = (): RequestView => ({ kind: "change.replacements", requestedEdits: [
+    { path: "a.ts", oldText: lines.join("\n"), newText: lines.with(7, "changed").join("\n") },
+  ] });
+  // Either context fits, but the two sets of highlighted lines do not fit together.
+  let paints = 0;
+  const pool = new DiffSyntaxPool(12 * 1024, code => {
+    paints++;
+    return code.split("\n").map(line => "\x1b[34m" + line + "\x1b[39m");
+  });
+  const f = fixture(request, {}, pool);
+  try {
+    f.settings({ ...defaults, diffContext: 3 });
+    const original = f.row.callComponent.render(110);
+    f.settings({ ...defaults, diffContext: 5 });
+    assert.notDeepEqual(f.row.callComponent.render(110), original);
+    const filled = paints;
+    assert.ok(filled > 0);
+    f.row.inspectionLines("source", 80);
+    f.row.callComponent.render(72);
+    assert.equal(paints, filled);
+  } finally { f.row.retire(); }
+});
 
 test("owned-source variants refresh value/layout while timing and source controls remain live", () => {
   for (const initial of [
@@ -71,8 +148,7 @@ test("same-object prepared arguments refresh expanded JSON without resetting its
     width: 60, height: call.lines.length, shift: false, ctrl: false, alt: false });
   assert.ok(plain(f.row.callComponent.render(60)).includes("before"));
   args.value = "after ".repeat(30);
-  f.row.capture(args, { ...f.context, argsComplete: false, executionStarted: false }, theme);
-  f.row.capture(args, f.context, theme);
+  f.row.parts.admitNested({ identity: "owned/source", arguments: args, complete: true });
   const updated = plain(f.row.callComponent.render(60));
   assert.ok(updated.includes("after") && !updated.includes("before"));
   assert.ok(plain(f.row.inspectionLines("arguments", 60)).includes("after"));
@@ -80,17 +156,38 @@ test("same-object prepared arguments refresh expanded JSON without resetting its
   f.row.retire();
 });
 
+test("only a synchronous timer redraw can skip host syntax invalidation", async () => {
+  const f = fixture(() => ({ kind: "program.javascript", source: "const value = 123;" }));
+  try {
+    f.row.layout({ ...f.context, invalidate: () => f.row.callComponent.invalidate() }, theme);
+    const initial = f.row.inspectionLines("source", 80);
+    f.advance();
+    f.row.invalidate();
+    assert.strictEqual(f.row.inspectionLines("source", 72), initial);
+
+    // Change the SDK highlighter behind the unchanged row theme.
+    f.row.layout({ ...f.context, invalidate: () => queueMicrotask(() => f.row.parts.source.invalidate()) }, theme);
+    f.row.invalidate();
+    initTheme("dark", false);
+    await Promise.resolve();
+    const updated = f.row.inspectionLines("source", 72);
+    assert.equal(plain(updated), plain(initial));
+    assert.notDeepEqual(updated, initial);
+    assert.ok(f.row.callComponent.render(80).includes(updated[0]!));
+  } finally { f.row.retire(); initTheme("light", false); }
+});
+
 test("source and inspection repaint after palette replacement behind a stable theme facade", () => {
   const f = fixture(() => ({ kind: "program.javascript", source: "const value = 123;" }));
   let colors: Readonly<{ revision: number }> = Object.freeze({ revision: 1 });
   const facade = { ...theme, get colors() { return colors; }, getColorMode: () => "truecolor" } as unknown as Theme;
   try {
-    f.row.capture(f.args, f.context, facade);
+    f.row.layout(f.context, facade);
     const light = f.row.inspectionLines("source", 80);
     f.row.callComponent.render(80);
     initTheme("dark", false);
     colors = Object.freeze({ revision: 2 });
-    f.row.capture(f.args, f.context, facade);
+    f.row.layout(f.context, facade);
     const dark = f.row.inspectionLines("source", 80);
     assert.equal(plain(light), plain(dark));
     assert.notDeepEqual(light, dark);

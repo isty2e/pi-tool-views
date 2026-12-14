@@ -11,6 +11,7 @@ export interface FileObservations { readonly before?: string; readonly after?: s
 interface LiteralSide { readonly cells: readonly DiffCell[]; readonly start?: number }
 interface Line { readonly start: number; readonly end: number; readonly ending: NonNullable<DiffCell["lineEnding"]> }
 interface Match { readonly start: number; readonly leading: readonly DiffCell[]; readonly trailing: readonly DiffCell[] }
+export interface HunkMatch { readonly before?: Match; readonly after?: Match }
 interface Candidate { readonly hunk: DiffHunk; readonly side: "before" | "after"; readonly literal: LiteralSide; readonly anchor: number }
 
 function literalSide(hunk: DiffHunk, side: "before" | "after"): LiteralSide | undefined {
@@ -32,6 +33,14 @@ function literalSide(hunk: DiffHunk, side: "before" | "after"): LiteralSide | un
     start = proposed;
   }
   return { cells, ...(start === undefined ? {} : { start }) };
+}
+
+// Pairing and emphasis can change when another card compares the same lines.
+export function observationBasis(hunk: DiffHunk) {
+  return (["before", "after"] as const).map(side => {
+    const literal = literalSide(hunk, side);
+    return literal && [literal.start, literal.cells.map(cell => cell.text)];
+  });
 }
 
 // Copy excerpts so retaining a few context rows does not retain a complete observed file.
@@ -123,7 +132,7 @@ async function matchFile(text: string, candidates: readonly Candidate[], radius:
   return result;
 }
 
-function displayHunk(hunk: DiffHunk, before: Match | undefined, after: Match | undefined): DisplayHunk {
+export function displayHunk(hunk: DiffHunk, { before, after }: HunkMatch): DisplayHunk {
   const blocks: DisplayBlock[] = [];
   const appendContext = (left: readonly DiffCell[], right: readonly DiffCell[], alignEnd: boolean) => {
     const length = Math.max(left.length, right.length);
@@ -164,7 +173,7 @@ export async function observeDiffContext(
   files: ReadonlyMap<DiffHunk, FileObservations>,
   radius: number,
   current: () => boolean = () => true,
-): Promise<ObservedHunks> {
+): Promise<ReadonlyMap<DiffHunk, HunkMatch>> {
   if (!Number.isSafeInteger(radius) || radius < 0) throw new RangeError("Context must be a non-negative integer");
   const groups = new Map<FileObservations, { before: Candidate[]; after: Candidate[] }>();
   const seen = new Set<DiffHunk>();
@@ -200,5 +209,5 @@ export async function observeDiffContext(
       sides[side] = match;
     }
   }
-  return current() ? new Map([...matches].map(([hunk, match]) => [hunk, displayHunk(hunk, match.before, match.after)])) : new Map();
+  return current() ? matches : new Map();
 }

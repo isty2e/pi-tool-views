@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { AssistantMessage, Tool, ToolCall } from "@earendil-works/pi-ai";
 import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
-import { SourceIndex } from "../../src/host/source.ts";
+import { InvocationContinuity } from "../../src/host/invocation-continuity.ts";
 import type { SessionReader } from "../../src/host/source.ts";
 
 class Session implements SessionReader {
@@ -24,13 +24,13 @@ function assistant(call: ToolCall): AssistantMessage {
 }
 
 function fixture(extra: Tool[] = []) {
-  const reader = new Session(), index = new SourceIndex();
+  const reader = new Session(), index = new InvocationContinuity();
   const parameters = { type: "object", required: ["path"], properties: { path: { type: "string" } } };
   reader.append({ role: "system", content: "", timestamp: 1, toolsAdded: [{ name: "read", description: "old read", parameters }, ...extra] });
-  index.refresh(reader);
+  index.branch.refresh(reader);
   const call: ToolCall = { type: "toolCall", id: "root", name: "codemode", arguments: { code: "read" } };
   index.start(assistant(call));
-  reader.append(assistant(call)); index.refresh(reader); index.commitOccurrence();
+  reader.append(assistant(call)); index.branch.refresh(reader); index.commitOccurrence();
   return { reader, index, parameters };
 }
 
@@ -85,7 +85,7 @@ test("stored child facts use the parent's declaration and preserve siblings inde
     nestedCalls: { complete: false, calls: [{ id: "c1", name: "read", arguments: { path: "a.ts" }, status: "ok" },
       { id: "c2", name: "read", argumentsBytes: 9000, status: "ok" }] } });
   reader.append({ role: "system", content: "", timestamp: 3, toolsAdded: [{ name: "read", description: "later read", parameters }] });
-  index.refresh(reader);
+  index.branch.refresh(reader);
   assert.deepEqual(index.associateChild("c1", "read")?.arguments, { path: "a.ts" });
   assert.equal(index.associateChild("c1", "read")?.declaration?.description, "old read");
   assert.equal(index.associateChild("c1", "read")?.settled, true);
@@ -97,17 +97,17 @@ test("same-leaf replacement removes previously recorded child facts", () => {
   const { reader, index } = fixture();
   const entry = reader.append({ role: "toolResult", toolCallId: "root", toolName: "codemode", isError: false, timestamp: 2,
     content: [{ type: "text", text: "before" }], nestedCalls: { complete: true, calls: [{ id: "c1", name: "read", arguments: { path: "a.ts" }, status: "ok" }] } });
-  index.refresh(reader);
+  index.branch.refresh(reader);
   assert.ok(index.associateChild("c1", "read"));
   entry.message = { role: "toolResult", toolCallId: "root", toolName: "codemode", isError: false, timestamp: 2, content: [{ type: "text", text: "redacted" }] };
-  index.refresh(reader, true);
+  index.branch.refresh(reader, true);
   assert.equal(index.associateChild("c1", "read"), undefined);
 });
 
 test("an intervening declaration change affects only the named live and stored child", () => {
   const { reader, index, parameters } = fixture([{ name: "other", description: "unchanged", parameters: { type: "object" } }]);
   reader.append({ role: "system", content: "", timestamp: 2, toolsAdded: [{ name: "read", description: "changed read", parameters }] });
-  index.refresh(reader);
+  index.branch.refresh(reader);
 
   index.startChild("root", "child", "read", { path: "a.ts" });
   index.startChild("root", "sibling", "other", {});
@@ -125,8 +125,51 @@ test("an intervening declaration change affects only the named live and stored c
       { id: "sibling", name: "other", arguments: {}, status: "ok" },
     ] } });
   index.finishChildren();
-  index.refresh(reader, true);
+  index.branch.refresh(reader, true);
   check();
+});
+
+test("rechecking multiple stored parents preserves result-time conflicts and replaces their frames", () => {
+  const { reader, index, parameters } = fixture();
+  const result = (parent: string, id: string, path: string) => ({
+    role: "toolResult" as const, toolCallId: parent, toolName: "codemode", isError: false, timestamp: 2,
+    content: [{ type: "text" as const, text: path }], nestedCalls: { complete: true,
+      calls: [{ id, name: "read", arguments: { path }, status: "ok" as const }] },
+  });
+  const first = reader.append(result("root", "a", "old-a"));
+  reader.append(assistant({ type: "toolCall", id: "other", name: "codemode", arguments: {} }));
+  reader.append({ role: "system", content: "", timestamp: 3, toolsAdded: [{ name: "read", description: "changed", parameters }] });
+  const second = reader.append(result("other", "b", "old-b"));
+  reader.append(assistant({ type: "toolCall", id: "last", name: "codemode", arguments: {} }));
+  index.branch.refresh(reader);
+
+  const key = index.associateChild("a", "read")!.parentKey;
+  const previous = index.branch.source(key)!;
+  first.message = result("root", "a", "new-a");
+  second.message = result("other", "c", "new-c");
+  index.branch.refresh(reader, new Set(["root", "other"]));
+  assert.equal(index.branch.readResult(previous), undefined);
+  assert.deepEqual(index.branch.readResult(index.branch.source(key)!)?.content, [{ kind: "text", text: "new-a" }]);
+  assert.equal(index.associateChild("a", "read")?.declaration?.description, "old read");
+  assert.equal(index.associateChild("b", "read"), undefined);
+  assert.deepEqual(index.associateChild("c", "read")?.arguments, { path: "new-c" });
+  assert.equal(index.associateChild("c", "read")?.declaration, undefined);
+});
+
+test("a reused parent ID cannot select just one occurrence for revalidation", () => {
+  const { reader, index } = fixture();
+  const first = reader.append({ role: "toolResult", toolCallId: "root", toolName: "codemode", isError: false, timestamp: 2,
+    content: [], nestedCalls: { complete: true, calls: [{ id: "old", name: "read", status: "ok" }] } });
+  reader.append(assistant({ type: "toolCall", id: "root", name: "codemode", arguments: {} }));
+  const second = reader.append({ role: "toolResult", toolCallId: "root", toolName: "codemode", isError: false, timestamp: 4,
+    content: [], nestedCalls: { complete: true, calls: [] } });
+  index.branch.refresh(reader);
+  const original = index.associateChild("old", "read")!;
+  [first.message, second.message] = [second.message, first.message];
+  index.branch.refresh(reader, new Set(["root"]));
+  const current = index.associateChild("old", "read");
+  assert.ok(current);
+  assert.notEqual(current.parentKey, original.parentKey);
 });
 
 test("an unreadable schema cannot interrupt a live child or suppress its sibling", () => {
@@ -145,7 +188,7 @@ test("a later declaration change does not change an already observed live reques
   const { reader, index, parameters } = fixture();
   index.startChild("root", "child", "read", { path: "a.ts" });
   reader.append({ role: "system", content: "", timestamp: 2, toolsAdded: [{ name: "read", description: "changed read", parameters }] });
-  index.refresh(reader);
+  index.branch.refresh(reader);
   assert.equal(index.associateChild("child", "read")?.declaration?.description, "old read");
 });
 
@@ -164,7 +207,7 @@ test("a later compaction cannot change a retained child's parent-prefix declarat
   reader.append({ role: "toolResult", toolCallId: "second-root", toolName: "codemode", isError: false, timestamp: 4,
     content: [{ type: "text", text: "second" }], nestedCalls: { complete: true,
       calls: [{ id: "second-child", name: "read", arguments: { path: "b.ts" }, status: "ok" }] } });
-  index.refresh(reader);
+  index.branch.refresh(reader);
   assert.equal(index.associateChild("first-child", "read")?.declaration?.description, "old read");
   assert.equal(index.associateChild("second-child", "read")?.declaration?.description, "checkpoint read");
 });
@@ -179,6 +222,52 @@ test("reused child IDs across parent occurrences are not joined by name or argum
   reader.append({ role: "toolResult", toolCallId: "second-root", toolName: "codemode", isError: false, timestamp: 3,
     content: [{ type: "text", text: "second" }], nestedCalls: { complete: true,
       calls: [{ id: "reused", name: "read", arguments: { path: "same.ts" }, status: "ok" }] } });
-  index.refresh(reader);
+  index.branch.refresh(reader);
   assert.equal(index.associateChild("reused", "read"), undefined);
+});
+
+test("a current parent can explain an early mount before its child start", () => {
+  const { reader, index } = fixture();
+  const id = "same", name = "read";
+  reader.append({ role: "toolResult", toolCallId: "root", toolName: "codemode", content: [], timestamp: 1, isError: false,
+    nestedCalls: { complete: true, calls: [{ id, name, arguments: { path: "old.ts" }, status: "ok" }] } });
+  index.branch.refresh(reader);
+  const next = assistant({ id: "", name: "codemode", type: "toolCall", arguments: {} });
+  index.start(next);
+  const entry = reader.append(next);
+  index.branch.refresh(reader);
+  index.commitOccurrence();
+
+  const args = { path: "new.ts" };
+  const origin = index.origin({ id, name, args });
+  assert.equal(index.evidence(origin, args).check.kind, "ambiguous");
+  index.startChild("", id, name, args);
+  const { check } = index.evidence(origin, args);
+  assert.ok(check.kind === "present" && check.invocation.kind === "child");
+  assert.equal(check.invocation.parent.entryId, entry.id);
+  assert.deepEqual(check.invocation.source.arguments, args);
+});
+
+test("a shared argument object contests direct attribution in either arrival order", () => {
+  for (const childFirst of [true, false]) {
+    const { reader, index } = fixture();
+    const id = "duplicate", name = "read", args = { path: "same.ts" };
+    const next = assistant({ id: "parent", name: "codemode", type: "toolCall", arguments: {} });
+    next.content.push({ id, name, type: "toolCall", arguments: args });
+    index.start(next);
+    reader.append(next);
+    index.branch.refresh(reader);
+    index.commitOccurrence();
+
+    if (childFirst) index.startChild("parent", id, name, args);
+    const origin = index.origin({ id, name, args });
+    const first = index.evidence(origin, args).check;
+    if (!childFirst) {
+      assert.ok(first.kind === "present" && first.invocation.kind === "direct");
+      index.startChild("parent", id, name, args);
+    }
+    index.endChild("parent", id, name, false);
+    const { check } = index.evidence(origin, args, first.kind === "present" ? first.invocation : undefined);
+    assert.equal(check.kind, "ambiguous");
+  }
 });

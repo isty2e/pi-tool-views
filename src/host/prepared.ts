@@ -22,64 +22,85 @@ export interface CommittedPresentation extends PreparedRequest {
   readonly result: SuppliedToolResult;
   readonly resultView: ResultView;
   readonly plan: DiffPresentation;
-  readonly inline: ReadonlyMap<ResultPart, DiffPresentation>;
+  readonly inline: ReadonlyMap<ResultPart, DiffPresentation> | undefined;
 }
 
-/** Share source-frame preparation until a host transition invalidates it. */
+export interface CallbackInput {
+  readonly raw: unknown;
+  readonly input: Json | undefined;
+}
+
+export interface DirectPreparation {
+  readonly args: Json | undefined;
+  readonly result: SuppliedToolResult | undefined;
+  prepare(): PreparedRequest | CommittedPresentation;
+}
+
+/** Placements share the publication, not the host objects that produced it. */
 export class CallPreparations {
   private readonly engine: PreparationEngine;
   private projections = new WeakMap<EffectiveDeclaration, FamilyProjection>();
-  private requests = new WeakMap<CallSource, WeakRef<PreparedRequest>>();
-  private frames = new WeakMap<CallSource, WeakRef<CommittedPresentation>>();
+  private calls = new WeakMap<CallSource, WeakRef<DirectPreparation>>();
 
   constructor(engine: PreparationEngine) { this.engine = engine; }
 
-  request(source: CallSource): PreparedRequest {
-    const frame = this.frames.get(source)?.deref();
-    if (frame) return frame;
-    let prepared = this.requests.get(source)?.deref();
-    if (!prepared) {
-      prepared = this.prepare(source.declaration, source.call.arguments, source.eligible);
-      this.requests.set(source, new WeakRef(prepared));
-    }
-    return prepared;
+  capture(source: CallSource, readResult?: (source: CallSource) => SuppliedToolResult | undefined,
+    current?: CallbackInput): DirectPreparation {
+    const prior = this.calls.get(source)?.deref();
+    const saved = source.resultEntryId !== undefined && readResult !== undefined;
+    if (prior && (!saved || prior.result)) return prior;
+
+    const { declaration, eligible } = source;
+    const raw = source.call.arguments;
+    const args = current && current.raw === raw ? current.input : toJson(raw);
+    const result = saved ? readResult(source) : undefined;
+    let prepared: PreparedRequest | CommittedPresentation | undefined;
+    const snapshot = {
+      args, result,
+      prepare: () => {
+        if (!prepared) {
+          const request = this.project(declaration, args, eligible);
+          prepared = result ? this.committed(request, result) : request;
+        }
+        return prepared;
+      },
+    };
+    this.calls.set(source, new WeakRef(snapshot));
+    return snapshot;
   }
 
-  committed(source: CallSource, readResult: (source: CallSource) => SuppliedToolResult | undefined): CommittedPresentation | undefined {
-    if (source.resultEntryId === undefined) return undefined;
-    let frame = this.frames.get(source)?.deref();
-    if (!frame) {
-      const result = readResult(source);
-      if (!result) return undefined;
+  request(source: CallSource): PreparedRequest {
+    return this.capture(source).prepare();
+  }
 
-      const request = this.request(source);
-      const resultView = request.projection.result(result, request.request);
-      const inline = new Map<ResultPart, DiffPresentation>();
-      for (const part of resultView.parts) {
-        if (part.kind !== "diff" || part.placement !== "inline") continue;
-        const { placement: _placement, ...detached } = part;
-        inline.set(part, this.engine.compare({ kind: "uninterpreted" }, { parts: [detached] }));
-      }
-      frame = { ...request, result, resultView, plan: this.engine.compare(request.request, resultView, request.changes ? { prepared: request.changes } : {}), inline };
-      this.frames.set(source, new WeakRef(frame));
+  private committed(request: PreparedRequest, result: SuppliedToolResult): CommittedPresentation {
+    const resultView = request.projection.result(result, request.request);
+    let inline: Map<ResultPart, DiffPresentation> | undefined;
+    for (const part of resultView.parts) {
+      if (part.kind !== "diff" || part.placement !== "inline") continue;
+      const { placement: _placement, ...detached } = part;
+      (inline ??= new Map()).set(part, this.engine.compare({ kind: "uninterpreted" }, { parts: [detached] }));
     }
-    return frame;
+    const plan = this.engine.compare(request.request, resultView, request.changes ? { prepared: request.changes } : {});
+    return { ...request, result, resultView, plan, inline };
   }
 
   reset(): void {
     this.projections = new WeakMap();
-    this.requests = new WeakMap();
-    this.frames = new WeakMap();
+    this.calls = new WeakMap();
   }
 
-  invalidate(source: CallSource): void { this.requests.delete(source); this.frames.delete(source); }
+  invalidate(source: CallSource): void { this.calls.delete(source); }
 
   execution(source: CallSource, input: unknown): PreparedRequest {
     return this.prepare(source.declaration, input, source.eligible, this.request(source).projection);
   }
 
   prepare(declaration: EffectiveDeclaration | undefined, input: unknown, eligible = true, compiled?: FamilyProjection): PreparedRequest {
-    const args = toJson(input);
+    return this.project(declaration, toJson(input), eligible, compiled);
+  }
+
+  private project(declaration: EffectiveDeclaration | undefined, args: Json | undefined, eligible: boolean, compiled?: FamilyProjection): PreparedRequest {
     let projection = compiled ?? (declaration && this.projections.get(declaration));
     if (!projection) {
       projection = this.engine.compile(declaration);

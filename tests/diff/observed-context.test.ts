@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildDiffPresentation } from "../../src/diff/compose.ts";
 import { renderDiffPresentation } from "../../src/diff/layout.ts";
-import { observeDiffContext as matchObservations } from "../../src/diff/observed-context.ts";
+import { displayHunk, observeDiffContext as matchObservations } from "../../src/diff/observed-context.ts";
 import type { FileObservations } from "../../src/diff/observed-context.ts";
 import type { DiffHunk, DiffPresentation } from "../../src/diff/model.ts";
 
-function observeDiffContext(plan: DiffPresentation, files: ReadonlyMap<string, FileObservations>, radius: number, current?: () => boolean) {
+async function observeDiffContext(plan: DiffPresentation, files: ReadonlyMap<string, FileObservations>, radius: number, current?: () => boolean) {
   const observations = new Map<DiffHunk, FileObservations>();
   const shared = new Map<string, FileObservations>();
   for (const unit of [...plan.units, ...(plan.compoundRequest?.units ?? [])]) for (const section of unit.sections) {
@@ -22,7 +22,8 @@ function observeDiffContext(plan: DiffPresentation, files: ReadonlyMap<string, F
     }
     for (const hunk of section.hunks) observations.set(hunk, observation);
   }
-  return matchObservations(plan, observations, radius, current);
+  const matches = await matchObservations(plan, observations, radius, current);
+  return new Map([...matches].map(([hunk, match]) => [hunk, displayHunk(hunk, match)]));
 }
 
 function replacement(oldText = "old", newText = "new"): DiffPresentation {

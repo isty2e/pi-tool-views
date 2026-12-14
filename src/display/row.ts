@@ -2,9 +2,10 @@ import { Box, stripTerminalSequences, truncateToWidth, visibleWidth } from "@ear
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import type { Theme, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import { isDeepStrictEqual } from "node:util";
+import type { CardFrame, Supply } from "../host/card-attribution.ts";
 import { toJson } from "../json.ts";
-import type { CallSource, ChildSource } from "../host/source.ts";
-import type { CommittedPresentation, PreparedRequest } from "../host/prepared.ts";
+import type { CommittedPresentation, DirectPreparation } from "../host/prepared.ts";
 import type { ObservedHunks } from "../diff/observed-context.ts";
 import type { PresentationOptions } from "../diff/compose.ts";
 import type { EffectiveDeclaration, FamilyProjection, Json, RequestView, ResultPart, ResultView, SuppliedToolResult } from "../presentation.ts";
@@ -12,7 +13,8 @@ import type { DiffPresentation } from "../diff/model.ts";
 import { buildOperationPresentation } from "../operations.ts";
 import type { OperationPresentation } from "../operations.ts";
 import type { Settings } from "../settings/model.ts";
-import { applicationText, clipRows, compactTarget, isolateStyles, previewJson, safeText, sourceLines, wrap } from "./text.ts";
+import { applicationText, clipRows, compactTarget, isolateStyles, layoutResultSource, PreviewEdges, previewJson, safeText, sourceLines, wrap } from "./text.ts";
+import type { ClippedRows, ResultSource } from "./text.ts";
 import { titleFacts } from "./title.ts";
 import { operationTitle, queryObservationLines } from "./operations.ts";
 import { outlineLines } from "./outline.ts";
@@ -25,27 +27,31 @@ import { locationLabel } from "../location-label.ts";
 import { coverageLabels, visibleResultParts } from "./result-visibility.ts";
 import type { InspectionView } from "./inspection.ts";
 import { SourcePaintCache } from "./source-cache.ts";
+import type { renderToolDiff } from "./diff.ts";
+import type { DiffSyntax, DiffSyntaxPool } from "./diff-syntax.ts";
 
 export type RenderContext = Omit<Parameters<NonNullable<ToolRenderers["renderCall"]>>[2], "args" | "state"> & {
   readonly args: unknown;
   readonly state: Record<string, unknown>;
 };
 export interface LocalChoices {
-  argsFull: boolean;
-  resultFull: boolean;
-  shellSource: boolean;
-  codeSource: boolean;
+  readonly argsFull: boolean;
+  readonly resultFull: boolean;
+  readonly shellSource: boolean;
+  readonly codeSource: boolean;
 }
+
+const initialVisibility = [false, true].flatMap(shellSource => [false, true].map(codeSource =>
+  Object.freeze({ argsFull: false, resultFull: false, shellSource, codeSource })));
 
 export interface RowServices {
   readonly settings: () => Settings;
   readonly initialSettings: () => Settings;
-  readonly choices: (key: string, fallback: LocalChoices) => LocalChoices;
+  readonly choices: Map<string, LocalChoices>;
   readonly compile: (declaration: EffectiveDeclaration | undefined) => FamilyProjection;
   readonly compare: (request: RequestView, result: ResultView | undefined, options?: PresentationOptions) => DiffPresentation;
-  readonly prepared?: (source: CallSource) => PreparedRequest;
-  readonly committed?: (source: CallSource) => CommittedPresentation | undefined;
-  readonly renderDiff: (plan: DiffPresentation, width: number, settings: Settings, theme: Theme, captionedPath?: string, operationCard?: boolean, hideReportedHeading?: boolean, observed?: ObservedHunks) => string[];
+  readonly renderDiff: typeof renderToolDiff;
+  readonly diffSyntax?: DiffSyntaxPool;
   readonly home: string;
   readonly now: () => number;
 }
@@ -58,6 +64,10 @@ export interface NestedSnapshot {
   readonly result?: SuppliedToolResult;
 }
 
+/**
+ * Render parts directly for redraws and resizes. Calling invalidate() on any
+ * part signals a change to shared paint inputs, such as newly loaded grammars.
+ */
 export interface CompositionParts {
   readonly header: Component;
   readonly source: Component;
@@ -78,8 +88,22 @@ export const compositionParts = Symbol.for("pi-tool-views.composition.v1");
 
 type Part = "call" | "result" | "header" | "source" | "result-body" | "edge";
 interface Button { readonly x: number; readonly y: number; readonly width: number; readonly choice: keyof LocalChoices }
-interface Rendered { readonly lines: string[]; readonly buttons: Button[]; readonly native?: { readonly component: Component; readonly y: number } }
+interface NativeRegion { readonly component: Component; readonly y: number; readonly height: number; readonly width: number }
+interface Rendered { readonly lines: string[]; readonly buttons: Button[]; readonly native: NativeRegion[] }
 interface OperationLines { readonly lines: string[]; readonly resultRows: number; readonly omitted: number }
+interface ResultBody extends ClippedRows {
+  readonly facts: Facts;
+  readonly width: number;
+  readonly settled: boolean;
+  readonly limit: number | null;
+  readonly window: Settings["shellWindow"];
+  readonly diffKey: string | undefined;
+  readonly showChanges: boolean;
+  readonly theme: Theme;
+  readonly total: number;
+  readonly lineNumbers: boolean;
+  readonly sources: ResultSource[] | undefined;
+}
 interface Facts {
   readonly args: Json | undefined;
   readonly request: RequestView;
@@ -95,62 +119,91 @@ function diffLayoutKey(settings: Settings): string {
   return `${settings.diffMode}:${settings.diffSplitDivider}:${settings.diffContext}:${settings.diffEmphasisGap}:${settings.lineNumbers}:${settings.diffRowBackground}`;
 }
 
+type VisibleFrame = Exclude<CardFrame, { kind: "hidden" }> | (Supply & {
+  readonly kind: "snapshot";
+  readonly declaration: EffectiveDeclaration | undefined;
+});
+
+type Authority = { kind: "pi" } | { kind: "external"; identity: string | undefined } | { kind: "retired" };
+const piAuthority = { kind: "pi" } as const;
+interface Attachment { detach(): void }
+
 export class ToolViewRow {
   readonly name: string;
   readonly id: string;
   private readonly services: RowServices;
+  private readonly attachment: Attachment | undefined;
+  private readonly home: string;
   private readonly native: ToolRenderers | undefined;
   readonly callComponent: RowComponent;
   readonly resultComponent: RowComponent;
   private composition: CompositionParts | undefined;
-  live = false;
-  sourceKey: string | undefined;
-  private source: CallSource | undefined;
-  private childSource: ChildSource | undefined;
-  private childIdentity: string | undefined;
-  private childQuarantined = false;
-  private nested: NestedSnapshot | undefined;
-  private nestedIdentity: string | undefined;
-  private withdrawn = false;
-  private args: unknown;
-  private rawResult: SuppliedToolResult | undefined;
+  private authority: Authority = piAuthority;
+  private frame: VisibleFrame | undefined;
+  private suspended: VisibleFrame | undefined;
+  private prepared: DirectPreparation | undefined;
+  private edition = 0;
+  private nativeState: Record<string, unknown> | undefined;
+  private publication = 0;
+  private resultSlot: "initial" | "waiting" | "inline" | "mounted" = "initial";
   private context: RenderContext;
   private theme: Theme;
-  private choices: LocalChoices;
-  private readonly inlineDiffPlans = new WeakMap<Extract<ResultPart, { kind: "diff" }>, DiffPresentation>();
-  private observation: { readonly plan: DiffPresentation; readonly result: SuppliedToolResult; readonly observed: ObservedHunks } | undefined;
+  private selection: LocalChoices | string;
+  private inlineDiffPlans: WeakMap<Extract<ResultPart, { kind: "diff" }>, DiffPresentation> | undefined;
   private dirty = true;
   private facts: Facts | undefined;
   private fullArguments: { readonly args: Json; readonly text: string } | undefined;
-  private readonly sourcePaint = new SourcePaintCache();
-  private bodyCache: { readonly facts: Facts; readonly width: number; readonly key: string; readonly theme: Theme; readonly lines: string[] } | undefined;
+  private paintCache: SourcePaintCache | undefined;
+  private syntax: DiffSyntax | undefined;
+  private syntaxContext: number | undefined;
+  private bodyCache: ResultBody | undefined;
+  private requestingRedraw = false;
   private diffCache: ({ readonly facts: Facts; readonly width: number; readonly key: string; readonly theme: Theme } & OperationLines) | undefined;
   private inspectionCache: { readonly facts: Facts; readonly width: number; readonly key: string; readonly theme: Theme; readonly lines: readonly string[] } | undefined;
   private nativeCall: Component | undefined;
   private nativeResult: Component | undefined;
   private nativeCallPrevious: Component | undefined;
   private nativeResultPrevious: Component | undefined;
+  private invalidatingNative = false;
   private startedAt: number | undefined;
-  private endedAt: number | undefined;
-  private retired = false;
 
-  constructor(name: string, id: string, args: unknown, context: RenderContext,
+  constructor(name: string, id: string, context: RenderContext,
     theme: Theme, services: RowServices, native: ToolRenderers | undefined,
-    fallbackKey: string) {
+    attachment?: Attachment) {
     this.name = name;
     this.id = id;
     this.services = services;
+    this.attachment = attachment;
+    this.home = services.home;
     this.native = native;
-    this.args = args;
     this.context = context;
     this.theme = theme;
-    const initial = services.initialSettings();
-    this.choices = services.choices(fallbackKey, {
-      argsFull: false, resultFull: false, shellSource: initial.shellSourceInitiallyVisible,
-      codeSource: initial.codeInitiallyVisible,
-    });
+    this.selection = this.initialChoices();
     this.callComponent = new RowComponent(this, "call");
     this.resultComponent = new RowComponent(this, "result");
+  }
+
+  private initialChoices(): LocalChoices {
+    const initial = this.services.initialSettings();
+    return initialVisibility.find(choice => choice.shellSource === initial.shellSourceInitiallyVisible
+      && choice.codeSource === initial.codeInitiallyVisible)!;
+  }
+
+  private get choices(): LocalChoices {
+    return typeof this.selection === "string" ? this.services.choices.get(this.selection)! : this.selection;
+  }
+
+  private bindChoices(key: string): void {
+    if (!this.services.choices.has(key)) this.services.choices.set(key, this.choices);
+    this.selection = key;
+  }
+
+  private get sourcePaint(): SourcePaintCache {
+    return this.paintCache ??= new SourcePaintCache();
+  }
+
+  initializeVisibility(): void {
+    if (this.authority.kind === "pi" && !this.frame) this.selection = this.initialChoices();
   }
 
   get parts(): CompositionParts {
@@ -158,165 +211,184 @@ export class ToolViewRow {
       header: new RowComponent(this, "header"), source: new RowComponent(this, "source"),
       result: new RowComponent(this, "result-body"), bottom: new RowComponent(this, "edge"),
       admitNested: snapshot => {
-        if (this.retired) return false;
-        this.observation = undefined;
-        if (this.nestedIdentity !== undefined && this.nestedIdentity !== snapshot.identity) {
+        if (this.authority.kind === "retired") return false;
+        if (this.authority.kind === "external" && this.authority.identity !== undefined
+            && this.authority.identity !== snapshot.identity) {
           this.parts.withdraw();
           return false;
         }
-        this.nestedIdentity = snapshot.identity;
-        this.nested = snapshot;
-        this.childSource = undefined;
-        this.childIdentity = undefined;
-        this.withdrawn = false;
-        this.source = undefined;
-        this.sourceKey = undefined;
-        this.choices = this.services.choices(JSON.stringify(["nested", snapshot.identity]), this.choices);
-        this.markDirty();
+        this.detach(snapshot.identity);
+        this.bindChoices(JSON.stringify(["nested", snapshot.identity]));
+        this.stage({
+          kind: "snapshot", input: toJson(snapshot.arguments), argsComplete: snapshot.complete,
+          declaration: snapshot.declaration, result: snapshot.result, executionStarted: true,
+          isPartial: snapshot.result === undefined, isError: snapshot.result?.isError ?? false,
+          durationMs: snapshot.result?.durationMs,
+        });
         this.invalidate();
         return true;
       },
       withdraw: () => {
-        this.observation = undefined;
-        this.nested = undefined;
-        this.childSource = undefined;
-        this.withdrawn = true;
-        this.rawResult = undefined;
-        this.facts = undefined;
-        this.fullArguments = undefined;
-        this.sourcePaint.clear();
-        this.bodyCache = undefined;
-        this.diffCache = undefined;
-        this.inspectionCache = undefined;
-        this.nativeCall = undefined;
-        this.nativeResult = undefined;
-        this.nativeCallPrevious = undefined;
-        this.nativeResultPrevious = undefined;
-        this.markDirty();
+        if (this.authority.kind === "retired") return;
+        this.detach(this.authority.kind === "external" ? this.authority.identity : undefined);
+        this.stage(undefined);
         this.invalidate();
       },
     };
   }
 
-  get identity() { return { id: this.id, name: this.name, args: this.args }; }
-  get acceptsInput(): boolean { return !this.retired && !this.withdrawn; }
-  get running(): boolean { return this.acceptsInput && this.context.executionStarted && this.context.isPartial && this.endedAt === undefined; }
+  private detach(identity: string | undefined): void {
+    if (this.authority.kind === "pi") this.attachment?.detach();
+    this.authority = { kind: "external", identity };
+  }
 
-  capture(args: unknown, context: RenderContext, theme: Theme, result?: SuppliedToolResult): void {
-    const old = this.context;
-    if (this.theme !== theme || old.expanded !== context.expanded || old.outputPad !== context.outputPad) {
+  get sourceKey(): string | undefined {
+    return this.frame?.kind === "attributed" ? this.frame.invocation.source.key : undefined;
+  }
+
+  sameInspection(other: ToolViewRow): boolean {
+    return this.frame?.kind === "attributed" && isDeepStrictEqual(this.frame, other.frame)
+      && isDeepStrictEqual(this.facts?.observed, other.facts?.observed);
+  }
+
+  get acceptsInput(): boolean { return this.frame !== undefined; }
+  get running(): boolean { return !!this.frame?.executionStarted && this.frame.isPartial; }
+  get redrawing(): boolean { return this.requestingRedraw; }
+  get version(): number { return this.publication; }
+
+  mountResult(): void { this.resultSlot = "mounted"; }
+
+  private useInlineResult(): boolean {
+    if (this.resultSlot === "mounted") return false;
+    if (this.resultSlot === "inline" || !this.context.isPartial) return true;
+
+    // HTML export serializes a partial call before mounting either result
+    // layout. Only redraw if this call is still alone after that pass.
+    if (this.resultSlot === "initial") {
+      this.resultSlot = "waiting";
+      queueMicrotask(() => {
+        if (this.resultSlot !== "waiting" || this.authority.kind !== "pi") return;
+        this.resultSlot = "inline";
+        if (this.prepared?.result) this.invalidate();
+      });
+    }
+    return false;
+  }
+
+  layout(context: RenderContext, theme: Theme): void {
+    if (this.authority.kind === "retired") return;
+    if (this.context.expanded !== context.expanded || this.context.outputPad !== context.outputPad) {
       this.nativeCall = undefined;
       this.nativeResult = undefined;
     }
-    if (args !== this.args || old.argsComplete !== context.argsComplete || old.executionStarted !== context.executionStarted
-      || old.isPartial !== context.isPartial || old.isError !== context.isError || old.durationMs !== context.durationMs) this.dirty = true;
-    this.args = args;
     this.context = context;
     this.theme = theme;
-    if (result !== undefined && !this.childQuarantined) {
-      this.rawResult = result;
-      this.dirty = true;
+  }
+
+  publish(frame: CardFrame, edition: number, prepared?: DirectPreparation, hold = false): boolean {
+    if (this.authority.kind !== "pi") return false;
+    const next = frame.kind === "hidden" ? undefined : frame;
+    // A placement that predates settlement may already have lost its callback route.
+    if (this.resultSlot === "initial" && !prepared?.result) this.resultSlot = "inline";
+    if (edition === this.edition && prepared === this.prepared && isDeepStrictEqual(next, this.frame)
+        && (!this.suspended || hold)) return false;
+    if (next?.kind === "attributed" && this.sourceKey !== next.invocation.source.key) {
+      this.bindChoices(next.invocation.source.key);
     }
-    if (context.executionStarted && this.startedAt === undefined) this.startedAt = this.services.now();
-    if (!context.isPartial && this.endedAt === undefined) this.endedAt = this.services.now();
-  }
-
-  bind(source: CallSource | undefined): boolean {
-    if (this.source === source) return false;
-    this.observation = undefined;
-    this.source = source;
-    this.sourceKey = source?.key;
-    if (source?.resultEntryId !== undefined && this.endedAt === undefined) this.endedAt = this.services.now();
-    if (source) this.choices = this.services.choices(source.key, this.choices);
-    this.markDirty();
+    this.stage(next, edition, prepared, hold);
     return true;
   }
 
-  get childBound(): boolean { return this.childIdentity !== undefined; }
-  get childPaused(): boolean { return this.childQuarantined; }
-  get childParentId(): string | undefined { return this.childSource?.rootParentId; }
-  get childParentKey(): string | undefined { return this.childSource?.parentKey; }
-
-  demoteChild(): boolean {
-    const child = this.childSource;
-    if (!child || (child.arguments === undefined && child.declaration === undefined)) return false;
-    this.observation = undefined;
-    this.childSource = { ...child, arguments: undefined, declaration: undefined };
-    this.markDirty();
-    return true;
-  }
-
-  quarantineChild(): void {
-    if (!this.childSource) return;
-    this.observation = undefined;
-    this.childQuarantined = true;
-    this.rawResult = undefined;
-    this.markDirty();
-  }
-
-  releaseChild(): boolean {
-    if (!this.childQuarantined) return false;
-    this.childQuarantined = false;
-    this.markDirty();
-    return !this.withdrawn;
-  }
-
-  bindChild(source: ChildSource | undefined): boolean {
-    if (this.childSource === source) return false;
-    this.observation = undefined;
-    if (this.childIdentity !== undefined && source?.key !== this.childIdentity) {
-      this.childSource = undefined;
-      this.sourceKey = undefined;
-      this.rawResult = undefined;
-      this.withdrawn = true;
-      this.markDirty();
-      return true;
+  private stage(next: VisibleFrame | undefined, edition = this.edition, prepared?: DirectPreparation, hold = false): void {
+    const old = this.frame ?? this.suspended;
+    this.suspended = hold && !next && edition === this.edition ? old : undefined;
+    this.publication++;
+    if (!this.suspended && (!next || next.kind !== old?.kind || edition !== this.edition
+        || (old.result && (!next.result || (!old.isPartial && !isDeepStrictEqual(old.result, next.result)))))) {
+      this.nativeState = undefined;
+      this.nativeCallPrevious = undefined;
+      this.nativeResultPrevious = undefined;
+      this.startedAt = undefined;
+      this.paintCache?.clear();
     }
-    if (!source || this.withdrawn) return false;
-    this.childIdentity = source.key;
-    this.childSource = source;
-    this.source = undefined;
-    this.sourceKey = source.key;
-    this.choices = this.services.choices(source.key, this.choices);
-    this.markDirty();
-    return true;
-  }
-
-  markDirty(): void { this.dirty = true; }
-  invalidateChildResult(): void {
-    if (!this.childSource) return;
-    this.rawResult = undefined;
-    this.markDirty();
-  }
-  invalidate(): void { if (!this.retired) this.context.invalidate(); }
-  retire(): void {
-    this.observation = undefined;
-    this.retired = true;
-    this.source = undefined;
-    this.childSource = undefined;
-    this.nested = undefined;
+    this.frame = next;
+    this.edition = edition;
+    this.prepared = prepared;
+    if (this.running) this.startedAt ??= this.services.now();
+    else if (!this.suspended) this.startedAt = undefined;
     this.facts = undefined;
     this.fullArguments = undefined;
-    this.sourcePaint.clear();
+    this.nativeCall = undefined;
+    this.nativeResult = undefined;
     this.bodyCache = undefined;
     this.diffCache = undefined;
     this.inspectionCache = undefined;
-    this.args = undefined;
-    this.rawResult = undefined;
+    this.markDirty();
+  }
+
+  markDirty(): void {
+    this.dirty = true;
+    this.syntax?.clear();
+  }
+
+  invalidate(): void {
+    if (this.authority.kind === "retired") return;
+    // Only a synchronous callback can be identified as our own timer or button redraw.
+    const previous = this.requestingRedraw;
+    this.requestingRedraw = true;
+    try { this.context.invalidate(); }
+    finally { this.requestingRedraw = previous; }
+  }
+
+  invalidatePaint(): void {
+    // Deferred callbacks, like other host invalidations, may signal newly loaded grammars.
+    if (!this.requestingRedraw) this.clearPaint();
+  }
+
+  private clearPaint(): void {
+    this.paintCache?.clear();
+    this.clearLayouts();
+  }
+
+  private clearFactLayouts(): void {
+    this.syntax?.clear();
+    this.bodyCache = undefined;
+    this.diffCache = undefined;
+    this.inspectionCache = undefined;
+  }
+
+  private clearLayouts(): void {
+    this.clearFactLayouts();
     this.nativeCall = undefined;
     this.nativeResult = undefined;
-    this.nativeCallPrevious = undefined;
-    this.nativeResultPrevious = undefined;
+    if (this.suspended) return;
+    if (!this.acceptsInput) {
+      this.nativeCallPrevious = undefined;
+      this.nativeResultPrevious = undefined;
+      return;
+    }
+
+    // A delegate may synchronously request another redraw from invalidate().
+    if (this.invalidatingNative) return;
+    this.invalidatingNative = true;
+    try { this.nativeCallPrevious?.invalidate(); } catch { this.nativeCallPrevious = undefined; }
+    try { this.nativeResultPrevious?.invalidate(); } catch { this.nativeResultPrevious = undefined; }
+    this.invalidatingNative = false;
+  }
+
+  retire(): void {
+    this.authority = { kind: "retired" };
+    this.stage(undefined);
     this.context = { ...this.context, args: undefined, state: {}, lastComponent: undefined, invalidate() {} };
   }
 
   render(part: Part, width: number): Rendered {
-    if (this.retired || this.withdrawn || this.childQuarantined) return { lines: [], buttons: [] };
+    if (!this.frame) return { lines: [], buttons: [], native: [] };
     this.refreshPaintTheme();
     width = Math.max(1, Math.floor(width));
     const facts = this.interpret();
     const settings = this.services.settings();
-    const output: Rendered = { lines: [], buttons: [] };
+    const output: Rendered = { lines: [], buttons: [], native: [] };
     const theme = this.theme;
     const line = (text: string) => output.lines.push(truncateToWidth(text.replace(/\n/g, " "), width));
     const button = (text: string, choice: keyof LocalChoices) => {
@@ -328,30 +400,34 @@ export class ToolViewRow {
     const hasImage = facts.result?.content.some(content => content.kind === "image" || content.kind === "unavailable") ?? false;
     const bottom = () => { if (!hasImage && (settings.horizontalRules === "bottom" || settings.horizontalRules === "both")) rule(); };
     const knownDiff = facts.plan.units.length > 0;
-    const complete = this.resultSettled(facts.result);
-    const title = titleFacts(this.name, facts.request, facts.resultView, this.childSource !== undefined || this.context.executionStarted, complete,
-      facts.result?.isError ?? this.context.isError, settings.titleMode === "tool", settings.commandPreview, facts.operations.items);
-    let nativeMode = settings.diffMode === "native" && knownDiff && !!this.native?.renderCall;
+    const complete = this.resultSettled(facts.result)
+      || (this.frame.kind === "attributed" && this.frame.executionStarted && !this.frame.isPartial && !facts.result);
+    const title = titleFacts(this.name, facts.request, facts.resultView, this.frame.executionStarted, complete,
+      this.frame.isError, settings.titleMode === "tool", settings.commandPreview, facts.operations.items);
+    let nativeMode = !this.frame.statusUnknown && settings.diffMode === "native" && knownDiff && !!this.native?.renderCall;
     const nativeCall = nativeMode ? this.nativeComponent("call", facts) : undefined;
+    const delegate = (component: Component): boolean => {
+      try {
+        const lines = component.render(width);
+        output.native.push({ component, y: output.lines.length, height: lines.length, width });
+        output.lines.push(...lines);
+        return true;
+      } catch { return false; }
+    };
     if (!nativeCall) nativeMode = false;
 
     if (part === "call" || part === "header") {
       if (settings.horizontalRules === "top" || settings.horizontalRules === "both") rule();
-      if (nativeMode) {
-        const component = nativeCall;
-        if (component) {
-          const y = output.lines.length;
-          output.lines.push(...component.render(width));
-          Object.assign(output, { native: { component, y } });
-        }
-      } else {
+      if (!nativeCall || !delegate(nativeCall)) {
+        nativeMode = false;
         const color = title.state === "error" ? "error" : title.state === "partial" || title.warning ? "warning"
           : title.state === "complete" ? "success" : title.state === "pending" ? "muted" : "accent";
         const icon = title.state === "error" ? "×" : title.state === "partial" || title.warning ? "!" : title.state === "complete" ? "✓" : "•";
         const timing = settings.showDuration ? this.duration() : "";
-        const label = theme.fg(color, `${icon} ${safeText(title.label, false)}`);
+        const caption = this.frame.statusUnknown ? `${this.name} · status unknown` : title.label;
+        const label = theme.fg(color, `${icon} ${safeText(caption, false)}`);
         const available = Math.max(1, width - visibleWidth(label) - visibleWidth(timing) - 2);
-        const target = title.target ? compactTarget(title.target, available, this.services.home) : "";
+        const target = title.target ? compactTarget(title.target, available, this.home) : "";
         const detail = title.detail && visibleWidth(target) + visibleWidth(title.detail) + 3 <= available
           ? theme.fg("dim", ` · ${title.detail}`) : "";
         line(label + (target ? ` ${target}` : "") + detail + (timing ? ` ${theme.fg("dim", timing)}` : ""));
@@ -395,7 +471,7 @@ export class ToolViewRow {
         if (this.diffCache?.facts !== facts || this.diffCache.width !== width || this.diffCache.key !== key || this.diffCache.theme !== theme) {
           this.diffCache = { facts, width, key, theme, ...(facts.operations.items.length
             ? this.operationLines(facts, width, settings, this.choices.resultFull)
-            : { lines: this.services.renderDiff(facts.plan, width, settings, theme, title.target, false, false, facts.observed), resultRows: 0, omitted: 0 }) };
+            : { lines: this.drawDiff(facts, facts.plan, width, settings, "source", title.target), resultRows: 0, omitted: 0 }) };
         }
         output.lines.push(...this.diffCache.lines);
         if (this.diffCache.omitted) button("Show full results", "resultFull");
@@ -405,15 +481,11 @@ export class ToolViewRow {
       }
     }
 
-    if (part === "result" || part === "result-body") {
+    const inlineResult = part === "call" && !!facts.committed && this.useInlineResult();
+    if (part === "result" || part === "result-body" || inlineResult) {
       const component = nativeMode && this.native?.renderResult ? this.nativeComponent("result", facts) : undefined;
-      if (component) {
-        output.lines.push(...component.render(width));
-        Object.assign(output, { native: { component, y: 0 } });
-      } else if (facts.result) {
-        const body = this.resultLines(facts, width, settings, nativeMode, part === "result");
-        const clipped = clipRows(body, this.choices.resultFull ? null : settings.resultRows,
-          facts.request.kind === "shell.launch" || facts.request.kind === "session.poll" || facts.request.kind === "session.send" ? settings.shellWindow : "head");
+      if ((!component || !delegate(component)) && facts.result) {
+        const clipped = this.resultLines(facts, width, settings, nativeMode);
         if (part === "result" && !nativeMode && clipped.lines.length
           && (facts.request.kind === "change.structural" || facts.request.kind === "search.ast")) output.lines.push("");
         if (facts.operations.items.length && clipped.lines.length && !nativeMode) {
@@ -429,15 +501,15 @@ export class ToolViewRow {
         output.lines.push(...clipped.lines);
         if ((facts.operations.collapsedReported || facts.operations.collapsedInline) && !nativeMode) {
           button(this.choices.resultFull ? "Hide reported changes" : "Show reported changes", "resultFull");
-        } else if (this.choices.resultFull && settings.resultRows !== null && body.length > settings.resultRows) {
+        } else if (this.choices.resultFull && settings.resultRows !== null && clipped.total > settings.resultRows) {
           button("Collapse result", "resultFull");
-        } else if (clipped.omitted) button(`Show full result (${body.length} rows)`, "resultFull");
+        } else if (clipped.omitted) button(`Show full result (${clipped.total} rows)`, "resultFull");
       }
     }
 
     if (part === "edge") {
       if (settings.horizontalRules === "bottom" || settings.horizontalRules === "both") rule();
-    } else if (part === "result" || (part === "call" && facts.result === undefined)) bottom();
+    } else if (part === "result" || inlineResult || (part === "call" && this.resultSlot !== "mounted" && !facts.result)) bottom();
     if (settings.backdrop && output.lines.length) {
       const color = title.state === "error" ? "toolErrorBg" : title.state === "complete" ? "toolSuccessBg" : "toolPendingBg";
       output.lines.splice(0, output.lines.length, ...output.lines.map(text => theme.bg(color,
@@ -449,6 +521,7 @@ export class ToolViewRow {
 
   inspectionLines(view: InspectionView, width: number): readonly string[] {
     if (!this.acceptsInput) return ["This card is no longer active."];
+    width = Math.max(1, Math.floor(width));
     this.refreshPaintTheme();
     const facts = this.interpret();
     const settings = this.services.settings();
@@ -461,7 +534,7 @@ export class ToolViewRow {
       if (facts.args !== undefined && this.fullArguments?.args !== facts.args) {
         this.fullArguments = { args: facts.args, text: JSON.stringify(facts.args, null, 2) };
       }
-      lines = this.fullArguments ? this.sourcePaint.paint("arguments", { text: this.fullArguments.text, language: "json" }, undefined, width, false, this.theme)
+      return this.fullArguments ? this.sourcePaint.paint("arguments", { text: this.fullArguments.text, language: "json" }, undefined, width, false, this.theme)
         : ["Arguments are unavailable."];
     } else if (view === "result") {
       const result = facts.result;
@@ -479,22 +552,22 @@ export class ToolViewRow {
       if (!lines.length) lines = [facts.result ? "No text was supplied in this result." : "No result has been supplied."];
     } else if (facts.operations.items.length) {
       const operations = this.operationLines(facts, width, settings, true).lines;
-      const remainder = [...this.services.renderDiff(facts.operations.collapsedReported ?? facts.operations.remainder, width, settings, this.theme, undefined, false, true, facts.observed),
+      const remainder = [...this.drawDiff(facts, facts.operations.collapsedReported ?? facts.operations.remainder, width, settings, "result"),
         ...facts.operations.remainder.context.flatMap(part => part.kind === "diff" && facts.result ? this.partLines(part, facts.result, width, settings, facts) : [])];
       const separator = operations.length && stripTerminalSequences(operations.at(-1)!).trim() ? [""] : [];
       lines = remainder.length ? [...operations, ...separator, this.theme.fg("dim", "Result"), ...remainder] : operations;
     } else if (facts.plan.units.length) {
-      lines = this.services.renderDiff(facts.plan, width, settings, this.theme, undefined, false, false, facts.observed);
+      lines = this.drawDiff(facts, facts.plan, width, settings, "source");
     } else {
       const request = facts.request;
       if (request.kind === "shell.launch" || request.kind === "program.javascript" || request.kind === "program.typescript") {
-        lines = this.sourcePaint.paint("source", { text: request.kind === "shell.launch" ? request.command : request.source,
+        return this.sourcePaint.paint("source", { text: request.kind === "shell.launch" ? request.command : request.source,
           language: request.kind === "shell.launch" ? "bash" : request.kind === "program.javascript" ? "javascript" : "typescript", firstLine1: 1 },
         undefined, width, settings.lineNumbers, this.theme);
       } else if (request.kind === "change.write") {
-        lines = this.sourcePaint.paint("source", { text: request.content, firstLine1: 1 }, request.path, width, settings.lineNumbers, this.theme);
+        return this.sourcePaint.paint("source", { text: request.content, firstLine1: 1 }, request.path, width, settings.lineNumbers, this.theme);
       } else if (request.kind === "code.ast-dump") {
-        lines = this.sourcePaint.paint("source", { text: request.source, language: request.language }, undefined, width, settings.lineNumbers, this.theme);
+        return this.sourcePaint.paint("source", { text: request.source, language: request.language }, undefined, width, settings.lineNumbers, this.theme);
       } else lines = ["No source or diff was interpreted. Full supplied values are available in arguments and result."];
     }
     this.inspectionCache = { facts, width, key, theme: this.theme, lines };
@@ -502,45 +575,42 @@ export class ToolViewRow {
   }
 
   private refreshPaintTheme(): void {
-    if (!this.sourcePaint.observeTheme(this.theme)) return;
-    this.bodyCache = undefined;
-    this.diffCache = undefined;
-    this.inspectionCache = undefined;
+    if (this.sourcePaint.observeTheme(this.theme)) this.clearLayouts();
   }
 
-  private suppliedArguments(): unknown {
-    if (this.nested) return this.nested.arguments;
-    if (this.childSource) return this.childSource.arguments === undefined ? this.args : this.childSource.arguments;
-    if (this.source) return this.source.call.arguments;
-    return this.args;
+  private drawDiff(facts: Facts, plan: DiffPresentation, width: number, settings: Settings,
+    placement: "source" | "operation" | "result", captionedPath?: string): string[] {
+    if (this.syntaxContext !== settings.diffContext) {
+      this.syntax?.clear();
+      this.syntaxContext = settings.diffContext;
+    }
+    this.syntax ??= this.services.diffSyntax?.forRow();
+    return this.services.renderDiff(plan, width, settings, this.theme, captionedPath,
+      placement === "operation", placement === "result", facts.observed, this.syntax);
   }
 
   private resultSettled(result: SuppliedToolResult | undefined): boolean {
-    if (!result) return false;
-    if (this.childSource) return this.childSource.settled && this.childSource.isError === result.isError;
-    return !this.context.isPartial || this.source?.resultEntryId !== undefined || !!this.nested?.result;
+    return !!result && !!this.frame && !this.frame.isPartial && result.isError === this.frame.isError;
   }
 
   private interpret(): Facts {
     if (!this.dirty && this.facts) return this.facts;
-    const source = this.source;
-    const nested = this.nested;
-    const admitted = !this.withdrawn && (nested ? nested.complete : this.childSource ? this.childSource.arguments !== undefined : source?.eligible === true);
-    const prepared = !this.withdrawn && !nested && !this.childSource && source ? this.services.prepared?.(source) : undefined;
-    const committed = !this.withdrawn && !nested && !this.childSource && source ? this.services.committed?.(source) : undefined;
-    const args = prepared?.args ?? toJson(this.suppliedArguments());
-    if (args === undefined) this.fullArguments = undefined;
-    const declaration = nested?.declaration ?? this.childSource?.declaration ?? source?.declaration;
+    const frame = this.frame!;
+    const invocation = frame.kind === "attributed" ? frame.invocation : undefined;
+    const admitted = frame.kind !== "ordinary" && frame.argsComplete;
+    const prepared = this.prepared?.prepare();
+    const committed = prepared && "result" in prepared && prepared.result === frame.result ? prepared : undefined;
+    const args = frame.input;
+    const declaration = frame.kind === "snapshot" ? frame.declaration : invocation?.source.declaration;
     const projection = prepared?.projection ?? this.services.compile(declaration);
     const request: RequestView = admitted && args !== undefined ? prepared?.request ?? projection.request(args) : { kind: "uninterpreted" };
-    const result = this.withdrawn ? undefined : nested ? nested.result
-      : source?.resultEntryId !== undefined ? committed?.result : this.rawResult;
+    const result = frame.result;
     const resultView = committed?.resultView ?? (result ? projection.result(result, request) : undefined);
     const plan = committed?.plan ?? this.services.compare(request, resultView, prepared?.changes ? { prepared: prepared.changes } : {});
     const complete = this.resultSettled(result);
-    if (this.observation && (this.observation.plan !== plan || this.observation.result !== result)) this.observation = undefined;
+    const observed = this.facts?.plan === plan && this.facts.result === result ? this.facts.observed : undefined;
     this.facts = { args, request, result, resultView, plan, operations: buildOperationPresentation(request, plan, {}, complete),
-      ...(committed ? { committed } : {}), ...(this.observation ? { observed: this.observation.observed } : {}) };
+      ...(committed ? { committed } : {}), ...(observed ? { observed } : {}) };
     this.dirty = false;
     this.nativeCall = undefined;
     this.nativeResult = undefined;
@@ -548,7 +618,7 @@ export class ToolViewRow {
   }
 
   observationMaterial(): ObservationMaterial | undefined {
-    if (this.retired || this.withdrawn || this.childQuarantined || (this.source?.resultEntryId === undefined && !this.childSource?.settled && !this.nested?.complete)) return undefined;
+    if (this.frame?.kind !== "attributed" || !this.frame.argsComplete || !this.resultSettled(this.frame.result)) return undefined;
     const facts = this.interpret();
     if (!facts.result) return undefined;
     const inline = facts.resultView?.parts.flatMap(part => part.kind === "diff" && part.placement === "inline" ? [this.inlinePlan(part, facts)] : []) ?? [];
@@ -556,43 +626,43 @@ export class ToolViewRow {
   }
 
   publishObservations(material: ObservationMaterial, observed: ObservedHunks): boolean {
-    const current = this.observationMaterial();
-    if (!current || current.plan !== material.plan || current.result !== material.result || !observed.size) return false;
-    this.observation = { plan: material.plan, result: material.result, observed };
-    this.facts = { ...this.facts!, observed };
-    this.invalidate();
+    if (!observed.size || this.facts?.plan !== material.plan || this.facts.result !== material.result) return false;
+    this.clearFactLayouts();
+    this.facts = { ...this.facts, observed };
     return true;
   }
 
-  clearObservations(expected: ObservedHunks): void {
-    if (this.observation?.observed !== expected) return;
-    this.observation = undefined;
-    if (this.facts) {
-      const { observed: _observed, ...facts } = this.facts;
-      this.facts = facts;
-    }
-    this.invalidate();
+  clearObservations(): void {
+    if (!this.facts?.observed) return;
+    const { observed: _observed, ...facts } = this.facts;
+    this.facts = facts;
+    this.clearFactLayouts();
+    // Budget eviction can happen inside a renderer callback.
+    queueMicrotask(() => { if (this.authority.kind === "pi") this.invalidate(); });
   }
 
   private inlinePlan(part: Extract<ResultPart, { kind: "diff" }>, facts: Facts): DiffPresentation {
-    let plan = facts.committed?.inline.get(part) ?? this.inlineDiffPlans.get(part);
+    let plan = facts.committed?.inline?.get(part) ?? this.inlineDiffPlans?.get(part);
     if (!plan) {
       const { placement: _placement, ...detached } = part;
       plan = this.services.compare({ kind: "uninterpreted" }, { parts: [detached] });
-      this.inlineDiffPlans.set(part, plan);
+      (this.inlineDiffPlans ??= new WeakMap()).set(part, plan);
     }
     return plan;
   }
 
   private duration(): string {
-    const supplied = this.facts?.committed?.result.durationMs ?? this.nested?.result?.durationMs ?? this.context.durationMs;
-    const elapsed = supplied ?? (this.startedAt !== undefined ? (this.endedAt ?? this.services.now()) - this.startedAt : undefined);
+    const elapsed = this.frame?.durationMs ?? (this.startedAt !== undefined ? this.services.now() - this.startedAt : undefined);
     if (elapsed === undefined || !Number.isFinite(elapsed)) return "";
     return elapsed < 1000 ? `${Math.max(0, Math.round(elapsed))}ms` : `${(elapsed / 1000).toFixed(1)}s`;
   }
 
   toggle(key: keyof LocalChoices): void {
-    this.choices[key] = !this.choices[key];
+    if (this.authority.kind === "retired") return;
+    const current = this.choices;
+    const next = { ...current, [key]: !current[key] };
+    if (typeof this.selection === "string") this.services.choices.set(this.selection, next);
+    else this.selection = next;
     this.invalidate();
   }
 
@@ -606,9 +676,9 @@ export class ToolViewRow {
       const completed = this.resultSettled(facts.result);
       const preview = operation.kind === "edit" && completed && operation.diff.units.some(unit => unit.origin !== "reported") ? " · preview" : "";
       const available = Math.max(1, width - visibleWidth(label) - visibleWidth(preview) - 1);
-      const heading = truncateToWidth(label + (title.target ? ` ${compactTarget(title.target, available, this.services.home)}` : "") + preview, width);
+      const heading = truncateToWidth(label + (title.target ? ` ${compactTarget(title.target, available, this.home)}` : "") + preview, width);
       let body: readonly string[] = [];
-      if (operation.kind === "edit") body = this.services.renderDiff(operation.diff, width, settings, this.theme, operation.path, true, false, facts.observed);
+      if (operation.kind === "edit") body = this.drawDiff(facts, operation.diff, width, settings, "operation", operation.path);
       else if (operation.kind === "web" && operation.observation) {
         const observed = queryObservationLines(operation.observation, width, this.theme);
         resultRows += observed.length;
@@ -622,26 +692,43 @@ export class ToolViewRow {
     return { lines, resultRows, omitted };
   }
 
-  private resultLines(facts: Facts, width: number, settings: Settings, nativeMode: boolean, combined: boolean): string[] {
-    const settled = this.resultSettled(facts.result);
-    const key = `${diffLayoutKey(settings)}:${nativeMode}:${combined}:${this.context.isPartial}:${settled}:${this.choices.resultFull}`;
-
-    if (this.bodyCache?.facts === facts && this.bodyCache.width === width && this.bodyCache.key === key && this.bodyCache.theme === this.theme) {
-      return this.bodyCache.lines;
-    }
+  private resultLines(facts: Facts, width: number, settings: Settings, nativeMode: boolean): ClippedRows & { total: number } {
     const result = facts.result;
-    if (!result) return [];
+    if (!result) return { lines: [], omitted: 0, total: 0 };
+
+    const settled = this.resultSettled(result);
+    const limit = this.choices.resultFull ? null : settings.resultRows;
+    const window = facts.request.kind === "shell.launch" || facts.request.kind === "session.poll" || facts.request.kind === "session.send"
+      ? settings.shellWindow : "head";
+    const showChanges = nativeMode || this.choices.resultFull;
+    const lineNumbers = settings.lineNumbers;
+    const cached = this.bodyCache?.facts === facts && this.bodyCache.theme === this.theme ? this.bodyCache : undefined;
+    if (cached?.width === width && cached.settled === settled && cached.lineNumbers === lineNumbers
+      && (cached.diffKey === undefined || (cached.showChanges === showChanges && cached.diffKey === diffLayoutKey(settings)))) {
+      if (cached.limit === limit && cached.window === window) return cached;
+      if (!cached.omitted) {
+        this.bodyCache = { ...cached, limit, window, ...clipRows(cached.lines, limit, window) };
+        return this.bodyCache;
+      }
+    }
+
     const hideReceipts = settled && !result.isError && !facts.resultView?.reportedFailure
       && facts.plan.applicationReports.every(report => report.outcome === "reported-complete");
     const parts = visibleResultParts(facts.operations.remainder.context, hideReceipts);
-    const resultDiff = (nativeMode || this.choices.resultFull) && facts.operations.collapsedReported
+    const preview = limit === null ? undefined : new PreviewEdges(limit, window);
+    const resultDiff = showChanges && facts.operations.collapsedReported
       ? facts.operations.collapsedReported : facts.operations.remainder;
     const lines = facts.operations.items.length
-      ? this.services.renderDiff(resultDiff, width, settings, this.theme, undefined, false, true, facts.observed) : [];
+      ? this.drawDiff(facts, resultDiff, width, settings, "result") : [];
+
+    // Count only source blocks: hiding a receipt can move all later part indexes.
+    let sourceIndex = 0;
+    let sources = cached?.lineNumbers === lineNumbers ? cached.sources : undefined;
+    let fallback = false;
     for (let index = 0; index < parts.length; index++) {
       const part = parts[index]!;
       const previous = parts[index - 1];
-      if (part.kind === "diff" && part.placement === "inline" && facts.operations.collapsedInline && !nativeMode && !this.choices.resultFull) {
+      if (part.kind === "diff" && part.placement === "inline" && facts.operations.collapsedInline && !showChanges) {
         if (previous?.kind === "text" && previous.text.endsWith("\n") && lines.at(-1) === "") lines.pop();
         continue;
       }
@@ -655,8 +742,14 @@ export class ToolViewRow {
           text += (/[\r\n]$/.test(last) || /^[\r\n]/.test(next.text) ? "" : "\n") + paint(next);
           last = next.text;
         }
-        rendered = wrap(text, width);
-      } else rendered = this.partLines(part, result, width, settings, facts);
+        rendered = wrap(text, width, preview);
+      } else if (part.kind === "source") {
+        const slot = sourceIndex++;
+        const layout = layoutResultSource(part, width, lineNumbers, this.theme, preview, sources?.[slot]);
+        if (layout.retained) (sources ??= [])[slot] = layout.retained;
+        else fallback = true;
+        rendered = layout.lines;
+      } else rendered = this.partLines(part, result, width, settings, facts, preview);
 
       if (previous === undefined && lines.length && rendered.length && stripTerminalSequences(lines.at(-1)!).trim()
         && stripTerminalSequences(rendered[0]!).trim()) lines.push("");
@@ -677,33 +770,38 @@ export class ToolViewRow {
       lines.push(...wrap(coverageLabels.truncated, width).map(text => this.theme.fg("muted", text)));
     if (capture?.fullOutputPath) lines.push(...wrap(`Full output: ${capture.fullOutputPath}`, width));
     if (capture?.logPath) lines.push(...wrap(`Log: ${capture.logPath}`, width));
-    this.bodyCache = { facts, width, key, theme: this.theme, lines };
-    return lines;
+
+    const diffKey = facts.operations.items.length || parts.some(part => part.kind === "diff") ? diffLayoutKey(settings) : undefined;
+    const total = lines.length + (preview?.skipped ?? 0);
+    const body: ResultBody = { facts, width, theme: this.theme, settled, limit, window, diffKey, showChanges, lineNumbers, sources,
+      total, ...clipRows(lines, limit, window, total) };
+    if (!fallback) this.bodyCache = body;
+    return body;
   }
 
-  private partLines(part: ResultPart, result: SuppliedToolResult, width: number, settings: Settings, facts: Facts): string[] {
+  private partLines(part: Exclude<ResultPart, { kind: "source" }>, result: SuppliedToolResult, width: number, settings: Settings,
+    facts: Facts, preview?: PreviewEdges): string[] {
     switch (part.kind) {
       case "diff": {
         const plan = this.inlinePlan(part, facts);
-        return this.services.renderDiff(plan, width, settings, this.theme, undefined, false, true, facts.observed);
+        return this.drawDiff(facts, plan, width, settings, "result");
       }
       case "original-content": return (part.indexes ?? result.content.map((_, index) => index)).flatMap(index => {
         const content = result.content[index];
         if (content?.kind === "unavailable") return wrap("[Content block unavailable to the renderer]", width).map(line => this.theme.fg("muted", line));
-        return !content || content.kind === "image" ? [] : content.kind === "text" ? wrap(content.text, width)
+        return !content || content.kind === "image" ? [] : content.kind === "text" ? wrap(content.text, width, preview)
           : sourceLines({ text: JSON.stringify(content.value, null, 2), language: "json" }, undefined, width, false, this.theme);
       });
       case "edit-receipt": return wrap(part.prefix + part.separator + this.theme.fg("muted", safeText(part.summary)) + part.suffix, width);
       case "text": return wrap(part.text, width).map(text => part.role ? this.theme.fg("muted", text) : text);
       case "coverage": return wrap(coverageLabels[part.reason], width).map(text => this.theme.fg("muted", text));
       case "markup": return markupLines(part, width, this.theme);
-      case "source": return sourceLines(part.source, part.path, width, settings.lineNumbers, this.theme);
       case "notice": return wrap(part.text, width).map(text => this.theme.fg(part.severity === "error" ? "error" : part.severity === "warning" ? "warning" : "muted", text));
       case "changes": return [...part.changes.flatMap(change => wrap(`${change.activity}: ${change.path}${change.moveTo ? ` → ${change.moveTo}` : ""}`, width)),
         ...(part.application ? wrap(applicationText(part.application), width) : [])];
-      case "locations": return locationLines(part.items, width, this.theme, this.services.home);
-      case "ranked-files": return rankedSearchLines(part, width, this.theme, this.services.home);
-      case "code-outline": return outlineLines(part, width, this.theme, this.services.home);
+      case "locations": return locationLines(part.items, width, this.theme, this.home);
+      case "ranked-files": return rankedSearchLines(part, width, this.theme, this.home);
+      case "code-outline": return outlineLines(part, width, this.theme, this.home);
       case "structured-data": return structuredLines(part.value, width);
       case "file-list": return part.entries.flatMap(entry => wrap(entry.path + (entry.directory ? "/" : "")
         + (entry.annotation ? `  ${entry.annotation}` : ""), width));
@@ -732,17 +830,25 @@ export class ToolViewRow {
   private nativeComponent(slot: "call" | "result", facts: Facts): Component | undefined {
     const cached = slot === "call" ? this.nativeCall : this.nativeResult;
     if (cached) return cached;
-    const args = this.suppliedArguments();
+    const args = facts.args;
+    const frame = this.frame!;
     const previous = slot === "call" ? this.nativeCallPrevious : this.nativeResultPrevious;
-    const context = { ...this.context, args, lastComponent: previous,
-      ...(facts.result ? { isError: facts.result.isError, durationMs: facts.result.durationMs ?? this.context.durationMs } : {}) };
+    const state = this.nativeState ??= {};
+    const version = this.publication;
+    const context = {
+      ...this.context, args, state, lastComponent: previous,
+      argsComplete: frame.argsComplete, executionStarted: frame.executionStarted, isPartial: frame.isPartial,
+      isError: frame.isError, durationMs: frame.durationMs,
+      invalidate: () => { if (version === this.publication && this.acceptsInput) this.invalidate(); },
+    };
     try {
       const component = slot === "call" ? this.native?.renderCall?.(args, this.theme, context)
         : facts.result ? this.native?.renderResult?.({
           content: facts.result.content.flatMap<TextContent | ImageContent>(content => content.kind === "text" ? [{ type: "text" as const, text: content.text }]
             : content.kind === "image" ? [{ type: "image" as const, data: content.data, mimeType: content.mimeType }] : []),
-          details: facts.result.details,
-        }, { expanded: this.context.expanded, isPartial: this.context.isPartial }, this.theme, context) : undefined;
+          // A Native delegate must not mutate the receipt used for redraws.
+          details: toJson(facts.result.details),
+        }, { expanded: this.context.expanded, isPartial: frame.isPartial }, this.theme, context) : undefined;
       if (!component) return undefined;
       if (slot === "call") this.nativeCallPrevious = component;
       else this.nativeResultPrevious = component;
@@ -763,29 +869,33 @@ export class ToolViewRow {
 export class RowComponent implements Component {
   private readonly row: ToolViewRow;
   private readonly part: Part;
+  private version = -1;
   private buttons: readonly Button[] | undefined;
-  private native: Rendered["native"];
+  private native: Rendered["native"] | undefined;
 
   constructor(row: ToolViewRow, part: Part) { this.row = row; this.part = part; }
   get [compositionParts](): CompositionParts { return this.row.parts; }
   render(width: number): string[] {
+    this.version = this.row.version;
     const { lines, buttons, native } = this.row.render(this.part, width);
     this.buttons = buttons.length ? buttons : undefined;
-    this.native = native;
+    this.native = native.length ? native : undefined;
     return lines;
   }
 
-  invalidate(): void {}
+  invalidate(): void { this.row.invalidatePaint(); }
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    if (!this.row.acceptsInput) return undefined;
+    if (!this.row.acceptsInput || this.row.version !== this.version) return undefined;
     if (event.button !== "left") return undefined;
     const button = this.buttons?.find(button => event.y === button.y && event.x >= button.x && event.x < button.x + button.width);
     if (button) {
       if (event.type === "click") this.row.toggle(button.choice);
       return { handled: true };
     }
-    const native = this.native;
-    if (native && event.y >= native.y) return native.component.handleMouse?.({ ...event, y: event.y - native.y });
+    const native = this.native?.find(region => event.y >= region.y && event.y < region.y + region.height);
+    if (native && event.x >= 0 && event.x < native.width) {
+      return native.component.handleMouse?.({ ...event, y: event.y - native.y, width: native.width, height: native.height });
+    }
     return undefined;
   }
 }
