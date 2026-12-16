@@ -155,6 +155,12 @@ test("move destinations and image-query aliases are not treated as uniquely attr
     { parts: [{ kind: "query-results", items: [{ query: "same", answer: "unclassified search kind" }] }] });
   assert.ok(web.items.every(item => item.kind === "web" && item.observation === undefined));
   assert.equal(web.remainder.context.length, 1);
+
+  const partial = present({ kind: "web.compound", actions: [{ kind: "search", query: "single" }], additionalInputs: ["video_query"] },
+    { parts: [{ kind: "query-results", items: [{ query: "single", answer: "could belong to either" }] }] });
+  assert.deepEqual(partial.items, [{ kind: "web", action: { kind: "search", query: "single" } },
+    { kind: "additional-input", field: "video_query" }]);
+  assert.equal(partial.remainder.context[0]?.kind, "query-results");
 });
 
 test("file bundles and operation occurrences share patch grammar selection and conflict behavior", () => {

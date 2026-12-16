@@ -10,7 +10,7 @@ import { InspectionMenu } from "../../src/display/inspection.ts";
 import type { LocalChoices, RenderContext, RowServices } from "../../src/display/row.ts";
 import { defaults } from "../../src/settings/model.ts";
 import type { Settings } from "../../src/settings/model.ts";
-import type { RequestView, ResultView, SuppliedToolResult } from "../../src/presentation.ts";
+import type { Json, RequestView, ResultView, SuppliedToolResult } from "../../src/presentation.ts";
 import { clipRows, locationText, previewJson, safeText } from "../../src/display/text.ts";
 import { titleFacts } from "../../src/display/title.ts";
 import { getToolViewParts } from "../../src/composition.ts";
@@ -344,6 +344,58 @@ test("preview budgets include the marker and never discard the full-output choic
   assert.equal(safeText("\x1b[31mred\x1b[0m\x1b[2J\x1b]52;c;secret\x07"), "\x1b[31mred\x1b[0m");
 });
 
+test("session snapshots distinguish requests from final stop receipts without previewing input", () => {
+  const row = new ToolViewRow("stream", "test", context(), theme, { ...fixture().services, compile: compileProjection }, undefined);
+  const declaration = { description: "Interact with a shell process", input: { kind: "json", schema: {
+    type: "object", required: ["session_id"], properties: {
+      session_id: { type: "number" }, chars: { type: "string" }, yield_time_ms: { type: ["number", "null"] },
+      terminate: { type: "boolean", description: "Stop; omit other options" },
+    },
+  } } } as const;
+  const paint = (args: Json, complete: boolean, result?: SuppliedToolResult) => {
+    row.parts.admitNested({ identity: "owner/session", arguments: args, declaration, complete, ...(result ? { result } : {}) });
+    return row.callComponent.render(100).map(stripTerminalSequences).join(" ");
+  };
+  const stop = { session_id: 2, terminate: true };
+  const reply = (details: Record<string, string | boolean | number | null>) => ({ content: [], isError: false, details });
+  const sent = reply({ termination: "requested" });
+
+  const poll = { session_id: 2 };
+  assert.match(paint(poll, true, reply({ output: " ", session_id: 2 })), /Received output.*still running/);
+  assert.match(paint({ ...poll, chars: null }, true, reply({ output: "hello" })), /Received output/);
+  assert.match(row.inspectionLines("arguments", 100).map(stripTerminalSequences).join(" "), /"chars": null/);
+  assert.match(paint(poll, true, reply({ output: "", exit_code: 0 })), /No new output/);
+  assert.match(paint(poll, true, reply({ exit_code: 0 })), /Checked output/);
+  assert.match(paint(poll, true, { ...reply({ output: "" }), structuredContent: { output: "other" } }), /Checked output/);
+  assert.match(paint(poll, true, { ...reply({ output: "failed" }), isError: true }), /Output check failed/);
+  assert.match(paint({ ...poll, chars: "x" }, true, reply({ output: "reply" })), /Sent input/);
+
+  const foreign = { ...reply({ sessionId: 42, output: "", exitCode: 7 }), content: [{ kind: "text" as const, text: "original reply" }] };
+  assert.match(paint(poll, true, foreign), /Checked output session 2/);
+  assert.ok(row.resultComponent.render(100).map(stripTerminalSequences).includes("original reply"));
+  assert.match(paint(poll, true, { ...foreign, isError: true }), /Output check failed/);
+  assert.match(paint(poll, true, reply({ session_id: 42, output: "out" })), /Checked output session 2/);
+  assert.match(paint(poll, true, reply({ session_id: 2, sessionId: 42, output: "" })), /Checked output session 2/);
+  assert.match(paint({ ...poll, chars: "a" }, true, { ...foreign, structuredContent: { session_id: 2 } }), /Sent input session 2/);
+  assert.match(paint(poll, true, reply({ sessionId: 2, output: "", exitCode: 7 })), /No new output.*exit 7/);
+
+  assert.match(paint({ session_id: 2 }, false), /Shell session/);
+  assert.match(paint(stop, true), /Requesting stop/);
+  assert.match(paint(stop, true, sent), /Stop requested/);
+  assert.match(paint(stop, true, reply({ termination: "already-exited" })), /Already exited/);
+  assert.match(paint(stop, true, reply({ termination: "already-exited", session_id: null, exit_code: 1 })), /Already exited.*exit 1/);
+  assert.match(paint(stop, true, reply({ session_id: null, sessionId: 42, exit_code: 1 })), /Stop request session 2/);
+  assert.match(paint(stop, true, reply({ termination: "requested", session_id: 42, running: true })), /Stop request session 2/);
+  assert.match(paint(stop, true, { ...sent, structuredContent: { termination: "already-exited" } }), /Stop request session/);
+  assert.match(paint(stop, true, { ...sent, isError: true }), /Stop request failed/);
+  assert.match(paint({ ...stop, yield_time_ms: null }, true, { ...sent, isError: true }), /Stop request failed/);
+  assert.match(paint(stop, true, reply({ session_id: 42, running: true, failure_message: "failed" })), /Stop request failed/);
+  assert.match(paint({ session_id: 2, chars: "a" }, true, reply({ running: true })), /Sent input.*still running/);
+  const conflict = paint({ ...stop, chars: "PRIVATE" }, true, reply({ termination: "requested", session_id: 42, running: true }));
+  assert.match(conflict, /Shell session/);
+  assert.doesNotMatch(conflict, /PRIVATE|Stop requested|still running/);
+});
+
 test("titles distinguish partial application, active processes and nonzero normal returns", () => {
   const request: RequestView = { kind: "shell.launch", command: "command" };
   const active: ResultView = { parts: [{ kind: "original-content" }], process: { state: "active", sessionId: 2 } };
@@ -604,6 +656,60 @@ test("raw result inspection does not leak producer color into following UI", asy
   } finally { terminal.dispose(); }
 });
 
+test("a cell repaints recorded activity independently of the output window", () => {
+  const f = fixture();
+  f.setSettings({ resultRows: 2 });
+  const services = { ...f.services, compile: compileProjection };
+  const args = { cell_id: "cell" };
+  let colors = { success: 32 };
+  const palette = { ...theme, get colors() { return colors; },
+    bg: (_role: string, value: string) => `\x1b[48;2;80;90;100m${value}\x1b[49m`,
+    fg: (role: string, value: string) => role === "success" ? `\x1b[${colors.success}m${value}\x1b[39m` : value } as unknown as Theme;
+  const row = new ToolViewRow("wait", "test", context(args), palette, services, undefined);
+  const source = { key: "session/wait/0", entryId: "wait", ordinal: 0, eligible: true, declaration: undefined,
+    call: { type: "toolCall", id: "test", name: "wait", arguments: args }, resultEntryId: "saved" } as const;
+  const child = { key: "child", parentKey: source.key, rootParentId: "test", id: "nested", name: "exec_command",
+    settled: true, arguments: { cmd: "cat 한글.ts" }, declaration: { description: "Run shell commands",
+      input: { kind: "json", schema: { type: "object", required: ["cmd"],
+        properties: { cmd: { type: "string", description: "Shell command to execute" } } } } } } as const;
+  const prepared = new CallPreparations(services).capture(source, () => ({
+    isError: false, content: [{ kind: "text", text: "first\nsecond\nlast" }],
+    details: { codeMode: true, cellId: "cell", status: "result", statusPrefix: false },
+    recorded: { complete: true, calls: [child] },
+  }));
+  const frame = { kind: "attributed", invocation: { kind: "direct", source }, input: args, result: prepared.result,
+    argsComplete: true, executionStarted: true, isPartial: false, isError: false, durationMs: undefined } as const;
+  row.publish(frame, 0, prepared);
+  const result = row.parts.result;
+  const paint = () => result.render(80);
+  const initial = paint();
+  assert.match(initial[0]!, /\x1b\[32m.*Ran.*한글/);
+  assert.deepEqual(paint(), initial);
+  assert.ok(visibleWidth(result.render(7)[0]!) <= 7);
+  assert.deepEqual(paint(), initial);
+
+  colors = { success: 36 };
+  assert.match(paint()[0]!, /\x1b\[36m/);
+  f.setSettings({ commandPreview: false });
+  assert.doesNotMatch(paint()[0]!, /한글/);
+  f.setSettings({ titleMode: "tool" });
+  const preview = paint();
+  assert.match(preview[0]!, /exec_command/);
+
+  f.setSettings({ backdrop: true });
+  const inline = row.callComponent.render(80);
+  assert.ok(inline.some(line => line.includes("\x1b[48;2;80;90;100m") && line.includes("exec_command")));
+  click(row.callComponent, inline, "Show full result (3 rows)");
+  f.setSettings({ backdrop: false });
+  const full = paint();
+  assert.match(full.join(" "), /exec_command.*first second last/);
+  click(result, full, "Collapse result");
+  assert.deepEqual(paint(), preview);
+
+  row.publish({ ...frame, result: { isError: true, content: [{ kind: "text", text: "failed" }] }, isError: true }, 1);
+  assert.deepEqual(paint().map(stripTerminalSequences), ["failed"]);
+});
+
 test("streaming output renders without final metadata and replaces the previous snapshot", () => {
   const args = { command: "long-running-command" };
   const f = fixture();
@@ -616,6 +722,7 @@ test("streaming output renders without final metadata and replaces the previous 
       description: "Execute a shell command.", input: { kind: "json", schema: {
         type: "object", required: ["command"], properties: {
           command: { type: "string", description: "Shell command to execute." },
+          tty: { type: "boolean" },
         },
       } },
     } } as const;

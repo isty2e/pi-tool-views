@@ -301,9 +301,11 @@ test("anonymous reported regions and their following receipt are visually separa
   for (const diffMode of ["split", "unified"] as const) {
     setSettings({ diffMode });
     const lines = plain(row.resultComponent.render(100));
+    const firstEnd = lines.findIndex(line => line.includes("first new"));
     const second = lines.findIndex(line => line.includes("second old"));
     const receipt = lines.findIndex(line => line.includes("Applied both changes."));
-    assert.equal(lines[second - 1], "");
+    assert.ok(firstEnd >= 0 && firstEnd < second && second < receipt);
+    assert.equal(lines[firstEnd + 1], "");
     assert.equal(lines[receipt - 1], "");
   }
 });

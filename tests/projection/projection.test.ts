@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { EffectiveDeclaration, Json, JsonObject, SuppliedToolResult } from "../../src/presentation.ts";
 import { compileProjection } from "../../src/projection/index.ts";
+import { projectCell } from "../../src/projection/code-cell.ts";
 
 type Schema = Record<string, unknown>;
 
@@ -360,6 +361,39 @@ test("declared edit arrays accept direct, singleton, and one JSON encoding witho
 	] });
 });
 
+test("an unused extension does not obscure a lone patch or select between competing payloads", () => {
+	const patch = { type: "string" };
+	const compile = (properties: Schema, required = ["patch"]) => compileProjection(declaration({ type: "object", properties, required }));
+	const args = { patch: "*** Begin Patch\n*** Delete File: old.txt\n*** End Patch" };
+	const tag = { type: ["string", "null"] };
+	const extended = compile({ patch, tag });
+	assert.deepEqual(extended.request(args), { kind: "change.patch", text: args.patch, format: "unconfirmed" });
+	const optional = compile({ patch, note: { type: "string" }, displaySummary: { type: "string" }, cwd: { type: "string" } });
+	const raw = Object.freeze({ ...args, note: null, displaySummary: null });
+	assert.deepEqual(optional.request(raw), extended.request(args));
+	assert.deepEqual(optional.request({ ...raw, cwd: null }), {
+		kind: "change.patch", text: args.patch, format: "unconfirmed", fileContext: { kind: "unresolved" },
+	});
+	assert.equal(optional.request({ ...raw, unknown: null }).kind, "uninterpreted");
+	assert.equal(extended.request({ ...args, tag: null }).kind, "uninterpreted");
+	assert.equal(extended.request({ ...args, tag: "another input" }).kind, "uninterpreted");
+	assert.equal(compile({ patch, tag }, ["patch", "tag"]).request(args).kind, "uninterpreted");
+	assert.equal(compile({ patch, mode: { anyOf: [{ type: "string", default: "preview" }, { type: "null" }] } }).request(args).kind, "uninterpreted");
+	const other = { type: "string", description: "Codex-style patch text" };
+	assert.equal(compile({ patch, other }).request(args).kind, "uninterpreted");
+});
+
+test("a cell target alone does not displace an independent file operation", () => {
+	const cell_id = { type: "string" };
+	const read = compileProjection(declaration({ type: "object", required: ["path", "cell_id"],
+		properties: { path: stringField("Path to the file to read"), cell_id } }), "read");
+	const patch = compileProjection(declaration({ type: "object", required: ["cell_id", "patch"],
+		properties: { cell_id, patch: stringField("Raw patch text beginning with *** Begin Patch") } }), "apply_patch");
+	const text = "*** Begin Patch\n*** Delete File: old.txt\n*** End Patch";
+	assert.deepEqual(read.request({ path: "a.ts", cell_id: "c" }), { kind: "source.lines", path: "a.ts" });
+	assert.deepEqual(patch.request({ patch: text, cell_id: "c" }), { kind: "change.patch", text, format: "codex" });
+});
+
 test("patch grammar and result diff representations retain one material and provenance", () => {
 	const patch = compileProjection(declaration({
 		type: "object", required: ["payload"],
@@ -403,7 +437,7 @@ test("shell declarations keep deadlines, waits, process reports, and content cap
 			timeout: { type: "number", description: "Maximum timeout in seconds." },
 			yield_time_ms: { type: "number", description: "Attachment wait time in milliseconds." },
 		},
-	}));
+	}), "bash");
 	assert.deepEqual(seconds.request({ command: "echo ok", timeout: 2, yield_time_ms: 450 }), {
 		kind: "shell.launch", command: "echo ok", processTimeoutMs: 2000, wait: { milliseconds: 450 },
 	});
@@ -413,7 +447,7 @@ test("shell declarations keep deadlines, waits, process reports, and content cap
 			cmd: { type: "string", description: "Shell command to run." },
 			timeout_ms: { type: "number", description: "Maximum runtime in milliseconds." },
 		},
-	}));
+	}), "exec_command");
 	assert.deepEqual(milliseconds.request({ cmd: "true", timeout_ms: 2, timeout: 900 }), {
 		kind: "shell.launch", command: "true", processTimeoutMs: 2,
 	});
@@ -447,7 +481,7 @@ test("session output with an omitted exit code retains process continuation with
 		type: "object", required: ["cmd"], properties: {
 			cmd: { type: "string", description: "Shell command to run." },
 		},
-	}));
+	}), "exec_command");
 	const output = "ready for input\n";
 	for (const details of [
 		{ output, session_id: 41 },
@@ -473,10 +507,47 @@ test("session output with an omitted exit code retains process continuation with
 	})).process, undefined, "conflicting current reports remain indeterminate");
 });
 
+test("a command needs shell evidence independent of its timeout and compatible with its media type", () => {
+	const text = { type: "string" };
+	const request = (name: string, fields: Schema, options: JsonObject = {}) => compileProjection(declaration({
+		type: "object", required: ["cmd"], properties: { cmd: text, ...fields },
+	}), name).request({ cmd: "status", ...options });
+	assert.equal(request("execute", {}).kind, "uninterpreted");
+	assert.equal(request("execute", { tty: { type: "boolean" } }).kind, "shell.launch");
+	assert.equal(request("rpc_call", { timeout_ms: { type: "number" } }, { timeout_ms: 5 }).kind, "uninterpreted");
+	assert.equal(request("exec_command", { cmd: { ...text, contentMediaType: "application/sql" } }).kind, "uninterpreted");
+});
+
+test("launch controls need known units, compatible declarations and nonnegative values", () => {
+	const text = { type: "string" }, number = { type: "number" };
+	const launch = (fields: Schema, name: string) => compileProjection(declaration({ type: "object", required: ["command"],
+		properties: { command: text, ...fields } }), name);
+	const command = "pwd";
+	const native = launch({ timeout: number }, "bash");
+	assert.deepEqual(native.request({ command, timeout: 0 }), { kind: "shell.launch", command, processTimeoutMs: 0 });
+	assert.equal(native.request({ command, timeout: -1 }).kind, "uninterpreted");
+	const implicit = launch({ timeout: { ...number, minimum: 0, default: -1 } }, "bash");
+	assert.equal(implicit.request({ command }).kind, "uninterpreted");
+	assert.equal(implicit.request({ command, timeout: 1 }).kind, "shell.launch");
+	assert.equal(launch({ timeout: text }, "bash").request({ command, timeout: "forever" }).kind, "uninterpreted");
+	assert.equal(launch({ workdir: text, timeout: number }, "shell_command").request({ command, timeout: 3 }).kind, "uninterpreted");
+
+	const compat = launch({ workdir: text, timeout_ms: number }, "shell_command");
+	assert.deepEqual(compat.request({ command, timeout: 3 }), { kind: "shell.launch", command });
+	assert.equal(compat.request({ command, timeout_ms: -1 }).kind, "uninterpreted");
+	const run = compileProjection(declaration({ required: ["cmd"], properties: { cmd: text, tty: { type: "boolean" },
+		yield_time_ms: number, cols: number, rows: number, on_exit: { ...text, enum: ["none", "wake"] } } }), "exec_command");
+	assert.deepEqual(run.request({ cmd: command, tty: true, cols: 80, rows: 24, yield_time_ms: 0, on_exit: "none" }),
+		{ kind: "shell.launch", command, pty: true, wait: { milliseconds: 0 } });
+	for (const input of [{ yield_time_ms: -1 }, { cols: -1 }, { rows: "24" }, { on_exit: "other" }, { max_output_tokens: 100 }]) {
+		assert.equal(run.request({ cmd: command, ...input }).kind, "uninterpreted");
+	}
+});
+
 test("execution chunks and reported failures preserve liveness separately from call outcome", () => {
 	const projection = compileProjection(declaration({ type: "object", required: ["cmd"], properties: {
 		cmd: { type: "string", description: "Shell command to run." },
-	} }));
+	} }), "exec_command");
 	const content = [{ kind: "text" as const, text: "Process running with session ID 41\nOutput:\n" }];
 	const chunk = { sessionId: 41, chunkId: "actual-chunk", wallTimeSeconds: 0.2, originalTokenCount: 0 };
 	assert.deepEqual(projection.result(result(content, { details: chunk })).process, { state: "active", sessionId: 41 });
@@ -531,14 +602,14 @@ test("session input preserves its declared encoding and refuses conflicting form
 		type: "object", required: ["session_id"],
 		properties: {
 			session_id: { type: "number", description: "Identifier of the running session." },
-			chars: { type: "string", description: "C-style escapes sent to stdin." },
+			chars: { type: "string", description: "C-style escapes sent to stdin. Use chars_b64 for base64." },
 			chars_b64: { type: "string", description: "Raw bytes encoded as base64." },
 			yield_time_ms: { type: "number", description: "Attachment wait in milliseconds." },
-			yield_until: { type: "string", description: "Absolute RFC 3339 UTC deadline for an empty poll." },
+			yield_until: { type: "string", format: "date-time", description: "Absolute RFC 3339 UTC deadline for an empty poll." },
 		},
 	}));
 	assert.deepEqual(session.request({ session_id: 5, chars: "\\n" }), {
-		kind: "session.send", sessionId: 5, input: { encoding: "c-escaped-utf8", text: "\\n" },
+		kind: "session.send", sessionId: 5, input: { encoding: "utf8", text: "\\n" },
 	});
 	assert.deepEqual(session.request({ session_id: 5, chars_b64: "AA==" }), {
 		kind: "session.send", sessionId: 5, input: { encoding: "base64", text: "AA==" },
@@ -546,13 +617,327 @@ test("session input preserves its declared encoding and refuses conflicting form
 	assert.deepEqual(session.request({ session_id: 5, chars_b64: "  ", yield_until: "2026-07-21T18:30:00Z" }), {
 		kind: "session.poll", sessionId: 5, wait: { untilUtc: "2026-07-21T18:30:00Z" },
 	});
-	assert.deepEqual(session.request({ session_id: 5, chars: "send", yield_until: "2026-07-21T18:30:00Z" }), { kind: "uninterpreted" });
+	assert.deepEqual(session.request({ session_id: 5, yield_until: "2026-02-29T18:30:00Z" }), { kind: "session.unknown" });
+	assert.deepEqual(session.request({ session_id: 5, chars: "send", yield_until: "2026-07-21T18:30:00Z" }), { kind: "session.unknown" });
+});
+
+test("a session action needs complete and unambiguous values, not a closed list of optional declarations", () => {
+	const properties = {
+		session_id: { type: "number" }, chars: { type: "string" }, terminate: { type: "boolean" },
+		yield_time_ms: { type: "number" }, max_output_tokens: { type: "number" },
+	};
+	const compile = (extra: Schema = {}, required = ["session_id"]) => compileProjection(declaration({
+		type: "object", properties: { ...properties, ...extra }, required,
+	}));
+	const args = { session_id: 3 };
+	for (const extra of [{}, { yield_until: { type: "string", format: "date-time" } },
+		{ future: { type: "boolean" }, label: { type: "string", description: "Optional input label" } }]) {
+		const session = compile(extra);
+		for (const input of [{}, { chars: "", terminate: false }, { yield_time_ms: 0, max_output_tokens: 50 }]) {
+			assert.equal(session.request({ ...args, ...input }).kind, "session.poll");
+		}
+		for (const chars of [" ", "\x03", "hello"]) {
+			assert.equal(session.request({ ...args, chars, terminate: false }).kind, "session.send");
+		}
+		assert.equal(session.request({ ...args, terminate: true }).kind, "session.terminate");
+		for (const conflict of [{ chars: "" }, { yield_time_ms: 0 }, { max_output_tokens: 50 }]) {
+			assert.equal(session.request({ ...args, terminate: true, ...conflict }).kind, "session.unknown");
+		}
+		for (const input of [{ chars: 123 }, { terminate: "true" }, { future: false }, { yield_time_ms: "0" }, { session_id: -1 }]) {
+			assert.equal(session.request({ ...args, ...input }).kind, "session.unknown");
+		}
+	}
+
+	const stop = { ...args, terminate: true };
+	const summary = { type: ["string", "null"], default: null, description: "[pi-transcript-ui intent] Optional purpose" };
+	assert.equal(compile({ displaySummary: summary }).request(args).kind, "session.poll");
+	assert.equal(compile({ displaySummary: summary }).request({ ...stop, displaySummary: null }).kind, "session.terminate");
+	assert.equal(compile({ displaySummary: { ...summary, description: "[intent] Optional purpose" } }).request({ ...stop, displaySummary: "why" }).kind, "session.terminate");
+	assert.equal(compile({ displaySummary: { type: "string" } }).request({ ...stop, displaySummary: "text" }).kind, "session.unknown");
+	assert.equal(compile({ terminate: { type: "boolean", default: true } }).request(args).kind, "session.unknown");
+	assert.equal(compile({ chars: { type: "string", default: "" } }, ["session_id", "chars"]).request(args).kind, "session.unknown");
+
+	const label = stringField("Display label for stdin history, never sent to the process.");
+	assert.equal(compile({ label }).request(args).kind, "session.poll");
+	assert.equal(compile({ label }).request({ ...args, label: "history" }).kind, "session.unknown");
+	assert.equal(compile({ sessionId: { type: "number" } }).request(args).kind, "session.unknown");
+	assert.equal(compile({ chars: { type: "string", default: "x" } }).request(args).kind, "session.unknown");
+	assert.equal(compile({ future: { type: "boolean", default: false } }).request(args).kind, "session.unknown");
+	assert.equal(compile({ chars: { type: "string", format: "byte" } }).request({ ...args, chars: "QQ==" }).kind, "session.unknown");
+	assert.equal(compile({ terminate: { type: "boolean", default: false } }).request(args).kind, "session.poll");
+	assert.equal(compile({ chars_b64: { type: "string" } }).request({ ...args, chars: "x", chars_b64: "YQ==" }).kind, "session.unknown");
+});
+
+test("unresolved channel alternatives can veto but never establish a session action", () => {
+	const field = { type: "string" }, ref = { $ref: "#/$defs/unknown" };
+	const project = (extra: Schema) => compileProjection(declaration({ type: "object", required: ["session_id"],
+		properties: { session_id: { type: "integer" }, chars: field, ...extra } }));
+	const args = { session_id: 2 };
+	for (const operator of ["anyOf", "oneOf", "allOf"]) {
+		const other = operator === "allOf" ? {} : { type: "null" };
+		const option = { [operator]: [ref, other] };
+		const competing = project({ data: { ...option, description: "Send input to the process." } });
+		assert.equal(competing.request(args).kind, "session.unknown");
+		assert.equal(competing.request({ ...args, chars: "text" }).kind, "session.unknown");
+		assert.equal(project({ sessionId: { [operator]: [{}, other] } }).request(args).kind, "session.unknown");
+		assert.equal(project({ chars_b64: { [operator]: [field, ref] } }).request(args).kind, "session.unknown");
+		assert.equal(project({ label: option }).request(args).kind, "session.unknown");
+		const resolved = { [operator]: [{ $ref: "#/properties/chars" }, other] };
+		assert.equal(project({ label: resolved }).request(args).kind, "session.poll");
+	}
+	const data = { oneOf: [{ allOf: [{ ...ref, description: "Text for stdin." }] }, { type: "null" }] };
+	assert.equal(project({ data }).request(args).kind, "session.unknown");
+	assert.equal(project({ sessionId: { anyOf: [field, { type: "null" }] } }).request(args).kind, "session.poll");
+	for (const field of [{ type: "string" }, { type: "null" }]) {
+		const annotation = { description: "Correlation UUID" };
+		for (const allOf of [[field, annotation], [annotation, field]]) {
+			assert.equal(project({ sessionId: { allOf } }).request(args).kind, "session.poll");
+		}
+	}
+	assert.equal(project({ chars_b64: { allOf: [ref, { type: "null" }] } }).request(args).kind, "session.poll");
+	assert.equal(project({ label: { anyOf: [false, field] } }).request(args).kind, "session.poll");
+	assert.equal(project({ data: true }).request(args).kind, "session.unknown");
+	assert.equal(project({ chars: true }).request(args).kind, "session.unknown");
+});
+
+test("continuation receipt requires compatible explicit or inactive controls", () => {
+	const cell_id = { type: "string" }, flag = { type: "boolean" }, number = { type: "integer" };
+	const details = { codeMode: true, cellId: "c", status: "result", statusPrefix: false };
+	const delivery = result([{ kind: "text", text: "body" }], { details });
+	function outcome(fields: Schema | undefined, options: JsonObject, required = ["cell_id"], root: Schema = {}) {
+		const tool = fields && declaration({ ...root, type: "object", required, properties: { cell_id, ...fields } },
+			{ description: "Resume or terminate a yielded script." });
+		const input = { cell_id: "c", ...options };
+		const request = compileProjection(tool).request(input);
+		return projectCell({ declaration: tool, input, request, partial: false }, delivery, undefined, compileProjection)?.outcome;
+	}
+
+	const controls = { terminate: flag, yield_time_ms: { ...number, default: 10000, minimum: 0 }, max_tokens: { ...number, default: 100 } };
+	assert.equal(outcome(controls, { yield_time_ms: 0, max_tokens: 1, terminate: null }), "received");
+	assert.equal(outcome(controls, { terminate: true }), "stop-requested");
+	assert.equal(outcome({ ...controls, note: cell_id }, { note: null }), "received");
+	assert.equal(outcome({ ...controls, note: cell_id }, { note: "active" }), undefined);
+	assert.equal(outcome({}, { terminate: true }), undefined);
+	assert.equal(outcome(controls, {}, ["cell_id"], { allOf: [{ required: ["other"] }] }), undefined);
+	assert.equal(outcome({ cell_id: { ...cell_id, enum: ["other"] } }, {}), undefined);
+	assert.equal(outcome({ cell_id: { ...cell_id, format: "uuid" } }, {}), undefined);
+	assert.equal(outcome(controls, { future: false }), undefined);
+	assert.equal(outcome(controls, { yield_time_ms: "0" }), undefined);
+	assert.equal(outcome(controls, { max_tokens: -1 }), undefined);
+	for (const key of Object.keys(controls)) {
+		assert.equal(outcome(controls, {}, ["cell_id", key]), undefined);
+		assert.equal(outcome(controls, { [key]: null }, ["cell_id", key]), undefined);
+		assert.equal(outcome({ ...controls, [key]: cell_id }, {}), undefined);
+	}
+	for (const terminate of [{ type: ["boolean", "null"] }, { anyOf: [flag, { type: "null" }] }, { oneOf: [{ type: "null" }, flag] }]) {
+		assert.equal(outcome({ terminate }, { terminate: null }, ["cell_id", "terminate"]), "received");
+		assert.equal(outcome({ terminate: { ...terminate, default: true } }, { terminate: null }), undefined);
+	}
+	const implicit = { terminate: { ...flag, default: true } };
+	assert.equal(outcome(implicit, {}), undefined);
+	assert.equal(outcome(implicit, { terminate: false }), "received");
+	for (const terminate of [{ anyOf: [flag, { $ref: "#/$defs/mode" }] },
+		{ anyOf: [flag, { type: "null" }], const: false }, { ...flag, if: { const: true }, then: { not: {} } },
+		{ oneOf: [{ type: "null", $ref: "#/$defs/mode" }, flag] }, { ...flag, const: false }]) {
+		assert.equal(outcome({ terminate }, { terminate: true }), undefined);
+	}
+	assert.equal(outcome(undefined, { terminate: true }), "stop-requested");
+	assert.equal(outcome(undefined, { terminate: null, max_tokens: null }), "received");
+	assert.equal(outcome(undefined, { future: true }), undefined);
+	for (const displaySummary of [null, "waiting"]) assert.equal(outcome(undefined, { displaySummary }), "received");
+	assert.equal(outcome({ displaySummary: cell_id }, { displaySummary: "waiting" }), undefined);
+	assert.equal(outcome(undefined, { displaySummary: false }), undefined);
+});
+
+test("session actions follow effective arguments without dropping raw or ambiguous input", () => {
+	const base = { session_id: { type: "integer" }, chars: { type: "string" }, terminate: { type: "boolean", description: "Stop; omit other options" } };
+	const project = (extra: Schema, required = ["session_id"]) => compileProjection(declaration({
+		type: "object", properties: { ...base, ...extra }, required,
+	}));
+	const args = Object.freeze({ session_id: 3, chars: null, terminate: null });
+	const session = project({});
+	assert.equal(session.request(args).kind, "session.poll");
+	assert.equal(session.request({ ...args, chars: "x" }).kind, "session.send");
+	assert.equal(session.request({ ...args, terminate: true }).kind, "session.terminate");
+	assert.equal(project({}, ["session_id", "chars"]).request(args).kind, "session.unknown");
+	const chars = { type: ["string", "null"] };
+	for (const terminate of [base.terminate, { anyOf: [base.terminate, { type: "null" }] }, { oneOf: [{ type: "null" }, base.terminate] },
+		{ type: "boolean", description: "Pass only the session identifier and this flag." }, { type: "boolean" }]) {
+		const strict = project({ chars, terminate });
+		assert.equal(strict.request({ ...args, terminate: true }).kind, "session.terminate");
+		assert.equal(strict.request({ ...args, chars: "", terminate: true }).kind, "session.unknown");
+	}
+	for (const extra of [{ data: { description: "Send input to the process" } }, { sessionId: { $ref: "#/$defs/id" } }]) {
+		assert.equal(project(extra).request(args).kind, "session.unknown");
+	}
+	for (const future of [{}, { type: ["string", "null"] }, { $ref: "#/$defs/option" }]) {
+		assert.equal(project({ future }).request({ ...args, future: null }).kind, "session.unknown");
+	}
+});
+
+test("control constraints and defaults survive nullable wrappers in both families", () => {
+	const id = { type: "integer" }, text = { type: "string" }, flag = { type: "boolean" };
+	const wait = { ...id, default: 10000, minimum: 0, examples: [30] };
+	const delivery = result([{ kind: "text", text: "body" }], { details: { codeMode: true, cellId: "c", status: "result", statusPrefix: false } });
+	function check(controls: Schema, values: JsonObject, expected: "check" | "stop" | "unknown", required: string[] = [], root: Schema = {}) {
+		const shell = declaration({ type: "object", required: ["session_id", ...required], ...root,
+			properties: { session_id: id, chars: text, ...controls } });
+		const request = compileProjection(shell).request({ session_id: 3, ...values });
+		const tool = declaration({ type: "object", required: ["cell_id", ...required], ...root,
+			properties: { cell_id: text, ...controls } }, { description: "Resume a yielded script." });
+		const input = { cell_id: "c", ...values };
+		const view = projectCell({ declaration: tool, input, request: compileProjection(tool).request(input), partial: false },
+			delivery, undefined, compileProjection);
+		assert.deepEqual([request.kind, view?.outcome], { check: ["session.poll", "received"],
+			stop: ["session.terminate", "stop-requested"], unknown: ["session.unknown", undefined] }[expected], JSON.stringify({ controls, values }));
+	}
+	for (const union of ["anyOf", "oneOf"]) {
+		const wrap = (field: Schema) => ({ [union]: [field, { type: "null" }], examples: [null] });
+		const fields = { yield_time_ms: wrap(wait), terminate: wrap({ ...flag, default: false }) };
+		check(fields, { yield_time_ms: null, terminate: null }, "check", Object.keys(fields));
+		check(fields, { yield_time_ms: null, terminate: true }, "stop", Object.keys(fields));
+		check(fields, { yield_time_ms: null }, "unknown", Object.keys(fields));
+		const implicit = { terminate: wrap({ ...flag, default: true }) };
+		check(implicit, {}, "unknown");
+		check(implicit, { terminate: null }, "unknown");
+		check(implicit, { terminate: false }, "check");
+		check({ terminate: { ...implicit.terminate, default: false } }, {}, "unknown");
+		check({ terminate: wrap({ ...flag, const: false }) }, { terminate: true }, "unknown");
+		check({ yield_time_ms: { ...wrap(wait), exclusiveMaximum: 12 } }, { yield_time_ms: 12 }, "unknown");
+		check({ future: wrap({ ...flag, default: true }) }, {}, "unknown");
+		const intent = { ...wrap({ ...text, description: "[intent] Label", enum: ["valid"] }), description: "Optional field" };
+		check({ displaySummary: intent }, { displaySummary: "valid" }, "check");
+		check({ displaySummary: intent }, { displaySummary: "other" }, "unknown");
+		check({ displaySummary: { ...intent, default: 123 } }, {}, "unknown");
+	}
+	check({ terminate: { ...flag, const: false } }, { terminate: true }, "unknown");
+	check({ terminate: { allOf: [flag, { enum: [false] }] } }, { terminate: false }, "check");
+	check({ terminate: { oneOf: [flag, { const: true }] } }, { terminate: true }, "unknown");
+	check({ yield_time_ms: wait }, { yield_time_ms: 0.5 }, "unknown");
+
+	for (const container of ["$defs", "definitions"]) {
+		const mode = { $ref: `#/${container}/flag` };
+		check({ mode }, {}, "check", [], { [container]: { flag } });
+		check({ mode }, {}, "unknown", [], { [container]: { flag: { ...flag, default: true } } });
+		check({ mode }, {}, "unknown", [], { [container]: { flag: mode } });
+		check({ mode: { allOf: [mode, { if: flag, then: mode }] } }, {}, "check", [], { [container]: { flag } });
+	}
+
+	check({ mode: { $ref: "#/$defs/options/properties/flag" } }, {}, "unknown", [],
+		{ $defs: { options: { type: "object", properties: { flag: { ...flag, default: true } } } } });
+	check({ mode: { if: flag, then: { default: true } } }, {}, "unknown");
+	check({ mode: { dependentSchemas: { profile: { default: { enabled: true } } } } }, {}, "unknown");
+	check({ mode: { $ref: "#/properties/terminate" }, terminate: { ...flag, default: true } }, { terminate: false }, "unknown");
+	check({}, {}, "unknown", [], { allOf: [{ required: ["missing"] }] });
+});
+
+test("a current recording survives an invalid target constraint but cannot authorize a receipt", () => {
+	const input = { cell_id: "c" };
+	const recorded = { complete: true, calls: [{ id: "i", name: "child", arguments: {}, declaration: undefined, settled: true }] };
+	const details = { codeMode: true, cellId: "c", status: "result", statusPrefix: false };
+	const view = (target: Schema, cellId = "c") => {
+		const tool = declaration({ required: ["cell_id"], properties: { cell_id: target } });
+		return projectCell({ declaration: tool, request: compileProjection(tool).request(input), input, partial: false },
+			result([{ kind: "text", text: "body" }], { details: { ...details, cellId } }), recorded, compileProjection);
+	};
+	for (const target of [{ type: "string" }, { enum: ["c"] }, { const: "c" }]) assert.equal(view(target)?.outcome, "received");
+	assert.equal(view({ const: 1 }), undefined);
+	for (const target of [{ type: "string", enum: ["other"] }, { enum: ["other"] }, { const: "other" }, { type: "string", minLength: 2 }]) {
+		const current = view(target);
+		assert.deepEqual(current?.activity.map(a => a.name), ["child"]);
+		assert.equal(current?.outcome, undefined);
+		assert.deepEqual(current?.fallbackDetails, details);
+		assert.equal(view(target, "other"), undefined);
+	}
+	const invalid = declaration({ required: ["cell_id"], properties: { cell_id: { type: "string", const: "other" } } });
+	assert.equal(projectCell({ name: "wait", declaration: invalid, input, request: { kind: "uninterpreted" }, partial: true },
+		result([], { details: { calls: [] } }), undefined, compileProjection), undefined);
+});
+
+test("structural channels preserve literal values regardless of help text", () => {
+	const base = { session_id: { type: "integer" }, chars: { type: "string" } };
+	const project = (extra: Schema) => compileProjection(declaration({ required: ["session_id"], properties: { ...base, ...extra } }));
+	const args = { session_id: 3 };
+	for (const description of ["Base64 is not supported.", "Send input. Encoding: base64.", "입력에 대한 설명", "Optional. Text for stdin.", ""]) {
+		const field = { type: "string", description };
+		const session = project({ label: field, chars: field, chars_b64: field });
+		assert.equal(session.request(args).kind, "session.poll");
+		for (const [channel, encoding] of [["chars", "utf8"], ["chars_b64", "base64"]] as const) {
+			assert.deepEqual(session.request({ ...args, [channel]: "AA==" }), {
+				kind: "session.send", sessionId: 3, input: { encoding, text: "AA==" },
+			});
+		}
+		assert.equal(project({ data: field }).request(args).kind, "session.unknown");
+	}
+	const encoded = { type: "string", contentEncoding: "base64" };
+	assert.equal(project({ chars: encoded }).request({ ...args, chars: "AA==" }).kind, "session.unknown");
+	assert.equal(project({ binary: { type: "string" } }).request(args).kind, "session.unknown");
+	for (const binary of [encoded, { anyOf: [{ type: "null" }, encoded] }]) {
+		assert.deepEqual(project({ binary }).request({ ...args, binary: "AA==" }), {
+			kind: "session.send", sessionId: 3, input: { encoding: "base64", text: "AA==" },
+		});
+	}
+});
+
+test("web request projection omits only Pi-omitted nulls in sections, items and options", () => {
+	const string = { type: "string" };
+	const section = { type: "array", items: { type: "object", required: ["q"], properties: { q: string, recency: { type: "number" } } } };
+	const web = compileProjection(declaration({ type: "object", properties: {
+		search_query: section, image_query: section, open: section, click: section, find: section,
+		response_length: { anyOf: [{ const: "short" }, { const: "long" }] },
+		settings: { type: "object", properties: { search_context_size: string } },
+	} }));
+	const args = { search_query: [Object.freeze({ q: "news", recency: null })], image_query: null,
+		settings: { search_context_size: null }, response_length: null };
+	const expected = { kind: "web.compound", actions: [{ kind: "search", query: "news" }] };
+	assert.deepEqual(web.request(args), expected);
+	assert.deepEqual(web.request({ ...args, extra: null }), { ...expected, additionalInputs: ["extra"] });
+});
+
+test("known nullable options can be inactive on a poll, send or stop request", () => {
+	const properties = { session_id: { type: "number" }, chars: { type: ["string", "null"] },
+		terminate: { anyOf: [{ type: "boolean" }, { type: "null" }] }, yield_time_ms: { type: ["number", "null"] } };
+	const session = compileProjection(declaration({ type: "object", properties, required: Object.keys(properties) }));
+	const args = { session_id: 2, chars: null, terminate: null, yield_time_ms: null };
+	assert.equal(session.request(args).kind, "session.poll");
+	assert.equal(session.request({ ...args, chars: "hello" }).kind, "session.send");
+	assert.equal(session.request({ ...args, terminate: true }).kind, "session.terminate");
+	assert.equal(session.request({ ...args, unknown: null }).kind, "session.unknown");
+	assert.equal(session.request({ session_id: 2 }).kind, "session.unknown");
+	assert.equal(session.result(result([], { details: { running: true, session_id: 2 } })).process, undefined);
+});
+
+test("execution needs compatible facets and does not borrow unrelated description hints", () => {
+	const text = { type: "string" };
+	const tool = (properties: Schema, required: string[], name?: string) => compileProjection(declaration({ type: "object", properties, required }), name);
+	const named = tool({ code: text }, ["code"], "exec");
+	assert.equal(named.request({ code: "x()" }).kind, "program.javascript");
+	assert.equal(named.request({ code: "x()", cmd: "x" }).kind, "uninterpreted");
+	assert.equal(tool({ code: text, language: text }, ["code"], "exec").request({ code: "x", language: "sql" }).kind, "uninterpreted");
+	assert.equal(tool({ code: text, tracking: text }, ["code", "tracking"], "exec").request({ code: "x", tracking: "y" }).kind, "uninterpreted");
+	const choice = { anyOf: [{ ...text, enum: ["x"] }, { type: "null" }] };
+	assert.equal(tool({ code: choice }, ["code"], "exec").request({ code: "x" }).kind, "uninterpreted");
+
+	const tty = { type: "boolean" }, cmd = { ...text, description: "Shell command to run." };
+	for (const branch of [{ type: "null" }, { const: null }, { enum: [null] }]) {
+		const source = { anyOf: [text, branch] };
+		assert.equal(tool({ code: source }, ["code"], "exec").request({ code: "x" }).kind, "program.javascript");
+		assert.equal(tool({ cmd: source, tty }, ["cmd"]).request({ cmd: "x" }).kind, "shell.launch");
+	}
+	for (const alternative of [text, { $ref: "#/$defs/unknown" }]) {
+		const ambiguous = tool({ cmd, tty: { anyOf: [tty, alternative] } }, ["cmd"], "lookup");
+		assert.equal(ambiguous.request({ cmd: "x" }).kind, "uninterpreted");
+	}
+	assert.equal(tool({ cmd, tty }, ["cmd"], "renamed").request({ cmd: "x" }).kind, "shell.launch");
+	const strict = tool({ session_id: { type: "integer" }, chars: { anyOf: [text, { type: "null" }],
+		description: "Path to the file to read" } }, ["session_id", "chars"]);
+	assert.equal(strict.request({ session_id: 3, chars: "x" }).kind, "session.send");
 });
 
 test("JavaScript object schemas beat sampling metadata; TypeScript bindings remain literal", () => {
 	const javascript = compileProjection(declaration({
 		type: "object", required: ["code"], properties: { code: { type: "string", description: "Raw JavaScript source." } },
-	}, { description: "Run JavaScript that calls tools.", sampling: { expression: "a transport grammar" } }));
+	}, { description: "Run JavaScript that calls tools.", sampling: { expression: "a transport grammar" } }), "codemode");
 	assert.deepEqual(javascript.request({ code: "// @options: {}\nprint(1)" }), {
 		kind: "program.javascript", source: "// @options: {}\nprint(1)",
 	});
@@ -573,6 +958,43 @@ test("JavaScript object schemas beat sampling metadata; TypeScript bindings rema
 	assert.deepEqual(typescript.request({ code: "print(π.message)", strings: { message: "a\nb" }, resultFormat: "text" }), {
 		kind: "program.typescript", source: "print(π.message)", strings: { message: "a\nb" },
 	});
+});
+
+test("nullable TypeScript options preserve the source, bindings and recorded activity", () => {
+	const code = { type: "string" }, bindings = { type: "object", additionalProperties: code };
+	const format = { ...code, enum: ["json", "text", "auto"] };
+	const source = "print(π.message)", strings = { message: "a\nb" };
+	const expected = { kind: "program.typescript", source };
+	for (const union of ["anyOf", "oneOf"]) {
+		const properties = { code, strings: { [union]: [bindings, { type: "null" }] },
+			resultFormat: { [union]: [{ type: "null" }, format] } };
+		const tool = declaration({ type: "object", properties, required: Object.keys(properties) });
+		const projection = compileProjection(tool, "codemode");
+		const input = Object.freeze({ code: source, strings: null, resultFormat: null });
+		const request = projection.request(input);
+		assert.deepEqual(request, expected);
+		assert.deepEqual(projection.request({ ...input, strings, resultFormat: "text" }), { ...expected, strings });
+
+		for (const invalid of [{ ...input, strings: { message: 42 } }, { ...input, resultFormat: "xml" }, { code: source }]) {
+			assert.equal(projection.request(invalid).kind, "uninterpreted");
+		}
+
+		const view = projectCell({ name: "codemode", declaration: tool, request, input, partial: false }, result([]),
+			{ complete: true, calls: [{ id: "1", name: "read", arguments: {}, declaration: undefined, settled: true }] }, compileProjection);
+		assert.deepEqual(view?.activity.map(call => call.name), ["read"]);
+	}
+
+	const program = compileProjection(declaration({ required: ["code"], properties: {
+		code: { ...code, contentMediaType: "text/typescript" }, strings: { ...bindings, type: ["object", "null"] },
+	} }));
+	assert.deepEqual(program.request({ code: source, strings: null }), expected);
+	assert.deepEqual(program.request({ code: source, strings: {} }), { ...expected, strings: {} });
+
+	const restricted = compileProjection(declaration({ required: ["code", "resultFormat"], properties: {
+		code, strings: bindings, resultFormat: { ...format, type: ["string", "null"] },
+	} }));
+	assert.deepEqual(restricted.request({ code: source, resultFormat: "json" }), expected);
+	assert.equal(restricted.request({ code: source, resultFormat: null }).kind, "uninterpreted", "the enum still excludes null");
 });
 
 test("search dialects, excludes, and string queries preserve distinct meanings", () => {
@@ -810,7 +1232,7 @@ test("source selectors and bounded code-report operations remain distinct", () =
 	assert.deepEqual(projectReport.request({ limit: 4, focus: "test failures" }), { kind: "code.project-report" });
 });
 
-test("image references and compound web actions preserve requested inputs", () => {
+test("image references preserve requested inputs", () => {
 	const imageView = compileProjection(declaration({
 		type: "object", required: ["path"], properties: { path: { type: "string" } },
 	}, { description: "View an image from the supplied path." }));
@@ -839,29 +1261,307 @@ test("image references and compound web actions preserve requested inputs", () =
 		kind: "image.synthesize", prompt: "edit",
 		referenceRequests: [{ kind: "path", path: "a.png" }, { kind: "path", path: "b.png" }, { kind: "recent", count: 3 }],
 	});
+});
 
+function compoundWeb(overrides: Schema = {}) {
 	const item = (properties: Schema, required: string[] = []): Schema => ({ type: "object", properties, required });
-	const compound = compileProjection(declaration({
+	const text = { type: "string" };
+	return compileProjection(declaration({
 		type: "object", properties: {
-			search_query: { type: "array", items: item({ q: stringField("query", true), domains: { type: "array", items: { type: "string" } } }, ["q"]) },
-			image_query: { type: "array", items: item({ q: stringField("query", true) }, ["q"]) },
-			open: { type: "array", items: item({ ref_id: stringField("reference", true), lineno: { type: "number" } }, ["ref_id"]) },
-			click: { type: "array", items: item({ ref_id: stringField("reference", true), id: { type: "number" } }, ["ref_id", "id"]) },
-			find: { type: "array", items: item({ ref_id: stringField("reference", true), pattern: stringField("pattern", true) }, ["ref_id", "pattern"]) },
-			finance: { type: "array", items: item({ ticker: stringField("ticker", true) }, ["ticker"]) },
+			search_query: { type: "array", items: item({ q: text, domains: { type: "array", items: text } }, ["q"]) },
+			image_query: { type: "array", items: item({ q: text }, ["q"]) },
+			open: { type: "array", items: item({ ref_id: text, lineno: { type: "number", minimum: 1 } }, ["ref_id"]) },
+			click: { type: "array", items: item({ ref_id: text, id: { type: "number" } }, ["ref_id", "id"]) },
+			find: { type: "array", items: item({ ref_id: text, pattern: { ...text, minLength: 2 } }, ["ref_id", "pattern"]) },
+			finance: { type: "array", items: item({ ticker: text, type: { ...text, enum: ["equity", "fund"] } }, ["ticker", "type"]) },
+			news_search: { type: "array", items: item({ q: stringField("query") }, ["q"]) },
+			query: { type: "string", description: "Single search query." },
+			video_query: { type: "array", items: item({ q: stringField("query") }, ["q"]) },
+			settings: { type: "object" }, response_length: { type: "string" },
+			...overrides,
 		},
 	}));
+}
+
+test("compound web requests retain independent operations and flag other input", () => {
+	const compound = compoundWeb();
+	const quote = { ticker: "ABC", type: "equity" };
 	assert.deepEqual(compound.request({
 		search_query: [{ q: "first", domains: ["example.test"] }],
 		open: { ref_id: "result:2", lineno: 4 },
-		finance: [{ ticker: "ABC" }],
+		finance: [quote],
 	}), {
 		kind: "web.compound", actions: [
 			{ kind: "search", query: "first", domains: ["example.test"] },
 			{ kind: "open", reference: "result:2", line: 4 },
-			{ kind: "lookup", section: "finance", suppliedArguments: { ticker: "ABC" } },
+			{ kind: "lookup", section: "finance", suppliedArguments: quote },
 		],
 	});
+	assert.deepEqual(compound.request({
+		open: [{ ref_id: "page", lineno: 0 }, { ref_id: "other", lineno: 1.5 }],
+		click: [{ ref_id: "page", id: -1 }, { ref_id: "page", id: 0 }],
+		find: [{ ref_id: "page", pattern: "a" }], finance: [{ ...quote, type: "unknown" }],
+	}), {
+		kind: "web.compound", actions: [
+			{ kind: "open", reference: "page" }, { kind: "open", reference: "other" }, { kind: "click", reference: "page", linkId: 0 },
+		],
+		additionalInputs: ["open", "click", "find", "finance"],
+	});
+
+	const search = { kind: "search", query: "same" }, image = { kind: "image-search", query: "same" };
+	const queries = [{ q: "same" }];
+	const settings = { response_length: "short", settings: { search_context_size: "medium" } };
+	assert.deepEqual(compound.request({ ...settings, search_query: [], image_query: queries }), { kind: "web.compound", actions: [image] });
+	assert.deepEqual(compound.request({ ...settings, open: [] }), { kind: "web.compound", actions: [] });
+	for (const key of ["news_search", "video_query", "extra"]) {
+		const mixed = compound.request({ search_query: queries, image_query: queries, [key]: queries });
+		assert.deepEqual(mixed, { kind: "web.compound", actions: [search, image], additionalInputs: [key] });
+	}
+	const incomplete = [{}, ...queries, "bad", { q: " " }, { q: "same", domains: [42] }];
+	for (const input of [incomplete, JSON.stringify(incomplete)]) {
+		const request = compound.request({ search_query: input, settings: { future: false } });
+		assert.equal(request.kind, "web.compound");
+		assert.deepEqual(request.actions, [search, search]);
+		assert.deepEqual(new Set(request.additionalInputs), new Set(["search_query", "settings"]));
+	}
+});
+
+test("web entries require a valid target but retain independently supported filters and siblings", () => {
+	const q = { type: "string", minLength: 3 };
+	const recency = { anyOf: [{ type: "integer", maximum: 3 }, { type: "null" }] };
+	const domains = { type: "array", items: { type: "string", minLength: 2 } };
+	const section = (fields: Schema) => ({ type: "array", items: { type: "object", required: ["q"],
+		properties: { q, ...fields }, additionalProperties: false } });
+	const web = compoundWeb({ search_query: section({ recency, domains }), image_query: section({ domains }) });
+	const search = { kind: "search", query: "node" };
+	const filter = ["example.org"];
+	const valid = { q: "node", recency: 3, domains: filter };
+	assert.deepEqual(web.request({ search_query: [valid] }), {
+		kind: "web.compound", actions: [{ ...search, recencyDays: 3, domains: filter }],
+	});
+	const entries = [{ q: "pi" }, { ...valid, recency: 5 }, { ...valid, domains: [...filter, "x"] }];
+	for (const search_query of [entries, JSON.stringify(entries)]) {
+		assert.deepEqual(web.request({ search_query, image_query: [valid] }), {
+			kind: "web.compound", actions: [
+				{ ...search, domains: filter }, { ...search, recencyDays: 3 },
+				{ kind: "image-search", query: "node", domains: filter },
+			], additionalInputs: ["search_query", "image_query"],
+		});
+	}
+});
+
+test("a bad duration leaves the weather lookup visible even when strict mode requires the key", () => {
+	const location = { type: "string" };
+	const duration = { type: "integer", minimum: 1, default: 7 };
+	const weather = (options: Schema, required = ["location"]) => compoundWeb({
+		weather: { type: "array", items: { type: "object", properties: { location, ...options }, required } },
+	});
+	const ordinary = weather({ duration });
+	const strict = weather({ duration: { anyOf: [duration, { type: "null" }] } }, ["location", "duration"]);
+	const place = { location: "Seoul" };
+	const lookup = (suppliedArguments: JsonObject) => ({ kind: "lookup", section: "weather", suppliedArguments });
+	const search_query = [{ q: "travel" }];
+	const search = { kind: "search", query: "travel" };
+	for (const [web, entry] of [[ordinary, place], [strict, { ...place, duration: null }]] as const) {
+		assert.deepEqual(web.request({ search_query, weather: [entry] }), {
+			kind: "web.compound", actions: [search, lookup(entry)],
+		});
+		const invalid = { ...entry, duration: "seven" };
+		assert.deepEqual(web.request({ search_query, weather: [invalid] }), {
+			kind: "web.compound", actions: [search, lookup(invalid)], additionalInputs: ["weather"],
+		});
+	}
+	for (const options of [{ duration: { ...duration, default: 0 } }, { future: { type: "boolean", default: true } }]) {
+		assert.deepEqual(weather(options).request({ weather: [place] }), {
+			kind: "web.compound", actions: [lookup(place)], additionalInputs: ["weather"],
+		});
+	}
+});
+
+test("an unused nullable date does not require interpreting a pattern on its string branch", () => {
+	const date = { type: "string", pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" };
+	const sports = { type: "array", items: { type: "object", required: ["fn", "league", "date_from"], properties: {
+		fn: { type: "string" }, league: { type: "string" }, date_from: { anyOf: [date, { type: "null" }] },
+	} } };
+	const web = compoundWeb({ sports });
+	const empty = { fn: "standings", league: "nba", date_from: null };
+	const supplied = { ...empty, date_from: "bad" };
+	const lookup = (suppliedArguments: JsonObject) => ({ kind: "lookup", section: "sports", suppliedArguments });
+	assert.deepEqual(web.request({ sports: [empty] }), { kind: "web.compound", actions: [lookup(empty)] });
+	assert.deepEqual(web.request({ sports: [supplied] }), {
+		kind: "web.compound", actions: [lookup(supplied)], additionalInputs: ["sports"],
+	});
+});
+
+test("a nullable modifier is not an identity and an empty crypto market is meaningful", () => {
+	const text = { type: "string" };
+	const finance = { type: "array", items: { type: "object", required: ["ticker", "type", "market"], properties: {
+		ticker: text, type: { ...text, enum: ["crypto", "equity"] }, market: { type: ["string", "null"] },
+	} } };
+	const web = compoundWeb({ finance });
+	const crypto = { ticker: "BTC", type: "crypto", market: "" };
+	const badMarket = { ticker: "ABC", type: "equity", market: 123 };
+	const lookup = (suppliedArguments: JsonObject) => ({ kind: "lookup", section: "finance", suppliedArguments });
+	assert.deepEqual(web.request({ finance: [crypto] }), { kind: "web.compound", actions: [lookup(crypto)] });
+	assert.deepEqual(web.request({ finance: [badMarket] }), {
+		kind: "web.compound", actions: [lookup(badMarket)], additionalInputs: ["finance"],
+	});
+	assert.deepEqual(web.request({ finance: [{ ...crypto, ticker: "  " }] }), {
+		kind: "web.compound", actions: [], additionalInputs: ["finance"],
+	});
+});
+
+test("a blank domain invalidates the filter, not the query or independent links", () => {
+	const web = compoundWeb();
+	for (const domains of ["", ["example.org", "  "]]) {
+		assert.deepEqual(web.request({ search_query: [{ q: "node", domains }], click: [
+			{ ref_id: "p", id: -1 }, { ref_id: "p", id: 1.5 }, { ref_id: "p", id: 0 },
+		] }), {
+			kind: "web.compound", actions: [{ kind: "search", query: "node" }, { kind: "click", reference: "p", linkId: 0 }],
+			additionalInputs: ["search_query", "click"],
+		});
+	}
+});
+
+test("domain uniqueness applies to a filter, not to the search or its siblings", () => {
+	const text = { type: "string" };
+	const filter = { type: "array", items: text, uniqueItems: true };
+	const items = { type: "object", required: ["q"], properties: { q: text, domains: { anyOf: [filter, { type: "null" }] } } };
+	const web = compoundWeb({ search_query: { type: "array", items } });
+	const domains = ["pi.org", "pi.org"];
+	const entry = { q: "pi", domains };
+	const search = { kind: "search", query: "pi" };
+	assert.deepEqual(compoundWeb().request({ search_query: [entry] }), { kind: "web.compound", actions: [{ ...search, domains }] });
+	assert.deepEqual(web.request({ search_query: [entry, { q: "pi", domains: ["pi.org"] }] }), {
+		kind: "web.compound", actions: [search, { ...search, domains: ["pi.org"] }], additionalInputs: ["search_query"],
+	});
+});
+
+test("section limits flag the supplied list without truncating valid or repeated actions", () => {
+	const items = { type: "object", properties: { q: { type: "string" } }, required: ["q"] };
+	const section = { type: "array", items, minItems: 1 };
+	const web = compoundWeb({ search_query: { anyOf: [section, { type: "null" }], maxItems: 1 } });
+	const one = { q: "equal" }, action = { kind: "search", query: "equal" };
+	assert.deepEqual(web.request({ search_query: null }), { kind: "web.compound", actions: [] });
+	assert.deepEqual(web.request({ search_query: one }), { kind: "web.compound", actions: [action] });
+	assert.deepEqual(web.request({ search_query: [] }), { kind: "web.compound", actions: [], additionalInputs: ["search_query"] });
+	assert.deepEqual(web.request({ search_query: JSON.stringify([one, one]) }), {
+		kind: "web.compound", actions: [action, action], additionalInputs: ["search_query"],
+	});
+});
+
+test("web formats apply only to their roles; an unsupported modifier does not hide its lookup", () => {
+	const text = { type: "string" };
+	const section = (properties: Schema) => ({ type: "array", items: { type: "object", properties } });
+	const web = compoundWeb({
+		open: section({ ref_id: { ...text, format: "uri" } }),
+		search_query: section({ q: text, domains: { type: "array", items: { ...text, format: "hostname" } } }),
+		weather: section({ location: text, start: { ...text, format: "date" } }),
+	});
+	const url = "https://example.org/path", query = { q: "node", domains: ["example.org"] };
+	const place = { location: "Seoul", start: "2024-02-29" };
+	const lookup = (suppliedArguments: JsonObject) => ({ kind: "lookup", section: "weather", suppliedArguments });
+	assert.deepEqual(web.request({ search_query: [query], open: [{ ref_id: url }], weather: [place] }), {
+		kind: "web.compound", actions: [{ kind: "search", query: "node", domains: query.domains },
+			{ kind: "open", reference: url }, lookup(place)],
+	});
+	const badDate = { ...place, start: "2023-02-29" };
+	assert.deepEqual(web.request({ search_query: [{ q: "node", domains: [url] }], open: [{ ref_id: "not a URI" }], weather: [badDate] }), {
+		kind: "web.compound", actions: [{ kind: "search", query: "node" }, lookup(badDate)],
+		additionalInputs: ["search_query", "open", "weather"],
+	});
+});
+
+test("a page reference satisfies its own alternative, including the format and literal constraints", () => {
+	const uri = { type: "string", format: "uri" };
+	const items = (ref_id: Schema) => ({ type: "object", properties: { ref_id } });
+	const open = (ref_id: Schema) => compoundWeb({ open: { type: "array", items: items(ref_id) } })
+		.request({ open: [{ ref_id: "https://example.org" }, { ref_id: "doc" }] });
+	const page = { kind: "open", reference: "https://example.org" }, doc = { kind: "open", reference: "doc" };
+	const text = { type: "string" };
+	assert.deepEqual(open({ anyOf: [uri, text] }), { kind: "web.compound", actions: [page, doc] });
+	assert.deepEqual(open({ anyOf: [uri, { ...text, const: "other" }] }),
+		{ kind: "web.compound", actions: [page], additionalInputs: ["open"] });
+	assert.deepEqual(open({ oneOf: [uri, text] }), { kind: "web.compound", actions: [doc], additionalInputs: ["open"] });
+});
+
+test("implicit web item options affect coverage only for the entries that use them", () => {
+	const request = (options: Schema, entries: JsonObject[]) => {
+		const items = { type: "object", required: ["q"], properties: { q: { type: "string" }, ...options } };
+		return compoundWeb({ search_query: { type: "array", items } }).request({ search_query: entries });
+	};
+	const entry = { q: "node" };
+	const search = { kind: "search", query: "node" };
+	const expected = { kind: "web.compound", actions: [search] };
+	const partial = { ...expected, additionalInputs: ["search_query"] };
+	assert.deepEqual(request({ future: { type: "boolean" } }, [entry]), expected);
+	assert.deepEqual(request({ future: { type: "boolean", default: true } }, [entry]), partial);
+	assert.deepEqual(request({ future: { $ref: "#/$defs/unavailable" } }, [entry]), partial);
+	const recency = { anyOf: [{ type: "number", maximum: 3, default: 5 }, { type: "null" }] };
+	assert.deepEqual(request({ recency }, [{ ...entry, recency: null }]), partial);
+	assert.deepEqual(request({ recency }, [{ ...entry, recency: 2 }]), { ...expected, actions: [{ ...search, recencyDays: 2 }] });
+
+	const domains = { type: "array", items: { type: "string" }, default: "example.org" };
+	assert.deepEqual(request({ domains }, [entry]), partial);
+	const filtered = { ...expected, actions: [{ ...search, domains: ["example.org"] }] };
+	assert.deepEqual(request({ domains: { type: "array" } }, [{ ...entry, domains: ["example.org"] }]), filtered);
+	assert.deepEqual(request({ domains }, [{ ...entry, domains: "example.org" }]), filtered);
+});
+
+test("web options check literal choices and implicit values without losing a search", () => {
+	const section = { type: "array", items: { type: "object", properties: { q: { type: "string" } } } };
+	const lengths = { anyOf: ["short", "medium", "long"].map(value => ({ type: "string", const: value })) };
+	const size = { type: ["string", "null"], enum: ["low", "medium", "high", null] };
+	const request = (args: JsonObject, length: Schema = lengths) => compileProjection(declaration({ type: "object", properties: {
+		search_query: section, open: section, click: section, find: section,
+		response_length: { anyOf: [length, { type: "null" }] },
+		settings: { type: "object", properties: { search_context_size: size } },
+	} })).request({ search_query: [{ q: "pi" }], ...args });
+	const expected = { kind: "web.compound", actions: [{ kind: "search", query: "pi" }] };
+	assert.deepEqual(request({ response_length: "short", settings: { search_context_size: null } }), expected);
+	assert.deepEqual(request({ response_length: null, settings: { search_context_size: "high" } }), expected);
+	assert.deepEqual(request({ response_length: "longer", settings: { search_context_size: "small" } }),
+		{ ...expected, additionalInputs: ["response_length", "settings"] });
+	const invalid = { ...lengths, default: "longer" };
+	assert.deepEqual(request({}, invalid), { ...expected, additionalInputs: ["response_length"] });
+	assert.deepEqual(request({ response_length: "medium" }, invalid), expected);
+});
+
+test("strict settings distinguish an unchanged default from a supplied object missing a required option", () => {
+	const size = { anyOf: [{ type: "string", enum: ["low", "high"] }, { type: "null" }] };
+	const settings = { type: "object", properties: { search_context_size: size }, required: ["search_context_size"], default: {} };
+	const web = (field: Schema) => compoundWeb({ settings: { anyOf: [field, { type: "null" }] } });
+	const projection = web(settings);
+	const args = { search_query: [{ q: "pi" }] };
+	const expected = { kind: "web.compound", actions: [{ kind: "search", query: "pi" }] };
+	const partial = { ...expected, additionalInputs: ["settings"] };
+	assert.deepEqual(projection.request({ ...args, settings: null }), expected);
+	assert.deepEqual(projection.request({ ...args, settings: {} }), partial);
+	assert.deepEqual(projection.request({ ...args, settings: { search_context_size: null } }), expected);
+	assert.deepEqual(web({ ...settings, default: { search_context_size: "unknown" } }).request(args), partial);
+	assert.deepEqual(web({ ...settings, properties: { search_context_size: { type: "string" } } }).request(args), partial);
+});
+
+test("only recognized inactive web fields can be omitted from the operation summary", () => {
+	const search = { type: ["array", "null"], items: { type: "object", required: ["q", "recency", "domains"], properties: {
+		q: { type: "string" }, recency: { type: ["number", "null"] }, domains: { type: ["array", "null"], items: { type: "string" } },
+	} } };
+	const open = { type: "array", items: { type: "object", properties: { ref_id: { type: "string" }, lineno: { type: ["integer", "null"] } } } };
+	const web = compileProjection(declaration({ type: "object", properties: {
+		search_query: search, image_query: { ...search, default: [] }, open, click: open, find: open,
+		displaySummary: { type: ["string", "null"], description: "[pi-transcript-ui intent]", default: null },
+		response_length: { anyOf: [{ type: "string" }, { type: "null" }] },
+		settings: { anyOf: [{ type: "null" }, { type: "object", properties: {
+			search_context_size: { type: ["string", "null"] },
+		} }] },
+	} }));
+	const args = { search_query: [{ q: "node", recency: null, domains: null }], open: [{ ref_id: "doc", lineno: null }] };
+	const expected = { kind: "web.compound", actions: [{ kind: "search", query: "node" }, { kind: "open", reference: "doc" }] };
+	assert.deepEqual(web.request(args), expected);
+	assert.deepEqual(web.request({ ...args, image_query: null, response_length: null, settings: { search_context_size: null } }), expected);
+	assert.deepEqual(web.request({ ...args, future: null }), { ...expected, additionalInputs: ["future"] });
+	assert.deepEqual(web.request({ search_query: [{ q: "node", recency: null, domains: ["example.org"] }] }),
+		{ kind: "web.compound", actions: [{ kind: "search", query: "node", domains: ["example.org"] }] });
 });
 
 test("search text decoding retains ambiguous material and coalesces equal overlapping context", () => {
@@ -960,7 +1660,7 @@ test("only a matching freeform grammar accepts raw source text", () => {
 			syntax: "lark",
 			definition: "start: options_source | plain_source\noptions_source: OPTIONS_LINE NEWLINE SOURCE\nplain_source: SOURCE\nOPTIONS_LINE: /\\/\\/ @options/",
 		} },
-	});
+	}, "codemode");
 	assert.deepEqual(freeform.request("print(1)"), { kind: "program.javascript", source: "print(1)" });
 	assert.deepEqual(freeform.request({ code: "print(1)" }), { kind: "uninterpreted" });
 	const unknownLanguage = compileProjection({ description: "Source program.", input: { kind: "freeform", grammar: {

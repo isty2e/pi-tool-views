@@ -9,6 +9,8 @@ import { buildDiffPresentation } from "../../src/diff/index.ts";
 import { renderToolDiff } from "../../src/display/diff.ts";
 import { DiffSyntaxPool } from "../../src/display/diff-syntax.ts";
 import { ToolViewRow } from "../../src/display/row.ts";
+import { sourceLines } from "../../src/display/text.ts";
+import { compileProjection } from "../../src/projection/index.ts";
 import type { RenderContext, RowServices } from "../../src/display/row.ts";
 import type { Json, RequestView } from "../../src/presentation.ts";
 import { defaults } from "../../src/settings/model.ts";
@@ -107,6 +109,29 @@ test("changing diff context frees space for the replacement streams before resiz
     f.row.callComponent.render(72);
     assert.equal(paints, filled);
   } finally { f.row.retire(); }
+});
+
+test("the card and inspector use Bash colors only for compatible explicit or default interpreters", () => {
+  const command = 'echo "$HOME"';
+  const bash = { default: "/bin/bash" }, fish = { default: "/bin/fish" };
+  for (const [facets, shell, bashSyntax] of [
+    [fish, null, false], [bash, null, true], [bash, "/bin/fish", false],
+    [fish, "/bin/bash", true], [fish, "/bin/zsh", true],
+    [{ const: "/bin/fish" }, null, false], [{ enum: ["pwsh", "fish"] }, null, false],
+    [{ enum: ["/bin/bash", "/bin/zsh"] }, null, true],
+  ] as const) {
+    const launch = compileProjection({ description: "", input: { kind: "json", schema: { type: "object", required: ["cmd"],
+      properties: { cmd: { type: "string" }, shell: { anyOf: [{ type: "string", ...facets }, { type: "null" }] } },
+    } } }, "exec_command");
+    const args = { cmd: command, shell };
+    const { row } = fixture(() => launch.request(args), args);
+    try {
+      const expected = sourceLines({ text: command, firstLine1: 1, ...(bashSyntax ? { language: "bash" } : {}) },
+        undefined, 80, defaults.lineNumbers, theme);
+      assert.deepEqual(row.inspectionLines("source", 80), expected);
+      assert.deepEqual(getToolViewParts(row.callComponent)!.source.render(80).slice(-expected.length), expected);
+    } finally { row.retire(); }
+  }
 });
 
 test("owned-source variants refresh value/layout while timing and source controls remain live", () => {

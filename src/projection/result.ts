@@ -36,7 +36,7 @@ function originalContent(indexes?: readonly number[]): ResultPart {
 	return { kind: "original-content", indexes: tuple };
 }
 
-function resultView(parts: readonly ResultPart[], extra: Pick<ResultView, "process" | "reportedFailure" | "contentCapture" | "targetCoverage" | "sourceSelection" | "completeEditReceipt"> = {}): ResultView {
+function resultView(parts: readonly ResultPart[], extra: Pick<ResultView, "process" | "outputReceipt" | "termination" | "reportedFailure" | "contentCapture" | "targetCoverage" | "sourceSelection" | "completeEditReceipt"> = {}): ResultView {
 	const nonempty = parts.length === 0 ? [originalContent()] : parts;
 	return { parts: nonempty as readonly [ResultPart, ...ResultPart[]], ...extra };
 }
@@ -217,7 +217,7 @@ function captureFacts(
 	content: readonly SuppliedContent[],
 	details: JsonObject | undefined,
 ): ContentCaptureObservation | undefined {
-	if (!["shell", "search", "search-text", "source"].includes(family) || !hasAnyContent(content)) return undefined;
+	if (!["shell", "session", "search", "search-text", "source"].includes(family) || !hasAnyContent(content)) return undefined;
 	if (details) {
 		const candidate = details;
 		const truncation = object(candidate.truncation);
@@ -255,10 +255,15 @@ function hasFailureMessage(candidate: JsonObject): boolean {
 }
 
 function reportedFailure(family: ResultFamily, objects: readonly JsonObject[]): true | undefined {
-	if (family === "shell" && objects.some(hasFailureMessage)) return true;
+	if ((family === "shell" || family === "session") && objects.some(hasFailureMessage)) return true;
 	if ((family === "web" || family === "web-fetch") && objects.some(candidate => candidate.error === true
 		|| (typeof candidate.error === "string" && candidate.error.trim().length > 0))) return true;
 	return undefined;
+}
+
+function reportsRunning(candidate: JsonObject): boolean {
+	const state = stringAt(candidate, "status") ?? stringAt(candidate, "state");
+	return state === "running" || state === "active" || candidate.running === true;
 }
 
 function processObservation(objects: readonly JsonObject[]): ProcessObservation | undefined {
@@ -281,7 +286,7 @@ function processObservation(objects: readonly JsonObject[]): ProcessObservation 
 			&& typeof candidate.wallTimeSeconds === "number" && Number.isFinite(candidate.wallTimeSeconds) && candidate.wallTimeSeconds >= 0;
 		const activeSession = sessionId !== undefined && (typeof candidate.output === "string" || outputChunk)
 			&& state === undefined && running !== false && exitUnreported && !reportsExit && !failure;
-		if (state === "running" || state === "active" || running === true || activeSession) {
+		if (reportsRunning(candidate) || activeSession) {
 			if (reportsExit || (sessionId !== undefined && !Number.isFinite(sessionId))) return undefined;
 			observations.push({ state: "active", ...(sessionId === undefined ? {} : { sessionId }) });
 		} else if (reportsExit) {
@@ -315,6 +320,27 @@ function processObservation(objects: readonly JsonObject[]): ProcessObservation 
 			...(exitCode?.state === "exited" && exitCode.exitCode !== undefined ? { exitCode: exitCode.exitCode } : {}),
 			...(signal?.state === "exited" && signal.signal !== undefined ? { signal: signal.signal } : {}),
 	};
+}
+
+function matchesSession(objects: readonly JsonObject[], request: RequestView | undefined): boolean {
+	if (request?.kind !== "session.poll" && request?.kind !== "session.send" && request?.kind !== "session.terminate") return false;
+	return objects.every(candidate => [candidate.session_id, candidate.sessionId].every(id =>
+		id === undefined || id === null || id === request.sessionId));
+}
+
+function pollReceipt(objects: readonly JsonObject[]): ResultView["outputReceipt"] {
+	const outputs = objects.map(candidate => candidate.output).filter(value => value !== undefined);
+	const first = outputs[0];
+	if (typeof first !== "string" || !outputs.every(output => output === first)) return undefined;
+	return first.length ? "received" : "empty";
+}
+
+function terminationReceipt(objects: readonly JsonObject[], process: ProcessObservation | undefined): ResultView["termination"] {
+	const receipts = objects.map(candidate => candidate.termination).filter(value => value !== undefined);
+	const first = receipts[0];
+	if (first !== "requested" && first !== "already-exited") return undefined;
+	if (first === "already-exited" && (process?.state === "active" || objects.some(reportsRunning))) return undefined;
+	return receipts.every(value => value === first) ? first : undefined;
 }
 
 function processDetails(result: SuppliedToolResult): readonly JsonObject[] {
@@ -598,7 +624,6 @@ function makeResult(
 	const candidates = processDetails(result);
 	const parts: ResultPart[] = [];
 	const consumed = new Set<number>();
-	let process: ProcessObservation | undefined;
 	const sourceSelection = family === "source" ? reportedSourceSelection(result, request) : undefined;
 	if (family === "web" && queryField !== undefined) {
 		const queries = queryResults(result, queryField);
@@ -675,13 +700,16 @@ function makeResult(
 		if (notice) parts.push(notice);
 	}
 
-	if (family === "shell") {
-		process = processObservation(candidates);
-	}
-
 	const capture = captureFacts(family, result.content, object(result.details));
 	const targetCoverage = targetCoverageObservation(family, candidates, request);
 	const failure = reportedFailure(family, candidates);
+
+	const session = family === "session" && matchesSession(candidates, request);
+	const process = family === "shell" || session ? processObservation(candidates) : undefined;
+	const canReportReceipt = session && !result.isError && !failure;
+	const outputReceipt = canReportReceipt && request?.kind === "session.poll" ? pollReceipt(candidates) : undefined;
+	const termination = canReportReceipt && request?.kind === "session.terminate" ? terminationReceipt(candidates, process) : undefined;
+
 	const remaining = result.content.flatMap((_item, index) => consumed.has(index) ? [] : [index]);
 	let completeEditReceipt: true | undefined;
 	if (remaining.length > 0 || !hasAnyContent(result.content)) {
@@ -715,6 +743,8 @@ function makeResult(
 	if (parts.length === 0) parts.push(originalContent());
 	return resultView(parts, {
 		...(process === undefined ? {} : { process }),
+		...(termination === undefined ? {} : { termination }),
+		...(outputReceipt ? { outputReceipt } : {}),
 		...(capture === undefined ? {} : { contentCapture: capture }),
 		...(targetCoverage === undefined ? {} : { targetCoverage }),
 		...(failure === undefined ? {} : { reportedFailure: failure }),

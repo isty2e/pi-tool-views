@@ -44,6 +44,10 @@ export interface ChildSource {
   readonly recordedDurationMs?: number;
 }
 
+export interface StoredResult extends SuppliedToolResult {
+  readonly recorded?: { readonly calls: readonly ChildSource[]; readonly complete: boolean };
+}
+
 export interface RawResult {
   readonly entryId: string;
   readonly assistantId: string | undefined;
@@ -370,12 +374,16 @@ export class SourceIndex {
     } catch { return undefined; }
   }
 
-  readonly readResult = (source: CallSource): SuppliedToolResult | undefined => {
+  readonly readResult = (source: CallSource): StoredResult | undefined => {
     const id = source.resultEntryId;
     if (id === undefined || this.calls.get(source.key) !== source) return undefined;
     const message = this.results.get(id)?.message.deref();
     if (message?.toolCallId !== source.call.id || message.toolName !== source.call.name) return undefined;
-    return suppliedResult(message, message.isError, message.durationMs);
+    const result = suppliedResult(message, message.isError, message.durationMs);
+    if (!message.nestedCalls || this.writeHints) return result;
+    const calls = [...this.knownChildren(source.key)];
+    const complete = message.nestedCalls.complete === true && calls.length === message.nestedCalls.calls?.length;
+    return { ...result, recorded: { calls, complete } };
   };
 
   associate(row: RowIdentity): CallSource | undefined {

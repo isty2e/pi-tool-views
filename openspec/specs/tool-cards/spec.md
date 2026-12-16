@@ -362,3 +362,186 @@ include a result excerpt.
 
 - **WHEN** a listed card updates or loses access to its contents
 - **THEN** the next redraw uses its current summary or marks it inactive without showing its previous contents
+
+### Requirement: Preserve unambiguous roles across optional additions
+
+Tool Views SHALL select views from the declaration, request and result. A tool name MAY disambiguate compatible inputs but MUST NOT suffice alone or override conflicts. Extension identity and prose MUST NOT determine shell or code cell actions or encoding. Unused optional fields SHALL preserve session, compound web and patch views unless they compete for a role or a default could change the action. Field names alone MUST NOT resolve conflicting payloads.
+
+#### Scenario: An optional annotation accompanies a patch declaration
+
+- **WHEN** the unique required patch string remains the only payload and an unused annotation is declared
+- **THEN** the patch remains visible as a requested change
+
+#### Scenario: Pi omits optional nulls
+
+- **WHEN** a saved session, compound web, patch or program request contains optional nulls that Pi removes before execution
+- **THEN** the card interprets the effective request and keeps the supplied arguments for inspection
+
+#### Scenario: Input role and encoding are independent
+
+- **WHEN** descriptions change but the declared text and Base64 channels and supplied values are unchanged
+- **THEN** the same channel is selected and its literal input is preserved
+
+#### Scenario: An unresolved alternative could also carry input
+
+- **WHEN** a competing input or session identifier is possible through an unresolved option branch
+- **THEN** the session remains neutral, while an unrelated unused option alone does not prevent an action
+
+#### Scenario: An omitted option refers to another declaration
+
+- **WHEN** a reference or conditional rule can hide a non-neutral default for that option
+- **THEN** the card withholds the action that depends on the omission, but preserves independent web operations
+- **AND** a shared reference to a known default-free declaration does not by itself prevent an action
+
+#### Scenario: Equivalent control declarations
+
+- **WHEN** an optional session or continuation control is wrapped with a nullable alternative and supplied as null, with only neutral defaults
+- **THEN** the action is the same as for an omitted optional control, without inventing an explicit value
+
+#### Scenario: An absolute poll deadline has a format annotation
+
+- **WHEN** the declared deadline string has a date-time annotation
+- **THEN** omitting it leaves the action unchanged and supplying it requires a valid UTC deadline for a poll
+
+#### Scenario: A launch has time controls
+
+- **WHEN** a shell launch supplies a timeout or attachment wait
+- **THEN** the request projection keeps them separate, converts only known units and declines to identify a launch with an invalid duration or an ambiguous declared timeout
+
+#### Scenario: A control could change the action
+
+- **WHEN** a control violates its declared constraints, a required field is missing, or an inactive option could implicitly select a different action
+- **THEN** the card does not attribute an action or a delivery receipt to that request
+
+#### Scenario: Command and interpreter evidence differ
+
+- **WHEN** a tool accepts a command and a timeout but neither its name nor its other fields establish shell execution
+- **THEN** the card does not present a shell launch
+
+#### Scenario: The interpreter is uncertain
+
+- **WHEN** a recognized launch omits its interpreter and a default selects another syntax or the declared choices exclude Bash-compatible shells
+- **THEN** the command remains visible without assuming Bash syntax
+
+### Requirement: Distinguish session actions from process outcomes
+
+For an attributed shell session, Tool Views SHALL distinguish checking output, sending input and requesting termination from complete, unambiguous arguments. It SHALL keep the session neutral for incomplete, conflicting or unsupported requests. It MUST NOT infer that a process stopped from a request or display a failed request as successful.
+
+#### Scenario: An optional stop switch is inactive
+
+- **WHEN** a complete request omits the switch or sets it to false
+- **THEN** absent or empty text means checking output, while nonempty text including whitespace means sending input
+
+#### Scenario: A stop request races with process exit
+
+- **WHEN** the request specifies only the session and the active stop switch, and the final result reports an earlier exit
+- **THEN** the card distinguishes that outcome from a newly requested stop
+
+#### Scenario: Additional input makes the action uncertain
+
+- **WHEN** a stop request also supplies an empty input or a wait, or a session request supplies an unknown option
+- **THEN** the card identifies the session without claiming a specific action
+
+#### Scenario: Inactive options on an explicit stop
+
+- **WHEN** only known nullable options accompany an explicit stop as null, regardless of wording about accepted combinations
+- **THEN** the card identifies the stop request without assuming the tool accepted it
+
+### Requirement: Preserve individual web requests
+
+Tool Views SHALL show each recognized operation in a compound web call, including a single operation and repeated targets. It SHALL flag unrecognized or incomplete input separately without claiming an exact operation count or attributing ambiguous results to individual operations. Empty sections and known presentation options MUST NOT create actions.
+
+#### Scenario: Search and image search share a query
+
+- **WHEN** a request supplies the same query for text and image search
+- **THEN** both operations are visible and the query alone does not assign a result to either one
+
+#### Scenario: A request is only partly understood
+
+- **WHEN** a supported operation accompanies an unknown section or an incomplete sibling
+- **THEN** the card keeps the supported operation and indicates the other input while retaining the result for the call
+
+#### Scenario: A web option has a restricted set of values
+
+- **WHEN** a search accompanies an option outside its declared choices or an unresolved implicit option
+- **THEN** the search remains visible and the option is marked as additional input
+- **AND** equivalent choices in a nullable wrapper retain their meaning
+
+#### Scenario: A strict wrapper retains an empty settings default
+
+- **WHEN** a web declaration adds a required nullable setting to an otherwise empty default object
+- **THEN** the default can remain inactive without supplying the setting
+- **AND** an explicitly supplied object missing that required key is still incomplete
+
+### Requirement: Output delivery on continuation cards
+
+Action titles SHALL distinguish received output from confirmed empty output for completed shell output checks and code cell continuations. Status information alone MUST NOT count as output. The card SHALL preserve failures, input and stop actions and MUST NOT assume missing evidence means empty output.
+
+#### Scenario: Process still active
+
+- **WHEN** an output check returns text and the process remains active
+- **THEN** the title reports receipt of output and preserves the running state
+
+#### Scenario: A cell yields again
+
+- **WHEN** a successful wait returns only a status prefix
+- **THEN** the card reports no new output and retains the producer's message
+
+### Requirement: Activity in a code cell result
+
+A standalone code cell result SHALL show the nested activity recorded for that invocation, including individual operations of recognized compound web requests. It SHALL preserve the cell's output once, without creating child cards or treating a cumulative trace as a fresh invocation.
+
+#### Scenario: Earlier activity survives in the trace
+
+- **WHEN** a wait records a new web call but its traces include earlier calls as well
+- **THEN** the result shows the new call and its operations without repeating earlier activity
+
+#### Scenario: Traces without a current record
+
+- **WHEN** a result has traces but no nested calls recorded for that invocation
+- **THEN** the card retains the output without inventing activity
+
+#### Scenario: Equivalent declarations under different names
+
+- **WHEN** the structural evidence identifies a program or continuation independently of its name and only the name changes
+- **THEN** activity and output interpretation are unchanged, including for programs and continuations with recorded calls but no trace protocol
+
+#### Scenario: A file operation also identifies a cell
+
+- **WHEN** a file read or patch includes a cell identifier without other evidence of a continuation
+- **THEN** the identifier alone does not suppress the file operation
+
+#### Scenario: A TypeScript program has nullable options
+
+- **WHEN** the declaration permits null in place of the string bindings or output format
+- **THEN** a null option has the same presentation as an omitted option and supplied string bindings remain literal
+
+#### Scenario: An unrelated tool reuses a program name
+
+- **WHEN** the declaration is incompatible with program execution despite a familiar name
+- **THEN** its details remain available even if they resemble a running cell update
+
+#### Scenario: Progress is not output
+
+- **WHEN** a running program reports call previews or running traces alongside other details
+- **THEN** the card keeps the other details without listing progress as output or inventing child activity
+
+#### Scenario: The runner does not report a cell identifier
+
+- **WHEN** a declared continuation has recorded children but no result identifier
+- **THEN** the card shows the recorded activity without inferring a delivery receipt; a conflicting identifier prevents attribution
+
+#### Scenario: The continuation target is known but its action is uncertain
+
+- **WHEN** a declared continuation has a target outside the declared constraints, conflicting controls, missing required values, an unknown active option or a possible implicit stop
+- **THEN** the card keeps the original result and independently recorded activity without inferring a stop or delivery receipt
+
+#### Scenario: Historical continuation without a declaration
+
+- **WHEN** a saved continuation has a matching marked delivery, compatible legacy controls and an optional text or null display summary
+- **THEN** the display summary does not suppress the receipt and cannot override conflicting controls or identity
+
+#### Scenario: A program delivery reports contradictory cell identifiers
+
+- **WHEN** a program reports conflicting cell identifiers during progress or completion
+- **THEN** the card keeps the ordinary result and error display without attributing progress, activity or a delivery receipt to that cell

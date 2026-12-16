@@ -136,7 +136,7 @@ test("a rebuild during a run reopens a route that agent_start would have cleared
   }
 });
 
-function unstarted(manager: SessionManager) {
+function unstarted(manager: SessionManager, name = "read") {
   const handlers = new Map<string, (event: unknown, context: ExtensionContext) => unknown>();
   let resolver: ToolRendererResolver | undefined;
   const api = {
@@ -150,7 +150,7 @@ function unstarted(manager: SessionManager) {
   runtime.install();
   const ctx = { cwd: "/fixture", sessionManager: manager } as unknown as ExtensionContext;
   const emit = <T extends { type: string }>(event: T) => handlers.get(event.type)?.(event, ctx);
-  const delegate = resolver!("read", () => undefined)!;
+  const delegate = resolver!(name, () => undefined)!;
   return { manager, emit, delegate, dispose: () => runtime.dispose() };
 }
 
@@ -159,6 +159,145 @@ function standalone(previous?: SessionManager) {
   host.emit({ type: "session_start", reason: previous ? "reload" : "startup" });
   return host;
 }
+
+const program = { description: "Run JavaScript that calls tools.", parameters: { type: "object", required: ["code"],
+  properties: { code: { type: "string", contentMediaType: "text/javascript" } } } };
+const continuation = { description: "Resume a yielded code cell", parameters: { type: "object", required: ["cell_id"],
+  properties: { cell_id: { type: "string" }, terminate: { type: "boolean" } } } };
+const parcel = { description: "Run JavaScript that calls tools.", parameters: { type: "object", required: ["code"],
+  properties: { code: { type: "string", enum: ["parcel"] } } } };
+
+test("saved activity follows the declared program and recorded calls, not names alone or trace previews", () => {
+  const marked = { codeMode: true, cellId: "cell", status: "result", statusPrefix: false };
+  const strict = { ...continuation, parameters: { type: "object", required: ["cell_id", "terminate"],
+    properties: { cell_id: { type: "string" }, terminate: { type: ["boolean", "null"] } } } };
+  const optional = { ...program, parameters: { ...program.parameters,
+    properties: { ...program.parameters.properties, cell_id: { type: "string" } } } };
+  const resume = { cell_id: "cell", terminate: null };
+  const run = { code: "example()" };
+  const plain = { calls: [{ name: "unrecorded", status: "ok" }] };
+  for (const [name, declaration, args, details, expected] of [
+    ["run_cell", program, run, marked, "receipt"], ["resume_cell", continuation, resume, marked, "receipt"],
+    ["continue_script", strict, resume, marked, "receipt"], ["compute", program, run, plain, "activity"],
+    ["compute", optional, { ...run, cell_id: null }, plain, "activity"],
+    ["resume_cell", continuation, resume, plain, "activity"],
+    ["again", continuation, { cell_id: "cell", future: false }, marked, "activity"],
+    ["again", continuation, { cell_id: "cell", terminate: true, future: true }, marked, "activity"],
+    ["again", { ...continuation, description: "Look up a parcel." }, resume, plain, "activity"],
+    ["again", continuation, resume, { codeMode: true, status: "result", statusPrefix: false }, "activity"],
+    ["again", continuation, resume, { cellId: "another" }, "ordinary"],
+    ["again", continuation, resume, { ...marked, cell_id: "another" }, "ordinary"],
+    ["wait", { ...continuation, parameters: { type: "object", required: ["cell_id"],
+      properties: { cell_id: { type: "integer" } } } }, resume, marked, "ordinary"],
+    ["exec", parcel, run, marked, "ordinary"],
+  ] as const) {
+    const { manager, emit, delegate, dispose } = unstarted(SessionManager.inMemory("/fixture"), name);
+    try {
+      manager.appendMessage({ role: "system", content: "", timestamp: 0, toolsAdded: [{ name, ...declaration },
+        { name: "channel", description: "Shell", parameters: { type: "object", required: ["session_id"],
+          properties: { session_id: { type: "number" }, chars: { type: "string" } } } }] });
+
+      manager.appendMessage(assistant({ type: "toolCall", id: "parent", name, arguments: args }));
+      manager.appendMessage({ role: "toolResult", toolCallId: "parent", toolName: name, ...result("BODY"), details,
+        nestedCalls: { complete: true, calls: [{ id: "child", name: "channel", status: "ok", arguments: { session_id: 42 } }] },
+        isError: false, timestamp: 1 });
+      emit({ type: "session_start", reason: "resume" });
+      const ui = interactive(manager, delegate);
+      ui.restore();
+      const card = ui.paint().join(" ");
+      assert.equal(card.match(/BODY/g)?.length, 1);
+      assert.doesNotMatch(card, /unrecorded|Requested stop/);
+      if (expected === "ordinary") assert.doesNotMatch(card, /session 42/);
+      else assert.match(card, /Checked output.*session 42/);
+      assert.equal(/Received output/.test(card), expected === "receipt", declaration.description);
+    } finally { dispose(); }
+  }
+});
+
+test("expanded Pi cards keep running cell traces out of output without hiding other deliveries", async t => {
+  const details = { cellId: "cell", status: "running", traces: [
+    { id: "a", name: "web_run", status: "done", nativeCallIds: ["first"] },
+    { id: "b", name: "web_run", status: "running", nativeCallIds: [] },
+  ] };
+  for (const [name, declaration] of [["run_cell", program], ["resume_cell", continuation], ["exec", parcel]] as const) {
+    const { manager, emit, delegate, dispose } = unstarted(SessionManager.inMemory("/fixture"), name);
+    t.after(dispose);
+    manager.appendMessage({ role: "system", content: "", timestamp: 0, toolsAdded: [{ name, ...declaration }] });
+    emit({ type: "session_start", reason: "startup" });
+    const ui = interactive(manager, delegate);
+    const send = async <T extends { type: string }>(event: T) => { emit(event); await ui.dispatch(event); };
+    const args = declaration === continuation ? { cell_id: "cell" } : { code: "example()" };
+    const message = assistant({ type: "toolCall", id: "parent", name, arguments: args });
+    emit({ type: "agent_start" });
+    emit({ type: "message_start", message });
+    await send({ type: "message_update", message });
+    await send({ type: "message_end", message });
+    manager.appendMessage(message);
+
+    const edge = { toolCallId: "parent", toolName: name, args };
+    await send({ ...edge, type: "tool_execution_start" });
+    await send({ ...edge, type: "tool_execution_update", partialResult: { content: [], details } });
+    const progress = ui.paint().join(" ");
+    assert.ok(progress.trim(), "the parent card remains visible");
+    if (declaration === parcel) assert.match(progress, /traces/);
+    else assert.doesNotMatch(progress, /cellId|traces|nativeCallIds/);
+
+    await send({ ...edge, type: "tool_execution_update", partialResult: { content: [], details: { progress: "NOTICE", ...details } } });
+    assert.match(ui.paint().join(" "), /NOTICE/);
+    if (declaration !== parcel) assert.doesNotMatch(ui.paint().join(" "), /traces|nativeCallIds/);
+
+    const preview = { id: "child", name: "channel", args: "PREVIEW", status: "running" };
+    for (const calls of [[], [preview], [{ ...preview, status: "ok", durationMs: 4 }, preview]]) {
+      await send({ ...edge, type: "tool_execution_update", partialResult: { content: [], details: { calls } } });
+      const card = ui.paint().join(" ");
+      if (declaration === parcel) assert.match(card, /"calls"/);
+      else assert.doesNotMatch(card, /"calls"|PREVIEW/);
+    }
+    await send({ ...edge, type: "tool_execution_update", partialResult: {
+      content: [], details: { calls: [preview], progress: "LIVE_NOTICE" },
+    } });
+    const mixed = ui.paint().join(" ");
+    assert.match(mixed, /LIVE_NOTICE/);
+    if (declaration !== parcel) assert.doesNotMatch(mixed, /PREVIEW/);
+    await send({ ...edge, type: "tool_execution_update", partialResult: {
+      content: [], details: { calls: [{ ...preview, args: { value: "BUSINESS_DATA" } }] },
+    } });
+    assert.match(ui.paint().join(" "), /BUSINESS_DATA/);
+    await send({ ...edge, type: "tool_execution_update", partialResult: { ...result("LIVE_TEXT"), details } });
+    assert.match(ui.paint().join(" "), /LIVE_TEXT/);
+    const failed = declaration === continuation;
+    const final = declaration === parcel ? result("FINAL_OUTPUT")
+      : { content: [], details: { calls: [preview], ...(failed ? { error: "FINAL_ERROR" } : {}) } };
+    await send({ ...edge, type: "tool_execution_end", result: final, isError: failed });
+    const completed = ui.paint().join(" ");
+    assert.match(completed, declaration === parcel ? /FINAL_OUTPUT/ : /PREVIEW/);
+    if (failed) assert.match(completed, /FINAL_ERROR/);
+  }
+});
+
+test("saved session cards keep the original reply but need complete arguments for process state", t => {
+  const name = "write_stdin";
+  for (const stopReason of ["toolUse", "length"] as const) {
+    const { manager, delegate, emit, dispose } = unstarted(SessionManager.inMemory("/fixture"), name);
+    t.after(dispose);
+    manager.appendMessage({ role: "system", content: "", timestamp: 0, toolsAdded: [{ name, description: "Shell",
+      parameters: { type: "object", required: ["session_id"], properties: { session_id: { type: "number" }, chars: { type: "string" } } } }] });
+    const call: ToolCall = { type: "toolCall", id: "s", name, arguments: { session_id: 73 } };
+    manager.appendMessage({ ...assistant(call), stopReason });
+    manager.appendMessage({ role: "toolResult", toolCallId: call.id, toolName: name, ...result("RAW_REPLY"),
+      details: { session_id: 73, output: "data", running: true }, isError: false, timestamp: 2 });
+    emit({ type: "session_start", reason: "resume" });
+    const ui = interactive(manager, delegate);
+    ui.restore();
+    const card = ui.paint().join(" ");
+    assert.match(card, /RAW_REPLY/);
+    if (stopReason === "toolUse") assert.match(card, /Received output.*still running/);
+    else {
+      assert.match(card, /Shell session/);
+      assert.doesNotMatch(card, /still running|Received output/);
+    }
+  }
+});
 
 test("Pi can rebuild and paint a saved result before session_start on resume and reload", t => {
   for (const reason of ["resume", "reload"]) {

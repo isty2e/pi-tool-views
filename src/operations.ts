@@ -6,6 +6,7 @@ import type { ComparisonOptions } from "./diff/compare.ts";
 export type OperationView =
   | { readonly kind: "edit"; readonly activity: ReportedChange["activity"]; readonly path?: string; readonly moveTo?: string; readonly diff: DiffPresentation }
   | { readonly kind: "web"; readonly action: WebAction; readonly observation?: QueryObservation }
+  | { readonly kind: "additional-input"; readonly field: string }
   | { readonly kind: "fetch"; readonly url: string };
 
 export interface OperationPresentation {
@@ -26,8 +27,12 @@ function requestedEdits(request: RequestView, plan: DiffPresentation, options: C
   });
 }
 
-function requestedWeb(request: RequestView): OperationView[] {
-  if (request.kind === "web.compound") return request.actions.map(action => ({ kind: "web", action }));
+export function requestedWeb(request: RequestView): OperationView[] {
+  if (request.kind === "web.compound") {
+    const items: OperationView[] = request.actions.map(action => ({ kind: "web", action }));
+    for (const field of request.additionalInputs ?? []) items.push({ kind: "additional-input", field });
+    return items;
+  }
   if (request.kind === "web.search" && request.input.kind === "multiple") {
     return request.input.queries.map(query => ({ kind: "web", action: { kind: "search", query } }));
   }
@@ -49,6 +54,7 @@ function counts(values: readonly (string | undefined)[]): ReadonlyMap<string, nu
 export function buildOperationPresentation(request: RequestView, plan: DiffPresentation, options: ComparisonOptions = {}, resultComplete = true): OperationPresentation {
   const items = request.kind === "change.patch" || request.kind === "change.replacements"
     ? requestedEdits(request, plan, options) : requestedWeb(request);
+  if (request.kind === "web.compound" && (request.additionalInputs?.length || items.length < 2)) return { items, remainder: plan };
   if (items.length < 2) return { items: [], remainder: plan };
 
   if (resultComplete && plan.reportedCoversRequest) return {
