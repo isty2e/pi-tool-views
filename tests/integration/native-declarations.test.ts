@@ -16,7 +16,7 @@ test("actual Pi declarations retain native core behavior without executing a too
     [createLsToolDefinition("/fixture"), { path: "." }, "search.list"],
   ] as const;
   for (const [tool, args, kind] of cases) {
-    const projection = compileProjection(effectiveDeclaration(tool));
+    const projection = compileProjection(effectiveDeclaration(tool), tool.name);
     assert.equal(projection.request(args).kind, kind);
   }
 });
@@ -39,7 +39,7 @@ test("file lists never become source match rows; process reports do not infer ex
   const files = compileProjection(effectiveDeclaration(createFindToolDefinition("/fixture")));
   const content = [{ kind: "text" as const, text: "file:123:could-be-a-file-name" }];
   assert.deepEqual(files.result({ content, isError: false }).parts, [{ kind: "original-content" }]);
-  const shell = compileProjection(effectiveDeclaration(createBashToolDefinition("/fixture")));
+  const shell = compileProjection(effectiveDeclaration(createBashToolDefinition("/fixture")), "bash");
   assert.equal(shell.result({ content: [], details: { running: false }, isError: false }).process, undefined);
   assert.equal(shell.result({ content: [], details: { running: true, exit_code: 0 }, isError: false }).process, undefined);
   assert.deepEqual(shell.result({ content: [], details: { output: "running", session_id: 7, exit_code: null }, isError: false }).process,

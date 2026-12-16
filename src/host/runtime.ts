@@ -590,7 +590,7 @@ export class ToolViewsRuntime {
 
   private executionPreparation(binding: CaptureBinding, input: unknown): PreparedRequest {
     return binding.kind === "direct" ? this.preparations.execution(binding.source, input)
-      : this.preparations.prepare(binding.source.declaration, input);
+      : this.preparations.prepare(binding.source.declaration, input, binding.source.name);
   }
 
   private scheduleObservations(): void {
@@ -618,7 +618,7 @@ export class ToolViewsRuntime {
       const prepared = "call" in source
         ? this.preparations.capture(source, this.source.branch.readResult).prepare()
         : this.preparations.prepare(source.declaration,
-          source.omittedBytes !== undefined && binding.kind === "child" ? binding.source.arguments : source.arguments);
+          source.omittedBytes !== undefined && binding.kind === "child" ? binding.source.arguments : source.arguments, source.name);
       const files = prepareFiles(prepared, directory);
       captured = this.observations.take(key, files);
       if (!captured || (!captured.before.size && !captured.after.size)) return;

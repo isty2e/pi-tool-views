@@ -25,7 +25,9 @@ function action(request: RequestView): Action | undefined {
     case "change.rename-symbol": return { present: "Renaming", past: "Renamed", failure: "Rename failed", target: request.newName };
     case "change.rename-file": return { present: "Renaming", past: "Renamed", failure: "Rename failed", target: request.path };
     case "shell.launch": return { present: "Running", past: "Ran", failure: "Run failed", target: request.command };
-    case "session.poll": return { present: "Polling", past: "Polled", failure: "Poll failed", target: `session ${request.sessionId}` };
+    case "session.unknown": return { present: "Shell session", past: "Shell session", failure: "Shell session failed" };
+    case "session.poll": return { present: "Checking output", past: "Checked output", failure: "Output check failed", target: `session ${request.sessionId}` };
+    case "session.terminate": return { present: "Requesting stop", past: "Stop request", failure: "Stop request failed", target: `session ${request.sessionId}` };
     case "session.send": return { present: "Sending input", past: "Sent input", failure: "Input failed", target: `session ${request.sessionId}` };
     case "program.javascript": case "program.typescript": return { present: "Running code", past: "Ran code", failure: "Code failed" };
     case "search.list": return { present: "Listing", past: "Listed", failure: "List failed", ...(request.root ? { target: request.root } : {}) };
@@ -40,7 +42,9 @@ function action(request: RequestView): Action | undefined {
     case "web.source-check": return { present: "Checking sources", past: "Checked sources", failure: "Source check failed", target: request.claim };
     case "web.url-context": return { present: "Reading web context", past: "Read web context", failure: "Web context failed", target: request.query };
     case "web.stored-find": case "web.stored-slice": return { present: "Reading stored content", past: "Read stored content", failure: "Stored content failed", target: request.responseId };
-    case "web.compound": return { present: "Browsing", past: "Browsed", failure: "Web request failed" };
+    case "web.compound": return request.additionalInputs?.length || !request.actions.length
+      ? { present: "Web request", past: "Web request", failure: "Web request failed" }
+      : { present: "Browsing", past: "Browsed", failure: "Web request failed" };
     case "code.ast-dump": return { present: "Inspecting syntax", past: "Inspected syntax", failure: "Syntax inspection failed", target: request.language };
     case "code.ast-validate": return { present: "Checking syntax", past: "Checked syntax", failure: "Syntax check failed", target: request.language };
     case "code.diagnostics": case "code.workspace-diagnostics": return { present: "Checking diagnostics", past: "Diagnostics", failure: "Diagnostics failed" };
@@ -127,6 +131,10 @@ function returnedSourceTarget(request: RequestView, result: ResultView | undefin
   return range ? `${request.path} (${range})` : undefined;
 }
 
+export function outputLabel(receipt: NonNullable<ResultView["outputReceipt"]>): string {
+  return receipt === "received" ? "Received output" : "No new output";
+}
+
 export interface TitleFacts {
   readonly label: string;
   readonly target?: string;
@@ -138,7 +146,9 @@ export interface TitleFacts {
 export function titleFacts(toolName: string, request: RequestView, result: ResultView | undefined,
   started: boolean, complete: boolean, isError: boolean, actualName: boolean, commandPreview: boolean,
   operations: readonly OperationView[] = []): TitleFacts {
-  const processFailed = result?.process?.state === "exited" && result.process.exitCode !== undefined && result.process.exitCode !== 0;
+  const session = request.kind.startsWith("session.");
+  const exitCode = result?.process?.state === "exited" ? result.process.exitCode : undefined;
+  const processFailed = exitCode !== undefined && exitCode !== 0;
   const applications = result?.parts.flatMap(part => part.kind === "changes" && part.application ? [part.application] : []) ?? [];
   const calls = applications.filter(application => application.scope.kind === "call");
   const callOutcome = calls.length === 1 ? calls[0]?.outcome : undefined;
@@ -147,24 +157,33 @@ export function titleFacts(toolName: string, request: RequestView, result: Resul
   const partial = callOutcome === "reported-partial" || partialCoverage;
   const reportedFailure = callOutcome === "reported-failure" || result?.reportedFailure === true;
   const warning = calls.length > 1 || applications.some(application => application.scope.kind === "file" && application.outcome !== "reported-complete");
-  const failed = isError || processFailed || reportedFailure;
+  const actionFailed = isError || reportedFailure || (processFailed && !session);
+  const failed = actionFailed || processFailed;
   const active = result?.process?.state === "active";
   const state = failed ? "error" : partial ? "partial" : active ? "active" : complete ? "complete" : started ? "running" : "pending";
   const words = action(request);
-  let label = actualName ? toolName : failed ? words?.failure ?? `Call failed: ${toolName}`
+  let label = actualName ? toolName : actionFailed ? words?.failure ?? `Call failed: ${toolName}`
     : partialCoverage ? coverage.kind === "fetch" ? `Fetched ${coverage.completedTargets}/${coverage.attemptedTargets} targets`
       : `Checked ${coverage.completedTargets}/${coverage.attemptedTargets} diagnostic targets`
-      : partial ? "Partial patch result" : active ? "Started"
+      : partial ? "Partial patch result" : active && request.kind === "shell.launch" ? "Started"
+      : complete && request.kind === "session.terminate" && result?.termination === "already-exited" ? "Already exited"
+      : complete && request.kind === "session.terminate" && result?.termination === "requested" ? "Stop requested"
+      : complete && request.kind === "session.poll" && result?.outputReceipt ? outputLabel(result.outputReceipt)
       : complete && coverage?.kind === "diagnostics" && coverage.attemptedTargets > 0 ? "Checked diagnostics"
       : complete ? words?.past ?? `Called ${toolName}`
       : started ? words?.present ?? `Calling ${toolName}` : words ? `Preparing ${words.failure.replace(/ failed$/, "").toLowerCase()}` : `Preparing ${toolName}`;
-  if (active && request.kind !== "shell.launch") label = actualName ? toolName : "Process still running";
+  if (session && !actualName && !actionFailed) {
+    if (active) label += " · still running";
+    else if (complete && processFailed) label += ` · exit ${exitCode}`;
+  }
   if (warning && !actualName && !failed && !partial) label = complete && !active ? "Returned with scoped reports" : `${label} (scoped reports)`;
   let target = request.kind === "shell.launch" && !commandPreview ? undefined
     : locatedSourceTarget(request, result, failed) ?? returnedSourceTarget(request, result)
       ?? (failed || (!complete && request.kind === "source.lines") ? requestedSourceTarget(request) : undefined) ?? words?.target;
   let detail: string | undefined;
-  if (operations.length > 1) {
+  if (request.kind === "web.compound" && request.additionalInputs?.length) {
+    target = "other input included";
+  } else if (operations.length > 1) {
     const first = operations[0]!;
     const path = first.kind === "edit" ? first.path : undefined;
     const commonFile = path && operations.every(item => item.kind === "edit" && item.path === path

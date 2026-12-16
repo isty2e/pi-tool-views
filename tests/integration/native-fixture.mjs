@@ -32,7 +32,7 @@ export default function nativeFixture(pi) {
     execute: async (id, args) => { log("execute", { id, name: "fixture_echo", args }); return { content: [{ type: "text", text: `EARLY_RESULT ${args.value}` }] }; },
   });
   pi.registerTool({ name: "fixture_code", label: "Synthetic code", description: "Execute JavaScript code (synthetic fixture with canned output).",
-    parameters: { type: "object", required: ["code"], properties: { code: { type: "string", description: "Raw JavaScript source." } } },
+    parameters: { type: "object", required: ["code"], properties: { code: { type: "string", contentMediaType: "text/javascript" } } },
     execute: async (id, args) => { log("execute", { id, name: "fixture_code", args }); return { content: [{ type: "text", text: Array.from({ length: 24 }, (_, index) => `output ${index}`).join("\n") }] }; },
   });
 

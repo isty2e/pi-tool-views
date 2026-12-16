@@ -1,8 +1,14 @@
 # Tool coverage
 
-Tool Views chooses a view from the declared inputs and returned data, not the
-tool name or npm package. A card can have a specialized title or input view
-while its result keeps the tool’s original text, Markdown or JSON.
+Tool Views checks the tool’s declared inputs, the arguments Pi recorded and the
+returned data. For example, a required `code` string could hold a program or a
+tracking code. Tool Views uses the tool name alongside the input fields and
+their types to distinguish these cases. The name alone is never enough.
+
+For shell and code cards, changing the help text does not change the action.
+If a cell’s controls are ambiguous, the card still shows the output and the
+activity Pi recorded for that call. If the result identifies a different cell,
+the card shows the original result without attributing it to the requested cell.
 
 ## Tool families
 
@@ -11,10 +17,10 @@ while its result keeps the tool’s original text, Markdown or JSON.
 | File and source reads | Text reads, line selections, anchored/hashline reads, symbol reads and enclosing source. Syntax colors, supplied line identifiers and known locations stay together. |
 | Search and listings | Text/regex search, multi-pattern literal search, AST search, ranked symbol results, file discovery and directory listings. Matches and context are distinct; path lists do not acquire invented line numbers. |
 | File changes | Writes, exact replacements, patches, located/anchored edits, symbol edits and structural rewrites. Requested text or templates stay distinct from reported changes. Available before/after text can form Unified/Split diffs; live calls can add [local file context](#live-file-context). |
-| Commands and sessions | Shell launches, process-session polling and input. Command source has its own disclosure; output has a bounded head, tail or head/tail preview. Returned status/error information is retained. |
-| JavaScript and TypeScript | Program source and its result preview, including Codemode-style calls. A program body is not mixed into the tool's returned output. |
+| Commands and sessions | Shell launches, output checks, input and stop requests. A completed check shows **Received output** or **No new output** when the tool reports its output, separately from whether the process exited. A stop request does not confirm that the process exited. Ambiguous requests show the session without guessing the action. Command source expands separately from the bounded output preview. |
+| JavaScript and TypeScript | Program source and result preview. A standalone card shows the activity Pi recorded for that invocation, including individual web operations. When a cell resumes, the card distinguishes new output from status messages if the result identifies them separately. |
 | Code insight | Outlines, nested document symbols, locations/navigation, hover, diagnostics and module/project reports. Supplied source and locations can be projected; other report text or fields remain available rather than being reinterpreted. |
-| Web | Search queries, multiple queries, browsing actions, URL fetches, stored-result slices and source checks. Independent requested actions can have sections inside one call; provider content is retained, not universally decoded or restyled. |
+| Web | Searches, image searches, browsing actions, URL fetches, stored-result slices and source checks. Each recognized action in a compound request gets its own section. **Other input** marks fields the card could not fully interpret. In that case the result stays with the whole call. |
 | Images | Image-view and generation requests, including supplied prompts/settings and returned text/metadata. Pi handles native image display. |
 
 See the [README examples](../README.md#supported-tools) for each family in light

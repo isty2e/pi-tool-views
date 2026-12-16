@@ -2,6 +2,60 @@ import type { Json, JsonObject } from "../presentation.ts";
 
 export type Schema = JsonObject;
 
+export function parseJson(raw: string): Json | undefined {
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		return isJson(parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export function reconstructArray<T extends Json>(
+	raw: Json | undefined,
+	itemSchema: Schema,
+	accepts: (value: Json, schema: Schema) => value is T,
+): readonly T[] | undefined {
+	if (raw === undefined) return undefined;
+	const candidates: (readonly T[])[] = [];
+	const fromCandidate = (candidate: Json): readonly T[] | undefined => {
+		if (Array.isArray(candidate)) {
+			return candidate.every((item) => accepts(item, itemSchema))
+				? candidate as readonly T[]
+				: undefined;
+		}
+		return accepts(candidate, itemSchema) ? [candidate] : undefined;
+	};
+
+	const direct = fromCandidate(raw);
+	if (direct) candidates.push(direct);
+	if (typeof raw !== "string") return direct;
+
+	const parsed = parseJson(raw);
+	const decoded = parsed === undefined ? undefined : fromCandidate(parsed);
+	if (decoded) candidates.push(decoded);
+	if (candidates.length === 0) return undefined;
+	const first = JSON.stringify(candidates[0]);
+	return candidates.every((candidate) => JSON.stringify(candidate) === first) ? candidates[0] : undefined;
+}
+
+// Select a branch for its declared facets only. Values still have to satisfy the original field.
+export function schemaBranch(schema: Schema | undefined, type: "array" | "object" | "string", mode: "nullable" | "alternative" = "nullable"): Schema | undefined {
+	if (!schema || schema.type === type) return schema;
+	if (Array.isArray(schema.type) && schema.type.includes(type)
+		&& schema.type.every(value => value === type || value === "null")) return { ...schema, type };
+
+	for (const key of ["anyOf", "oneOf"] as const) {
+		const branches = schema[key];
+		if (!Array.isArray(branches)) continue;
+		const choices = branches.map(object);
+		if (mode === "nullable" && choices.some(branch => branch?.type !== type && branch?.type !== "null")) continue;
+		const matches = choices.filter(branch => branch?.type === type);
+		if (matches.length === 1) return matches[0];
+	}
+	return undefined;
+}
+
 export function object(value: unknown): JsonObject | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
 		? value as JsonObject
@@ -54,6 +108,35 @@ export function propertyEntries(schema: Schema | undefined): readonly (readonly 
 export function required(schema: Schema | undefined, key: string): boolean {
 	const requiredFields = schema?.required;
 	return Array.isArray(requiredFields) && requiredFields.includes(key);
+}
+
+function excludesNull(field: Schema | undefined): boolean {
+	if (!field || field.$ref !== undefined) return false;
+	if (field.const !== undefined) return field.const !== null;
+	if (Array.isArray(field.enum)) return field.enum.length > 0 && !field.enum.includes(null);
+	const types = Array.isArray(field.type) ? field.type : [field.type];
+	if (types.length && types.every(type => typeof type === "string" && /^(string|number|integer|boolean|object|array)$/.test(type))) return true;
+	for (const union of [field.anyOf, field.oneOf]) {
+		if (Array.isArray(union) && union.length && union.every(branch => excludesNull(object(branch)))) return true;
+	}
+	return Array.isArray(field.allOf) && field.allOf.some(branch => excludesNull(object(branch)));
+}
+
+// Pi drops optional nulls rejected by their schema. Keep the saved object for inspection and trace identity.
+export function effectiveOptions(values: JsonObject, schema: Schema | undefined): JsonObject {
+	let copy: Record<string, Json> | undefined;
+	for (const key of Object.keys(values)) {
+		if (values[key] !== null || required(schema, key) || !excludesNull(schemaProperty(schema, key))) continue;
+		copy ??= { ...values };
+		delete copy[key];
+	}
+	return copy ?? values;
+}
+
+// Only action selection can use omission semantics. Raw flags may control lossless output decoding.
+export function actionArguments(input: Json | undefined, schema: Schema | undefined): JsonObject | undefined {
+	const values = object(input);
+	return values && schema ? effectiveOptions(values, schema) : values;
 }
 
 export function hasType(schema: Schema | undefined, expected: string): boolean {

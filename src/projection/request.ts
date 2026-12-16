@@ -8,21 +8,23 @@ import type {
 	ImageRequest,
 	Json,
 	PositionRequest,
-	ProgramRequest,
 	RequestView,
 	RequestedReplacement,
 	SearchRequest,
 	SearchScope,
-	ShellRequest,
 	SourceRequest,
-	WebAction,
-	WebRequest,
 } from "../presentation.ts";
+import { isBashCompatible } from "../presentation.ts";
+import { matchCompoundWeb } from "./compound-web.ts";
 import { matchLocatedEdit } from "./located-edit.ts";
+import { matchStdin } from "./shell-session.ts";
+import { declaresContinuation } from "./code-cell.ts";
+import { accepts, defaultsMatch, directObject, isDisplayIntent, possible, scalar, sourceString, stringFacet } from "./control-options.ts";
 import { normalizeFileContext } from "./file-context.ts";
 import {
 	arrayItem,
 	booleanAt,
+	actionArguments,
 	description,
 	enumValues,
 	hasPhrase,
@@ -32,7 +34,10 @@ import {
 	object,
 	onlyType,
 	propertyEntries,
+	reconstructArray,
 	required,
+	schemaBranch,
+	schemaProperties,
 	schemaProperty,
 	stringAt,
 	type Schema,
@@ -45,6 +50,7 @@ export type ResultFamily =
 	| "replacement"
 	| "patch"
 	| "shell"
+	| "session"
 	| "program"
 	| "search"
 	| "search-text"
@@ -55,6 +61,7 @@ export type ResultFamily =
 
 export interface RequestMatch {
 	readonly family: ResultFamily;
+	readonly incompleteRequest?: RequestView;
 	readonly construct: (args: Json) => RequestView | undefined;
 }
 
@@ -99,53 +106,6 @@ function copyNumber(
 	if (!key) return;
 	const value = numberAt(args, key);
 	if (value !== undefined) result[output] = value;
-}
-
-function copyBoolean(
-	result: Record<string, unknown>,
-	args: Args,
-	fields: Fields,
-	role: string,
-	output: string = role,
-): void {
-	const key = fields[role];
-	if (!key) return;
-	const value = booleanAt(args, key);
-	if (value !== undefined) result[output] = value;
-}
-
-function reconstructArray<T extends Json>(
-	raw: Json | undefined,
-	itemSchema: Schema,
-	accepts: (value: Json, schema: Schema) => value is T,
-): readonly T[] | undefined {
-	if (raw === undefined) return undefined;
-	const candidates: (readonly T[])[] = [];
-	const fromCandidate = (candidate: Json): readonly T[] | undefined => {
-		if (Array.isArray(candidate)) {
-			return candidate.every((item) => accepts(item, itemSchema))
-				? candidate as readonly T[]
-				: undefined;
-		}
-		return accepts(candidate, itemSchema) ? [candidate] : undefined;
-	};
-
-	const direct = fromCandidate(raw);
-	if (direct) candidates.push(direct);
-	if (typeof raw !== "string") return direct;
-
-	try {
-		const parsed: unknown = JSON.parse(raw);
-		if (isJson(parsed)) {
-			const decoded = fromCandidate(parsed);
-			if (decoded) candidates.push(decoded);
-		}
-	} catch {
-		// A valid raw singleton can still be used when the string is not JSON.
-	}
-	if (candidates.length === 0) return undefined;
-	const first = JSON.stringify(candidates[0]);
-	return candidates.every((candidate) => JSON.stringify(candidate) === first) ? candidates[0] : undefined;
 }
 
 function declaredArray<T extends Json>(
@@ -232,21 +192,6 @@ function valueConforms(value: Json, schema: Schema | undefined): boolean {
 	return true;
 }
 
-function isRfc3339Utc(value: string): boolean {
-	const match = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?Z$/.exec(value);
-	if (!match) return false;
-	const [, year, month, day, hour, minute, second] = match;
-	if (!year || !month || !day || !hour || !minute || !second) return false;
-	const date = new Date(value);
-	return Number.isFinite(date.getTime())
-		&& date.getUTCFullYear() === Number(year)
-		&& date.getUTCMonth() + 1 === Number(month)
-		&& date.getUTCDate() === Number(day)
-		&& date.getUTCHours() === Number(hour)
-		&& date.getUTCMinutes() === Number(minute)
-		&& date.getUTCSeconds() === Number(second);
-}
-
 function scalarOrArray<T extends Json>(
 	args: Args,
 	key: string,
@@ -257,44 +202,10 @@ function scalarOrArray<T extends Json>(
 	if (args[key] === null && hasType(property, "null")) return { kind: "none" };
 	const raw = args[key];
 	if (typeof raw === "string" && hasType(property, "string")) return { kind: "value", values: [raw as T] };
-	const arraySchema = arraySchemaAlternative(property);
+	const arraySchema = schemaBranch(property, "array", "alternative");
 	const item = arraySchema ? arrayItem(arraySchema) : undefined;
 	if (!Array.isArray(raw) || !item || !raw.every((entry) => acceptsElement(entry, item))) return { kind: "invalid" };
 	return { kind: "value", values: raw as readonly T[] };
-}
-
-function arraySchemaAlternative(schema: Schema): Schema | undefined {
-	if (schema.type === "array") return schema;
-	if (Array.isArray(schema.type) && schema.type.includes("array")
-		&& schema.type.every((type) => type === "array" || type === "null")) {
-		return { ...schema, type: "array" };
-	}
-	for (const key of ["anyOf", "oneOf"] as const) {
-		const branches = schema[key];
-		if (!Array.isArray(branches)) continue;
-		const arrays = branches.map(object).filter((branch): branch is Schema => branch?.type === "array");
-		if (arrays.length === 1) return arrays[0];
-	}
-	return undefined;
-}
-
-function arraySchemaBranch(schema: Schema): Schema | undefined {
-	const array = arraySchemaAlternative(schema);
-	if (!array) return undefined;
-	if (schema.type === "array") return array;
-	if (Array.isArray(schema.type)) {
-		return schema.type.every((type) => type === "array" || type === "null") ? array : undefined;
-	}
-	for (const key of ["anyOf", "oneOf"] as const) {
-		const branches = schema[key];
-		if (!Array.isArray(branches)) continue;
-		const otherAllowed = branches.some((branch) => {
-			const shape = object(branch);
-			return shape?.type !== "array" && shape?.type !== "null";
-		});
-		if (!otherAllowed) return array;
-	}
-	return undefined;
 }
 
 function matchRead(declaration: EffectiveDeclaration, schema: Schema): RequestMatch | undefined {
@@ -407,15 +318,14 @@ function matchReplacements(schema: Schema): RequestMatch | undefined {
 	};
 }
 
+function describesPatch(field: Schema): boolean {
+	return hasPhrase(description(field), "patch text", "patch payload", "codex-style patch", "codex apply_patch text",
+		"apply_patch text", "*** begin patch", "*** end patch");
+}
+
 function patchField(schema: Schema): readonly [string, Schema] | undefined {
 	if (schemaProperty(schema, "oldText") || schemaProperty(schema, "newText") || schemaProperty(schema, "multi")) return undefined;
-	const candidates = propertyEntries(schema).filter(([key, property]) => {
-		if (!hasType(property, "string")) return false;
-		const descriptionText = description(property);
-		return hasPhrase(descriptionText, "patch text", "patch payload", "codex-style patch", "codex apply_patch text", "apply_patch text", "*** begin patch", "*** end patch")
-			|| (key.toLowerCase() === "patch" && propertyEntries(schema).length === 1);
-	});
-	return candidates.length === 1 ? candidates[0] : undefined;
+	return uniqueProperty(schema, (key, field) => hasType(field, "string") && (key.toLowerCase() === "patch" || describesPatch(field)));
 }
 
 function matchPatch(schema: Schema): RequestMatch | undefined {
@@ -423,6 +333,13 @@ function matchPatch(schema: Schema): RequestMatch | undefined {
 	if (!selected) return undefined;
 	const [key, field] = selected;
 	if (!required(schema, key)) return undefined;
+	const inferredFromKey = !describesPatch(field);
+	if (inferredFromKey) {
+		for (const [other, property] of propertyEntries(schema)) {
+			if (other === key || isDisplayIntent(other, property)) continue;
+			if (required(schema, other) || !defaultsMatch(schema, property, value => value === null)) return undefined;
+		}
+	}
 	const format: "codex" | "unconfirmed" = hasPhrase(description(field), "codex", "*** begin patch", "apply_patch text")
 		? "codex"
 		: "unconfirmed";
@@ -430,8 +347,10 @@ function matchPatch(schema: Schema): RequestMatch | undefined {
 	return {
 		family: "patch",
 		construct: (args) => {
-			const values = argsObject(args);
-			const text = values && stringAt(values, key);
+			const values = actionArguments(args, schema);
+			if (!values || (inferredFromKey && Object.keys(values).some(other => other !== key
+				&& !isDisplayIntent(other, schemaProperty(schema, other), values[other])))) return undefined;
+			const text = stringAt(values, key);
 			return text === undefined ? undefined : { kind: "change.patch", text, format };
 		},
 	};
@@ -487,139 +406,139 @@ function matchMitsupiEdit(schema: Schema): RequestMatch | undefined {
 	};
 }
 
-function matchShellLaunch(schema: Schema): RequestMatch | undefined {
-	const command = selectRole(schema, "command", (key, property) => hasType(property, "string")
-		&& hasPhrase(description(property), "shell command", "shell script to run", "command to execute", "command to run"), ["command", "cmd"]);
-	if (!command) return undefined;
-	const commandDescription = description(schemaProperty(schema, command));
-	if (!hasPhrase(commandDescription, "shell", "command to execute", "command to run")) return undefined;
-	const fields: Record<string, string> = { command };
-	const workdir = selectRole(schema, "cwd", (key, property) => hasType(property, "string")
-		&& hasPhrase(description(property), "working directory", "cwd"), ["workdir", "cwd"]);
-	const shell = byKeyAndType(schema, ["shell"], "string");
-	const login = byKeyAndType(schema, ["login"], "boolean");
-	const pty = byKeyAndType(schema, ["tty", "pty"], "boolean");
-	const wait = selectRole(schema, "wait", (key, property) => hasType(property, "number")
-		&& hasPhrase(description(property), "wait", "attachment window", "yield"), ["yield_time_ms"]);
-	const timeoutSeconds = selectRole(schema, "timeoutSeconds", (_key, property) => hasType(property, "number")
-		&& /\btimeout\b[^.]*\bseconds?\b/i.test(description(property)), ["timeout"]);
-	const timeoutMilliseconds = selectRole(schema, "timeoutMilliseconds", (key, property) => hasType(property, "number")
-		&& (key === "timeout_ms" || (hasPhrase(description(property), "timeout", "runtime")
-			&& hasPhrase(description(property), "milliseconds"))), ["timeout_ms"]);
-	if (timeoutSeconds && timeoutMilliseconds) return undefined;
-	if (workdir) fields.cwd = workdir;
-	if (shell) fields.shell = shell;
-	if (login) fields.login = login;
-	if (pty) fields.pty = pty;
-	if (wait) fields.wait = wait;
-	if (timeoutSeconds) fields.timeoutSeconds = timeoutSeconds;
-	if (timeoutMilliseconds) fields.timeoutMilliseconds = timeoutMilliseconds;
-
-	return {
-		family: "shell",
-		construct: (args) => {
-			const values = argsObject(args);
-			if (!values || !required(schema, command) || !stringAt(values, command)) return undefined;
-			const result: Record<string, unknown> = { kind: "shell.launch", command: values[command] };
-			copyString(result, values, fields, "cwd");
-			copyString(result, values, fields, "shell");
-			copyBoolean(result, values, fields, "login");
-			copyBoolean(result, values, fields, "pty");
-			const timeoutKey = fields.timeoutMilliseconds ?? fields.timeoutSeconds;
-			const timeout = timeoutKey ? numberAt(values, timeoutKey) : undefined;
-			if (timeout !== undefined) result.processTimeoutMs = fields.timeoutSeconds ? timeout * 1000 : timeout;
-			const waitMs = fields.wait ? numberAt(values, fields.wait) : undefined;
-			if (waitMs !== undefined) result.wait = { milliseconds: waitMs };
-			return result as unknown as ShellRequest;
-		},
-	};
+function sourceOptions(schema: Schema, keys: readonly string[]): boolean {
+	if (!Array.isArray(schema.required) || schema.required.some(key => typeof key !== "string" || !schemaProperty(schema, key))) return false;
+	return propertyEntries(schema).every(([key, field]) => keys.includes(key) || isDisplayIntent(key, field)
+		|| (!required(schema, key) && defaultsMatch(schema, field, () => false)));
 }
 
-function matchStdin(schema: Schema): RequestMatch | undefined {
-	const sessionId = selectRole(schema, "sessionId", (key, property) => hasType(property, "number")
-		&& (hasPhrase(description(property), "session") || key === "session_id" || key === "sessionId"), ["session_id", "sessionId"]);
-	if (!sessionId || !required(schema, sessionId)) return undefined;
-	const raw = selectRole(schema, "chars", (key, property) => hasType(property, "string")
-		&& hasPhrase(description(property), "stdin", "input"), ["chars"]);
-	const base64 = selectRole(schema, "base64", (key, property) => hasType(property, "string")
-		&& (key === "chars_b64" || hasPhrase(description(property), "base64")), ["chars_b64"]);
-	if (!raw && !base64) return undefined;
-	const wait = selectRole(schema, "wait", (key, property) => hasType(property, "number")
-		&& hasPhrase(description(property), "wait", "attachment window", "yield"), ["yield_time_ms"]);
-	const absoluteWait = selectRole(schema, "untilUtc", (key, property) => hasType(property, "string")
-		&& hasPhrase(description(property), "absolute utc deadline", "rfc 3339 utc"), ["yield_until"]);
-	const fields: Record<string, string> = { sessionId };
-	if (raw) fields.raw = raw;
-	if (base64) fields.base64 = base64;
-	if (wait) fields.wait = wait;
-	if (absoluteWait) fields.untilUtc = absoluteWait;
-	const rawDescription = raw ? description(schemaProperty(schema, raw)).toLowerCase() : "";
-	const rawEncoding: "utf8" | "c-escaped-utf8" = hasPhrase(rawDescription, "c-style escapes", "c-escaped")
-		? "c-escaped-utf8"
-		: "utf8";
+function validSourceOption(field: Schema, value: Json): boolean {
+	return accepts(field, value) && (typeof value !== "number" || value >= 0);
+}
+
+function sourceValues(schema: Schema, values: Args, keys: readonly string[]): boolean {
+	return Array.isArray(schema.required) && schema.required.every(key => Object.hasOwn(values, key))
+		&& Object.entries(values).every(([key, value]) => {
+			const field = schemaProperty(schema, key);
+			if (!keys.includes(key)) return isDisplayIntent(key, field, value);
+			return !!field && validSourceOption(field, value);
+		});
+}
+
+function allowsBashFallback(schema: Schema, field: Schema): boolean {
+	const compatible = (value: Json) => typeof value === "string" && isBashCompatible(value) && accepts(field, value);
+	return possible(field, "string", compatible) && defaultsMatch(schema, field, value => value === null || compatible(value));
+}
+
+function matchShellLaunch(schema: Schema, output: Schema | undefined, name?: string): RequestMatch | undefined {
+	const command = byKeyAndType(schema, ["command", "cmd"], "string");
+	if (!command || !required(schema, command) || !directObject(schema)) return undefined;
+	const source = schemaProperty(schema, command);
+	if (!sourceString(source, "text")) return undefined;
+
+	const option = (kind: "string" | "boolean" | "number", ...keys: string[]) => {
+		const matches = keys.filter(key => scalar(schemaProperty(schema, key), kind));
+		return matches.length === 1 ? matches[0] : undefined;
+	};
+	const cwd = option("string", "workdir", "cwd"), shell = option("string", "shell");
+	const login = option("boolean", "login"), pty = option("boolean", "tty", "pty");
+	const wait = option("number", "yield_time_ms"), timeoutMs = option("number", "timeout_ms");
+	const seconds = name === "bash" && command === "command" ? option("number", "timeout") : undefined;
+	if (seconds && timeoutMs) return undefined;
+
+	const captured = scalar(schemaProperty(output, "output"), "string") && scalar(schemaProperty(output, "truncated"), "boolean");
+	if (!shell && !pty && !cwd && !wait && !captured && name !== "bash" && name !== "exec_command") return undefined;
+
+	const keys = [command, cwd, shell, login, pty, wait, timeoutMs, seconds, option("number", "max_output_tokens"),
+		option("number", "cols"), option("number", "rows"), option("string", "on_exit")]
+		.filter(key => key !== undefined);
+	if (!sourceOptions(schema, keys)) return undefined;
+
+	const timeoutKey = timeoutMs ?? seconds;
+	const legacyTimeout = timeoutMs !== undefined && !Object.hasOwn(schemaProperties(schema) ?? {}, "timeout");
+	const interpreterField = schemaProperty(schema, "shell");
+	const suppressBash = interpreterField && (!shell || !allowsBashFallback(schema, interpreterField));
+
+	const invalidDefaults = keys.filter(key => {
+		if (key === command || key === shell) return false;
+		const field = schemaProperty(schema, key);
+		return field && !defaultsMatch(schema, field, value => validSourceOption(field, value));
+	});
 
 	return {
 		family: "shell",
 		construct: (args) => {
-			const values = argsObject(args);
-			const id = values && numberAt(values, sessionId);
-			if (!values || id === undefined) return undefined;
-			const rawText = raw ? stringAt(values, raw) : undefined;
-			const encoded = base64 ? stringAt(values, base64) : undefined;
-			if ((rawText !== undefined && rawText !== "") && (encoded !== undefined && encoded.trim() !== "")) return undefined;
-			const waitMs = wait ? numberAt(values, wait) : undefined;
-			const utc = absoluteWait ? stringAt(values, absoluteWait) : undefined;
-			if (utc !== undefined && (waitMs !== undefined || (rawText !== undefined && rawText !== "") || (encoded !== undefined && encoded.trim() !== ""))) return undefined;
-			if (utc !== undefined && !isRfc3339Utc(utc)) return undefined;
-			const encodedHasData = encoded !== undefined && encoded.trim() !== "";
-			const rawHasData = rawText !== undefined && rawText !== "";
-			if (!rawHasData && !encodedHasData) {
-				return {
-					kind: "session.poll",
-					sessionId: id,
-					...(utc !== undefined ? { wait: { untilUtc: utc } } : waitMs !== undefined ? { wait: { milliseconds: waitMs } } : {}),
-				};
+			let values = actionArguments(args, schema);
+			if (!values) return undefined;
+
+			// Saved calls can include this alias, but only the declared timeout_ms supplies a deadline.
+			if (legacyTimeout && values.timeout !== undefined) {
+				const { timeout, ...rest } = values;
+				if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout < 0) return undefined;
+				values = rest;
 			}
-			const input = encodedHasData
-				? { encoding: "base64" as const, text: encoded! }
-				: { encoding: rawEncoding, text: rawText! };
+
+			const line = stringAt(values, command);
+			if (!line || !sourceValues(schema, values, keys) || invalidDefaults.some(key => values[key] == null)) return undefined;
+
+			const directory = cwd ? stringAt(values, cwd) : undefined;
+			const interpreter = (shell ? stringAt(values, shell) : undefined) ?? (suppressBash ? null : undefined);
+			const loginShell = login ? booleanAt(values, login) : undefined;
+			const terminal = pty ? booleanAt(values, pty) : undefined;
+			const timeout = timeoutKey ? numberAt(values, timeoutKey) : undefined;
+			const processTimeoutMs = seconds && timeout !== undefined ? timeout * 1000 : timeout;
+			if (processTimeoutMs !== undefined && !Number.isFinite(processTimeoutMs)) return undefined;
+			const waitMs = wait ? numberAt(values, wait) : undefined;
+
 			return {
-				kind: "session.send",
-				sessionId: id,
-				input,
+				kind: "shell.launch", command: line,
+				...(directory !== undefined ? { cwd: directory } : {}),
+				...(interpreter !== undefined ? { shell: interpreter } : {}),
+				...(loginShell !== undefined ? { login: loginShell } : {}),
+				...(terminal !== undefined ? { pty: terminal } : {}),
+				...(processTimeoutMs !== undefined ? { processTimeoutMs } : {}),
 				...(waitMs !== undefined ? { wait: { milliseconds: waitMs } } : {}),
 			};
 		},
 	};
 }
 
-function declaresProgramRun(declaration: EffectiveDeclaration): boolean {
-	const introduction = declaration.description.split(/\n|(?<=[.!?])\s/, 1)[0] ?? "";
-	const execution = /\b(?:runs?|executes?|evaluates?)\s+(?:(?:raw|arbitrary|a)\s+)?(?:javascript|typescript|code|scripts?)\b/i.exec(introduction);
-	return execution !== null && !/\b(?:not|never|don't)\s+$/i.test(introduction.slice(0, execution.index));
+function programName(name: string | undefined): boolean {
+	return name === "codemode" || name === "exec";
 }
 
-function matchProgram(declaration: EffectiveDeclaration, schema: Schema): RequestMatch | undefined {
-	if (!declaresProgramRun(declaration)) return undefined;
+function matchProgram(schema: Schema, name?: string): RequestMatch | undefined {
 	const code = schemaProperty(schema, "code");
-	if (!code || !hasType(code, "string") || !required(schema, "code")) return undefined;
-	const codeDescription = description(code).toLowerCase();
-	const isTypeScript = hasPhrase(codeDescription, "typescript code", "typescript source", "typeScript code");
-	const isJavaScript = hasPhrase(codeDescription, "javascript source", "javascript code");
-	if (isTypeScript === isJavaScript) return undefined;
-	const stringsSchema = schemaProperty(schema, "strings");
-	if (isTypeScript && (!stringsSchema || !hasObjectSchema(stringsSchema))) return undefined;
-	if (isJavaScript && stringsSchema) return undefined;
+	if (!required(schema, "code") || !directObject(schema) || !sourceString(code, "program")) return undefined;
+	const keys = ["code", "strings", "resultFormat"];
+	if (!sourceOptions(schema, keys)) return undefined;
+
+	const strings = schemaProperty(schema, "strings");
+	const bindingSchema = object(schemaBranch(strings, "object")?.additionalProperties);
+	const resultFormat = schemaProperty(schema, "resultFormat");
+	if (strings && !scalar(bindingSchema, "string")) return undefined;
+	if (resultFormat && !scalar(resultFormat, "string")) return undefined;
+
+	const format = enumValues(resultFormat) ?? enumValues(schemaBranch(resultFormat, "string"));
+	const typed = bindingSchema && format?.includes("json") && format.includes("text");
+	const media = stringFacet(code, "contentMediaType");
+	const isTypeScript = media === "text/typescript" || media === "application/typescript" || (media === undefined && typed);
+	const isJavaScript = media === "text/javascript" || media === "application/javascript" || (media === undefined && !typed && programName(name));
+	if (!isJavaScript && !isTypeScript) return undefined;
+	if (strings && !isTypeScript) return undefined;
 
 	return {
 		family: "program",
 		construct: (args) => {
-			const values = argsObject(args);
+			const values = actionArguments(args, schema);
 			const source = values && stringAt(values, "code");
-			if (!values || source === undefined) return undefined;
+			if (!values || source === undefined || !sourceValues(schema, values, keys)) return undefined;
 			if (isJavaScript) return { kind: "program.javascript", source };
+
 			const bindings = object(values.strings);
-			if (values.strings !== undefined && (!bindings || !Object.values(bindings).every((item) => typeof item === "string"))) return undefined;
+			if (values.strings != null && (!bindings || !bindingSchema
+				|| !Object.values(bindings).every(item => typeof item === "string" && accepts(bindingSchema, item)))) return undefined;
+
 			return {
 				kind: "program.typescript",
 				source,
@@ -629,10 +548,8 @@ function matchProgram(declaration: EffectiveDeclaration, schema: Schema): Reques
 	};
 }
 
-function matchFreeform(declaration: EffectiveDeclaration): RequestMatch | undefined {
-	if (declaration.input.kind !== "freeform") return undefined;
-	if (!declaresProgramRun(declaration)) return undefined;
-	if (!hasPhrase(declaration.description, "javascript") || hasPhrase(declaration.description, "typescript")) return undefined;
+function matchFreeform(declaration: EffectiveDeclaration, name?: string): RequestMatch | undefined {
+	if (declaration.input.kind !== "freeform" || !programName(name)) return undefined;
 	const grammar = declaration.input.grammar;
 	if (!grammar || grammar.syntax.toLowerCase() !== "lark") return undefined;
 	const definition = grammar.definition;
@@ -1237,6 +1154,9 @@ function positionFrom(
 }
 
 function matchWeb(schema: Schema): RequestMatch | undefined {
+	const compound = matchCompoundWeb(schema);
+	if (compound) return compound;
+
 	const responseId = schemaProperty(schema, "responseId");
 	if (responseId && hasType(responseId, "string") && required(schema, "responseId")) {
 		const findText = schemaProperty(schema, "findText");
@@ -1394,78 +1314,6 @@ function matchWeb(schema: Schema): RequestMatch | undefined {
 			},
 		};
 	}
-
-	const operationFields = propertyEntries(schema).filter(([key, property]) => {
-		if (!hasType(property, "array")) return false;
-		const item = arrayItem(property);
-		return item !== undefined && hasObjectSchema(item) && ["search", "open", "click", "find", "finance", "sports", "weather", "time", "screenshot"].some((section) => key.toLowerCase().includes(section));
-	});
-	if (operationFields.some(([key]) => key === "search_query" || key === "image_query")
-		&& operationFields.some(([key]) => key === "open")
-		&& operationFields.some(([key]) => key === "click")
-		&& operationFields.some(([key]) => key === "find")) {
-		return {
-			family: "web",
-			construct: (args) => {
-				const values = argsObject(args);
-				if (!values) return undefined;
-				const actions: WebAction[] = [];
-				let hasDeclaredSection = false;
-				for (const [key, field] of operationFields) {
-					if (!(key in values)) continue;
-					hasDeclaredSection = true;
-					const item = arrayItem(field)!;
-					const entries = declaredArray(values, { section: key }, "section", field, (value, elementSchema) => isObjectElement(value, elementSchema));
-					if (!entries) return undefined;
-					for (const entry of entries) {
-						const action = compoundAction(key, entry, item);
-						if (!action) return undefined;
-						actions.push(action);
-					}
-				}
-			return hasDeclaredSection ? { kind: "web.compound", actions } : undefined;
-			},
-		};
-	}
-	return undefined;
-}
-
-function compoundAction(key: string, value: import("../presentation.ts").JsonObject, itemSchema: Schema): WebAction | undefined {
-	if (key === "search_query" || key === "image_query") {
-		const query = stringAt(value, "q");
-		if (query === undefined) return undefined;
-		const recencyDays = numberAt(value, "recency");
-		let domains: readonly string[] | undefined;
-		const domainSchema = schemaProperty(itemSchema, "domains");
-		if ("domains" in value) {
-			if (!domainSchema) return undefined;
-			domains = declaredArray(value, { domains: "domains" }, "domains", domainSchema, (entry): entry is string => typeof entry === "string");
-			if (!domains) return undefined;
-		}
-		return {
-			kind: key === "search_query" ? "search" : "image-search",
-			query,
-			...(recencyDays === undefined ? {} : { recencyDays }),
-			...(domains === undefined ? {} : { domains }),
-		};
-	}
-	if (key === "open") {
-		const reference = stringAt(value, "ref_id");
-		const line = numberAt(value, "lineno");
-		return reference === undefined ? undefined : { kind: "open", reference, ...(line === undefined ? {} : { line }) };
-	}
-	if (key === "click") {
-		const reference = stringAt(value, "ref_id");
-		const linkId = numberAt(value, "id");
-		return reference === undefined || linkId === undefined ? undefined : { kind: "click", reference, linkId };
-	}
-	if (key === "find") {
-		const reference = stringAt(value, "ref_id");
-		const pattern = stringAt(value, "pattern");
-		return reference === undefined || pattern === undefined ? undefined : { kind: "find", reference, pattern };
-	}
-	const sections = ["finance", "sports", "weather", "time", "screenshot"] as const;
-	if (sections.includes(key as typeof sections[number])) return { kind: "lookup", section: key as typeof sections[number], suppliedArguments: value };
 	return undefined;
 }
 
@@ -1492,7 +1340,7 @@ function matchImage(declaration: EffectiveDeclaration, schema: Schema): RequestM
 	if (!prompt && !explicitPaths && !count) return undefined;
 	if (prompt && !promptDescribesImage
 		&& !explicitPaths && !count) return undefined;
-	const explicitArray = explicitPaths ? arraySchemaBranch(explicitPaths) : undefined;
+	const explicitArray = schemaBranch(explicitPaths, "array");
 	const pathsArray = explicitArray && hasType(arrayItem(explicitArray), "string");
 	const pathRequests = explicitArray && !pathsArray ? arrayItem(explicitArray) : undefined;
 	if (explicitPaths && !pathsArray && !pathRequests) return undefined;
@@ -1531,12 +1379,19 @@ function matchImage(declaration: EffectiveDeclaration, schema: Schema): RequestM
 	};
 }
 
-export function compileRequest(declaration: EffectiveDeclaration): RequestMatch | undefined {
-	const freeform = matchFreeform(declaration);
+export function compileRequest(declaration: EffectiveDeclaration, name?: string): RequestMatch | undefined {
+	const freeform = matchFreeform(declaration, name);
 	if (freeform) return freeform;
 	if (declaration.input.kind !== "json") return undefined;
 	const schema = object(declaration.input.schema);
 	if (!schema) return undefined;
+
+	// Structured execution roles take precedence over free-text hints. Competing
+	// execution payloads are not resolved by matcher order or a familiar name.
+	const executions = [matchShellLaunch(schema, object(declaration.outputSchema), name),
+		matchStdin(schema), matchProgram(schema, name)].filter(match => match !== undefined);
+	if (executions.length) return executions.length === 1 ? executions[0] : undefined;
+	if (required(schema, "cell_id") && declaresContinuation(schema, name)) return undefined;
 
 	const matches = [
 		matchRead(declaration, schema),
@@ -1545,9 +1400,6 @@ export function compileRequest(declaration: EffectiveDeclaration): RequestMatch 
 		matchLocatedEdit(schema, declaration.description),
 		matchMitsupiEdit(schema),
 		matchPatch(schema),
-		matchShellLaunch(schema),
-		matchStdin(schema),
-		matchProgram(declaration, schema),
 		matchSourceByDescription(schema),
 		matchSearch(schema),
 		matchAst(schema),

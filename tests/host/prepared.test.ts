@@ -16,6 +16,20 @@ function source(key = "session/entry/0"): CallSource {
     eligible: true, declaration: undefined, resultEntryId: undefined };
 }
 
+test("an ambiguous schema shared across tool names cannot transfer execution authority", () => {
+  const preparations = new CallPreparations({ compile: compileProjection, compare: buildDiffPresentation });
+  const declaration = { description: "Run JavaScript that calls tools.", input: { kind: "json", schema: {
+    type: "object", required: ["code"], properties: { code: { type: "string" } },
+  } } } as const;
+  for (const name of ["codemode", "lookup", "exec"]) {
+    const base = source();
+    const call = { ...base, declaration, call: { ...base.call, name, arguments: { code: "output(1)" } } };
+    const expected = name === "lookup" ? "uninterpreted" : "program.javascript";
+    assert.equal(preparations.request(call).request.kind, expected);
+    assert.equal(preparations.execution(call, { code: "output(2)" }).request.kind, expected);
+  }
+});
+
 test("request preparation is shared by complete resultless calls and their committed presentation", async () => {
   let compiled = 0;
   const preparations = new CallPreparations({

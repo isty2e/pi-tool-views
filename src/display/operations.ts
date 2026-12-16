@@ -9,6 +9,7 @@ export function operationTitle(operation: OperationView): { readonly label: stri
     return { label, ...(operation.path ? { target: operation.path + (operation.moveTo ? ` → ${operation.moveTo}` : "") } : {}) };
   }
   if (operation.kind === "fetch") return { label: "Fetch", target: operation.url };
+  if (operation.kind === "additional-input") return { label: "Other input", target: operation.field };
   const action = operation.action;
   switch (action.kind) {
     case "search": return { label: "Search", target: action.query };

@@ -5,17 +5,19 @@ import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { isDeepStrictEqual } from "node:util";
 import type { CardFrame, Supply } from "../host/card-attribution.ts";
 import { toJson } from "../json.ts";
+import { isBashCompatible } from "../presentation.ts";
 import type { CommittedPresentation, DirectPreparation } from "../host/prepared.ts";
 import type { ObservedHunks } from "../diff/observed-context.ts";
 import type { PresentationOptions } from "../diff/compose.ts";
-import type { EffectiveDeclaration, FamilyProjection, Json, RequestView, ResultPart, ResultView, SuppliedToolResult } from "../presentation.ts";
+import type { EffectiveDeclaration, FamilyProjection, Json, RequestView, ResultPart, ResultView, SourceText, SuppliedToolResult } from "../presentation.ts";
 import type { DiffPresentation } from "../diff/model.ts";
-import { buildOperationPresentation } from "../operations.ts";
+import { buildOperationPresentation, requestedWeb } from "../operations.ts";
+import { projectCell, type CellView } from "../projection/code-cell.ts";
 import type { OperationPresentation } from "../operations.ts";
 import type { Settings } from "../settings/model.ts";
 import { applicationText, clipRows, compactTarget, isolateStyles, layoutResultSource, PreviewEdges, previewJson, safeText, sourceLines, wrap } from "./text.ts";
 import type { ClippedRows, ResultSource } from "./text.ts";
-import { titleFacts, type TitleFacts } from "./title.ts";
+import { outputLabel, titleFacts, type TitleFacts } from "./title.ts";
 import { operationTitle, queryObservationLines } from "./operations.ts";
 import { outlineLines } from "./outline.ts";
 import { structuredLines } from "./structured.ts";
@@ -41,6 +43,14 @@ export interface LocalChoices {
   readonly codeSource: boolean;
 }
 
+function executionSource(request: Extract<RequestView, { kind: "shell.launch" | "program.javascript" | "program.typescript" }>): SourceText {
+  if (request.kind !== "shell.launch") {
+    return { text: request.source, language: request.kind === "program.javascript" ? "javascript" : "typescript", firstLine1: 1 };
+  }
+  const bash = request.shell === undefined || (request.shell !== null && isBashCompatible(request.shell));
+  return { text: request.command, firstLine1: 1, ...(bash ? { language: "bash" } : {}) };
+}
+
 const initialVisibility = [false, true].flatMap(shellSource => [false, true].map(codeSource =>
   Object.freeze({ argsFull: false, resultFull: false, shellSource, codeSource })));
 
@@ -48,7 +58,7 @@ export interface RowServices {
   readonly settings: () => Settings;
   readonly initialSettings: () => Settings;
   readonly choices: Map<string, LocalChoices>;
-  readonly compile: (declaration: EffectiveDeclaration | undefined) => FamilyProjection;
+  readonly compile: (declaration: EffectiveDeclaration | undefined, name?: string) => FamilyProjection;
   readonly compare: (request: RequestView, result: ResultView | undefined, options?: PresentationOptions) => DiffPresentation;
   readonly renderDiff: typeof renderToolDiff;
   readonly diffSyntax?: DiffSyntaxPool;
@@ -92,6 +102,7 @@ interface NativeRegion { readonly component: Component; readonly y: number; read
 interface Rendered { readonly lines: string[]; readonly buttons: Button[]; readonly native: NativeRegion[] }
 interface OperationLines { readonly lines: string[]; readonly resultRows: number; readonly omitted: number }
 interface ResultBody extends ClippedRows {
+  readonly activity: { readonly titleMode: Settings["titleMode"]; readonly commandPreview: boolean; readonly lines: readonly string[] } | undefined;
   readonly facts: Facts;
   readonly width: number;
   readonly settled: boolean;
@@ -105,6 +116,7 @@ interface ResultBody extends ClippedRows {
   readonly sources: ResultSource[] | undefined;
 }
 interface Facts {
+  readonly cell: CellView | undefined;
   readonly args: Json | undefined;
   readonly request: RequestView;
   readonly result: SuppliedToolResult | undefined;
@@ -113,6 +125,12 @@ interface Facts {
   readonly operations: OperationPresentation;
   readonly observed?: ObservedHunks;
   readonly committed?: CommittedPresentation;
+}
+
+function cardLine(text: string, width: number): string {
+  const value = text.replace(/\n/g, " ");
+  // Even wide characters use at most two columns per UTF-16 unit. Tabs can use more.
+  return value.length * 2 <= width && !value.includes("\t") ? value : truncateToWidth(value, width);
 }
 
 function argumentPreview(facts: Facts, width: number, surface: "card" | "list") {
@@ -393,15 +411,23 @@ export class ToolViewRow {
       || (frame.kind === "attributed" && frame.executionStarted && !frame.isPartial && !facts.result);
     const title = titleFacts(this.name, facts.request, facts.resultView, frame.executionStarted, complete,
       frame.isError, settings.titleMode === "tool", settings.commandPreview, facts.operations.items);
-    return frame.statusUnknown ? { ...title, label: `${this.name} · status unknown` } : title;
+    if (frame.statusUnknown) return { ...title, label: `${this.name} · status unknown` };
+    const cell = facts.cell;
+    if (!cell) return title;
+    const state = cell.outcome === "failed" ? "error" : cell.yielded ? "active" : title.state;
+    if (settings.titleMode === "tool" || !cell.outcome) return { ...title, state };
+    if (!cell.continuation && (cell.outcome === "received" || cell.outcome === "empty")) return { ...title, state };
+    const label = cell.outcome === "failed" ? "Script failed" : cell.outcome === "terminated" ? "Script terminated"
+      : cell.outcome === "stop-requested" ? "Requested stop" : outputLabel(cell.outcome);
+    return { state, label: state === "active" ? `${label} · still running` : label };
   }
 
-  private titleLine(title: TitleFacts, width: number, settings: Settings): string {
+  private titleLine(title: TitleFacts, width: number, settings: Settings, showDuration = settings.showDuration): string {
     const theme = this.theme;
     const color = title.state === "error" ? "error" : title.state === "partial" || title.warning ? "warning"
       : title.state === "complete" ? "success" : title.state === "pending" ? "muted" : "accent";
     const icon = title.state === "error" ? "×" : title.state === "partial" || title.warning ? "!" : title.state === "complete" ? "✓" : "•";
-    const timing = settings.showDuration ? this.duration() : "";
+    const timing = showDuration ? this.duration() : "";
     const label = theme.fg(color, `${icon} ${safeText(title.label, false)}`);
     const available = Math.max(1, width - visibleWidth(label) - visibleWidth(timing) - 2);
     const target = title.target ? compactTarget(title.target, available, this.home) : "";
@@ -418,13 +444,13 @@ export class ToolViewRow {
     const settings = this.services.settings();
     const output: Rendered = { lines: [], buttons: [], native: [] };
     const theme = this.theme;
-    const line = (text: string) => output.lines.push(truncateToWidth(text.replace(/\n/g, " "), width));
+    const line = (text: string) => output.lines.push(cardLine(text, width));
     const button = (text: string, choice: keyof LocalChoices) => {
       const label = truncateToWidth(`[${text}]`, width);
       output.buttons.push({ x: 0, y: output.lines.length, width: visibleWidth(label), choice });
-      line(theme.fg("accent", label));
+      output.lines.push(theme.fg("accent", label));
     };
-    const rule = () => line(theme.fg("dim", "─".repeat(width)));
+    const rule = () => output.lines.push(theme.fg("dim", "─".repeat(width)));
     const hasImage = facts.result?.content.some(content => content.kind === "image" || content.kind === "unavailable") ?? false;
     const bottom = () => { if (!hasImage && (settings.horizontalRules === "bottom" || settings.horizontalRules === "both")) rule(); };
     const knownDiff = facts.plan.units.length > 0;
@@ -456,7 +482,7 @@ export class ToolViewRow {
             output.lines.push(...this.sourcePaint.paint("arguments", { text: argsText, language: "json" }, undefined, width, false, theme));
             button("Collapse arguments", "argsFull");
           } else {
-            line(theme.fg("muted", truncateToWidth(safeText(argsText), width)));
+            output.lines.push(theme.fg("muted", truncateToWidth(safeText(argsText), width)));
             if (previewed.clipped || visibleWidth(argsText) > width || argsText.includes("\n")) button("Show full arguments", "argsFull");
           }
         }
@@ -470,9 +496,7 @@ export class ToolViewRow {
         const shell = request.kind === "shell.launch";
         const visible = shell ? this.choices.shellSource : this.choices.codeSource;
         button(`${visible ? "Hide" : "Show"} ${shell ? "command" : "source"}`, shell ? "shellSource" : "codeSource");
-        if (visible) output.lines.push(...this.sourcePaint.paint("source", { text: shell ? request.command : request.source,
-          language: shell ? "bash" : request.kind === "program.javascript" ? "javascript" : "typescript", firstLine1: 1 },
-        undefined, width, settings.lineNumbers, theme));
+        if (visible) output.lines.push(...this.sourcePaint.paint("source", executionSource(request), undefined, width, settings.lineNumbers, theme));
       } else if (request.kind === "change.write" && !knownDiff) {
         output.lines.push(...this.sourcePaint.paint("source", { text: request.content, firstLine1: 1 }, request.path, width, settings.lineNumbers, theme));
       } else if (request.kind === "code.ast-dump") {
@@ -500,6 +524,7 @@ export class ToolViewRow {
       const component = nativeMode && this.native?.renderResult ? this.nativeComponent("result", facts) : undefined;
       if ((!component || !delegate(component)) && facts.result) {
         const clipped = this.resultLines(facts, width, settings, nativeMode);
+        if (clipped.activity) for (const text of clipped.activity.lines) output.lines.push(text);
         if (part === "result" && !nativeMode && clipped.lines.length
           && (facts.request.kind === "change.structural" || facts.request.kind === "search.ast")) output.lines.push("");
         if (facts.operations.items.length && clipped.lines.length && !nativeMode) {
@@ -585,9 +610,7 @@ export class ToolViewRow {
     } else {
       const request = facts.request;
       if (request.kind === "shell.launch" || request.kind === "program.javascript" || request.kind === "program.typescript") {
-        return this.sourcePaint.paint("source", { text: request.kind === "shell.launch" ? request.command : request.source,
-          language: request.kind === "shell.launch" ? "bash" : request.kind === "program.javascript" ? "javascript" : "typescript", firstLine1: 1 },
-        undefined, width, settings.lineNumbers, this.theme);
+        return this.sourcePaint.paint("source", executionSource(request), undefined, width, settings.lineNumbers, this.theme);
       } else if (request.kind === "change.write") {
         return this.sourcePaint.paint("source", { text: request.content, firstLine1: 1 }, request.path, width, settings.lineNumbers, this.theme);
       } else if (request.kind === "code.ast-dump") {
@@ -626,14 +649,18 @@ export class ToolViewRow {
     const committed = prepared && "result" in prepared && prepared.result === frame.result ? prepared : undefined;
     const args = frame.input;
     const declaration = frame.kind === "snapshot" ? frame.declaration : invocation?.source.declaration;
-    const projection = prepared?.projection ?? this.services.compile(declaration);
-    const request: RequestView = admitted && args !== undefined ? prepared?.request ?? projection.request(args) : { kind: "uninterpreted" };
+    const projection = prepared?.projection ?? this.services.compile(declaration, this.name);
+    const request: RequestView = prepared?.request ?? (frame.kind === "ordinary"
+      ? { kind: "uninterpreted" } : projection.request(admitted ? args : undefined));
     const result = frame.result;
     const resultView = committed?.resultView ?? (result ? projection.result(result, request) : undefined);
     const plan = committed?.plan ?? this.services.compare(request, resultView, prepared?.changes ? { prepared: prepared.changes } : {});
     const complete = this.resultSettled(result);
+    const cell = admitted && result && (frame.isPartial || (complete && invocation?.kind === "direct"))
+      ? projectCell({ name: this.name, declaration, request, input: args, partial: frame.isPartial }, result, committed?.result.recorded, this.services.compile)
+      : undefined;
     const observed = this.facts?.plan === plan && this.facts.result === result ? this.facts.observed : undefined;
-    this.facts = { args, request, result, resultView, plan, operations: buildOperationPresentation(request, plan, {}, complete),
+    this.facts = { cell, args, request, result, resultView, plan, operations: buildOperationPresentation(request, plan, {}, complete),
       ...(committed ? { committed } : {}), ...(observed ? { observed } : {}) };
     this.dirty = false;
     this.nativeCall = undefined;
@@ -690,6 +717,29 @@ export class ToolViewRow {
     this.invalidate();
   }
 
+  private cellLines(cell: CellView, width: number, settings: Settings): string[] {
+    const lines: string[] = [];
+    const line = (text: string) => lines.push(cardLine(text, width));
+
+    if (cell.incomplete) line(this.theme.fg("dim", "Recorded activity (incomplete)"));
+    for (const child of cell.activity) {
+      const operations = requestedWeb(child.request);
+      const title = titleFacts(child.name, child.request, child.result, true, child.settled, child.isError,
+        settings.titleMode === "tool", settings.commandPreview, operations);
+      line(this.titleLine(title, width, settings, false));
+      for (const operation of operations) {
+        const { label, target } = operationTitle(operation);
+        const available = Math.max(1, width - visibleWidth(label) - 3);
+        line(`  ${label}` + (target ? ` ${compactTarget(target, available, this.home)}` : ""));
+      }
+    }
+    if (!cell.continuation && (cell.outcome === "received" || cell.outcome === "empty")) {
+      const caption = outputLabel(cell.outcome);
+      line(this.theme.fg("dim", cell.activity.length ? `Script · ${caption}` : caption));
+    } else if (cell.activity.length || cell.incomplete) line(this.theme.fg("dim", "Result"));
+    return lines;
+  }
+
   private operationLines(facts: Facts, width: number, settings: Settings, full: boolean): OperationLines {
     let remaining = full ? null : settings.resultRows;
     let resultRows = 0;
@@ -716,22 +766,28 @@ export class ToolViewRow {
     return { lines, resultRows, omitted };
   }
 
-  private resultLines(facts: Facts, width: number, settings: Settings, nativeMode: boolean): ClippedRows & { total: number } {
-    const result = facts.result;
-    if (!result) return { lines: [], omitted: 0, total: 0 };
+  private resultLines(facts: Facts, width: number, settings: Settings, nativeMode: boolean): ResultBody {
+    const result = facts.result!;
 
     const settled = this.resultSettled(result);
     const limit = this.choices.resultFull ? null : settings.resultRows;
-    const window = facts.request.kind === "shell.launch" || facts.request.kind === "session.poll" || facts.request.kind === "session.send"
+    const window = facts.request.kind === "shell.launch" || facts.request.kind.startsWith("session.")
       ? settings.shellWindow : "head";
     const showChanges = nativeMode || this.choices.resultFull;
     const lineNumbers = settings.lineNumbers;
     const cached = this.bodyCache?.facts === facts && this.bodyCache.theme === this.theme ? this.bodyCache : undefined;
+    let activity = cached?.width === width ? cached.activity : undefined;
+    if (facts.cell && (activity?.titleMode !== settings.titleMode || activity.commandPreview !== settings.commandPreview)) {
+      activity = { titleMode: settings.titleMode, commandPreview: settings.commandPreview,
+        lines: this.cellLines(facts.cell, width, settings) };
+    }
+
     if (cached?.width === width && cached.settled === settled && cached.lineNumbers === lineNumbers
       && (cached.diffKey === undefined || (cached.showChanges === showChanges && cached.diffKey === diffLayoutKey(settings)))) {
-      if (cached.limit === limit && cached.window === window) return cached;
-      if (!cached.omitted) {
-        this.bodyCache = { ...cached, limit, window, ...clipRows(cached.lines, limit, window) };
+      const sameWindow = cached.limit === limit && cached.window === window;
+      if (sameWindow && cached.activity === activity) return cached;
+      if (sameWindow || !cached.omitted) {
+        this.bodyCache = { ...cached, activity, limit, window, ...(sameWindow ? {} : clipRows(cached.lines, limit, window)) };
         return this.bodyCache;
       }
     }
@@ -786,8 +842,9 @@ export class ToolViewRow {
       if (hideReceipts && report.outcome === "reported-complete") continue;
       lines.push(...wrap(applicationText(report), width));
     }
-    if (!lines.length && parts.length && !result.content.length && result.details !== undefined) {
-      lines.push(...sourceLines({ text: JSON.stringify(result.details, null, 2), language: "json" }, undefined, width, false, this.theme));
+    const fallbackDetails = facts.cell ? facts.cell.fallbackDetails : result.details;
+    if (!lines.length && parts.length && !result.content.length && fallbackDetails !== undefined) {
+      lines.push(...sourceLines({ text: JSON.stringify(fallbackDetails, null, 2), language: "json" }, undefined, width, false, this.theme));
     }
     const capture = facts.resultView?.contentCapture;
     if ((capture?.producerTruncated || (capture?.omittedBytes ?? 0) > 0) && !parts.some(part => part.kind === "coverage" && part.reason === "truncated"))
@@ -797,7 +854,7 @@ export class ToolViewRow {
 
     const diffKey = facts.operations.items.length || parts.some(part => part.kind === "diff") ? diffLayoutKey(settings) : undefined;
     const total = lines.length + (preview?.skipped ?? 0);
-    const body: ResultBody = { facts, width, theme: this.theme, settled, limit, window, diffKey, showChanges, lineNumbers, sources,
+    const body: ResultBody = { facts, width, theme: this.theme, settled, limit, window, diffKey, showChanges, lineNumbers, sources, activity,
       total, ...clipRows(lines, limit, window, total) };
     if (!fallback) this.bodyCache = body;
     return body;

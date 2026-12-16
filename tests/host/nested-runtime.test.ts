@@ -429,6 +429,155 @@ test("an early result freezes values while reload checks its original array iden
   assert.doesNotMatch(independent.paint(), /MUTATED_AFTER_CALLBACK/);
 });
 
+test("standalone cells show each round's recorded calls and keep cumulative traces out of output", async t => {
+  const { root, manager, emit, resolver, close } = await nestedSession();
+  t.after(close);
+  const string = { type: "string" };
+  const queries = { type: "array", items: { type: "object", properties: { q: string }, required: ["q"] } };
+  manager.appendMessage({ ...readDeclaration, toolsAdded: [
+    { name: "exec", description: "JavaScript computation/tool calls; source ONLY, NO JSON/fences",
+      parameters: { type: "object", properties: { code: string }, required: ["code"] } },
+    { name: "web_run", description: "Browse", parameters: { type: "object", properties: {
+      search_query: queries, image_query: queries, open: queries, click: queries, find: queries,
+    } } },
+    { name: "write_stdin", description: "Shell", parameters: { type: "object", required: ["session_id"],
+      properties: { session_id: { type: "number" }, chars: string } } },
+  ] });
+  const web = (id: string, q: string) => ({ id, name: "web_run", status: "ok" as const,
+    arguments: { search_query: [{ q }], image_query: [{ q }] } });
+  const old = web("a", "earlier"), first = web("b", "current"), second = web("c", "current");
+  const poll = { id: "d", name: "write_stdin", status: "ok" as const, arguments: { session_id: 5 } };
+  const trace = (child: typeof poll | typeof old) => ({
+    id: "trace-" + child.id, nativeCallIds: [child.id], name: child.name, status: "done", input: child.arguments,
+    result: { content: [{ type: "text", text: "TRACE_BODY" }], details: { output: "trace only" } },
+  });
+  let nextId = 0;
+  function record(args: ToolCall["arguments"], status: string, content: string[],
+    nestedCalls?: ToolResultMessage["nestedCalls"], extra: Record<string, unknown> = {}) {
+    const call: ToolCall = { type: "toolCall", id: "round" + nextId++, name: "code" in args ? "exec" : "wait", arguments: args };
+    manager.appendMessage(assistant(call));
+    const result: ToolResultMessage = { role: "toolResult", toolCallId: call.id, toolName: call.name, isError: !!extra.scriptError, timestamp: 2,
+      content: content.map(text => ({ type: "text" as const, text })), ...(nestedCalls ? { nestedCalls } : {}),
+      details: { codeMode: true, cellId: "cell", status, statusPrefix: status !== "result", traces: [trace(old)], ...extra } };
+    manager.appendMessage(result);
+    return { call, result };
+  }
+  const resume = { cell_id: "cell" };
+  const initial = record({ code: "example()" }, "yielded", ["YIELD_NOTICE", "FIRST_OUTPUT"], { complete: true, calls: [old] });
+  const followUp = record(resume, "result", ["CURRENT_OUTPUT"], { complete: false, calls: [first, poll, second] },
+    { traces: [trace(second), trace(old), trace(poll)] });
+  const yieldOnly = record(resume, "yielded", ["YIELD_NOTICE"]);
+  const placeholder = record(resume, "result", ["OK"], undefined, { statusPrefix: true });
+  const stopped = record({ ...resume, terminate: true }, "terminated", ["STOP_NOTICE"]);
+  const mismatched = record(resume, "result", ["UNRELATED_OUTPUT"], { complete: true, calls: [old] }, { cellId: "different" });
+  const conflictingProgram = record({ code: "example()" }, "result", ["UNRELATED_OUTPUT"], { complete: true, calls: [old] }, { cell_id: "other" });
+  const conflict = record(resume, "result", ["ONLY_OUTPUT"], { complete: true, calls: [poll] },
+    { traces: [trace(poll), { ...trace(poll), id: "duplicate" }] });
+  const failed = record(resume, "result", ["FAILURE", "PARTIAL_OUTPUT"], undefined, { scriptError: "failure", statusPrefix: true });
+  const duplicate = record(resume, "result", ["FAILURE_SUMMARY"], { complete: true, calls: [first, first, second] }, { nestedFailureSummary: true });
+  const raced = record({ ...resume, terminate: true }, "result", ["RACED_OUTPUT"]);
+  const secondPoll = { ...poll, id: "e", arguments: { session_id: 6 } };
+  const rawPoll = { ...poll, arguments: { ...poll.arguments, chars: null } };
+  const differentInput = record(resume, "result", ["BODY"], { complete: true, calls: [rawPoll] }, { traces: [trace(poll)] });
+  const receipts = record(resume, "result", ["BODY"], { complete: false, calls: [poll, secondPoll,
+    { id: "f", name: poll.name, status: "ok", argumentsBytes: 12000 }] }, { traces: [
+    { ...trace(poll), result: { details: { output: "data" }, structuredContent: { sessionId: 42 } } },
+    { ...trace(secondPoll), result: { structuredContent: { sessionId: 6, output: "" } } },
+  ] });
+  emit("session_start", { reason: "resume" });
+
+  function render({ call, result }: ReturnType<typeof record>, separate = false) {
+    const renderer = resolver(call.name, () => undefined)!;
+    const context: RenderContext = { ...keybindings, args: call.arguments, state: {}, toolCallId: call.id, cwd: root,
+      argsComplete: true, executionStarted: true, isPartial: false, isError: result.isError, durationMs: undefined, expanded: true,
+      showImages: false, outputPad: 1, lastComponent: undefined, invalidate() {} };
+    const card = renderer.renderCall!(call.arguments, theme, context);
+    const paint = (component: Component) => component.render(100).map(stripTerminalSequences).join(" ");
+    if (!separate) return paint(card);
+    const body = renderer.renderResult!({ content: result.content, details: result.details },
+      { expanded: true, isPartial: false }, theme, context);
+    assert.doesNotMatch(paint(card), /Search current|CURRENT_OUTPUT/);
+    return paint(card) + " " + paint(body);
+  }
+
+  assert.match(render(initial), /Ran code.*Search earlier.*Search images earlier.*Received output.*FIRST_OUTPUT/);
+  const current = render(followUp, true);
+  assert.equal(current.match(/Search current/g)?.length, 2);
+  assert.match(current, /Received output.*Search images current.*Received output.*session 5.*Search images current/);
+  assert.equal(current.match(/CURRENT_OUTPUT/g)?.length, 1);
+  assert.match(current, /incomplete/i);
+  assert.doesNotMatch(current, /earlier|TRACE_BODY/);
+
+  const notice = render(yieldOnly);
+  assert.match(notice, /No new output.*YIELD_NOTICE/);
+  assert.doesNotMatch(notice, /earlier|TRACE_BODY/);
+  assert.match(render(placeholder), /No new output/);
+  assert.match(render(stopped), /Script terminated/);
+  assert.match(render(raced), /Requested stop.*RACED_OUTPUT/);
+  assert.match(render(failed), /Script failed.*PARTIAL_OUTPUT/);
+
+  for (const delivery of [mismatched, conflictingProgram]) {
+    const unrelated = render(delivery);
+    assert.doesNotMatch(unrelated, /Received output|No new output|earlier/);
+    assert.match(unrelated, /UNRELATED_OUTPUT/);
+  }
+  assert.match(render(conflict), /Checked output.*session 5/);
+  assert.match(render(differentInput), /Checked output session 5.*BODY/);
+  assert.match(render(receipts), /Checked output session 5.*No new output.*session 6.*Shell session.*BODY/);
+  const partial = render(duplicate);
+  assert.match(partial, /No new output.*incomplete.*FAILURE_SUMMARY/);
+  assert.equal(partial.match(/Search current/g)?.length, 1);
+});
+
+test("standalone replay shows session outcomes and each web request once", async t => {
+  const { root, manager, emit, resolver, close } = await nestedSession();
+  t.after(close);
+  const string = { type: "string" }, number = { type: "number" };
+  const section = (properties: Record<string, { type: string }>) => ({
+    type: "array", items: { type: "object", properties, required: Object.keys(properties) },
+  });
+  manager.appendMessage({ ...readDeclaration, toolsAdded: [
+    { name: "process", description: "Interact with a shell session", parameters: { type: "object", required: ["session_id"],
+      properties: { session_id: number, chars: { ...string, description: "Nonempty input requires tty=true. Omit to read output." }, terminate: { type: "boolean" } } } },
+    { name: "browse", description: "Browse the web", parameters: { type: "object", properties: {
+      search_query: section({ q: string }), image_query: section({ q: string }), open: section({ ref_id: string }),
+      click: section({ ref_id: string, id: number }), find: section({ ref_id: string, pattern: string }),
+    } } },
+  ] });
+  const query = [{ q: "example" }];
+  const calls: ToolCall[] = [
+    { type: "toolCall", id: "stop", name: "process", arguments: { session_id: 2, terminate: true } },
+    { type: "toolCall", id: "image", name: "browse", arguments: { image_query: query } },
+    { type: "toolCall", id: "mixed", name: "browse", arguments: { search_query: query, image_query: query,
+      open: [{ ref_id: "page" }], click: [{ ref_id: "page", id: 0 }], find: [{ ref_id: "page", pattern: "text" }],
+      video_query: [{ q: "not a supported operation" }] } },
+  ];
+  for (const call of calls) {
+    manager.appendMessage(assistant(call));
+    manager.appendMessage({ role: "toolResult", toolCallId: call.id, toolName: call.name, isError: false, timestamp: 2,
+      content: [{ type: "text", text: "PROVIDER_RESULT" }], details: call.id === "stop" ? { termination: "already-exited" } : {} });
+  }
+  emit("session_start", { reason: "resume" });
+
+  const cards = calls.map(({ name, id, arguments: args }) => {
+    const renderer = resolver(name, () => undefined)!;
+    const context: RenderContext = { ...keybindings, args, state: {}, toolCallId: id, cwd: root, argsComplete: true,
+      executionStarted: true, isPartial: false, isError: false, durationMs: undefined, expanded: true, showImages: false,
+      outputPad: 1, lastComponent: undefined, invalidate() {} };
+    const card = renderer.renderCall!(args, theme, context);
+    const text = card.render(100).map(stripTerminalSequences).join(" ");
+    assert.equal(text.match(/PROVIDER_RESULT/g)?.length, 1, text);
+    return text;
+  });
+  assert.match(cards[0]!, /Already exited/);
+  assert.match(cards[1]!, /Search images example/);
+  const mixed = cards[2]!;
+  for (const action of ["Search example", "Search images example", "Open page", "Open link page · 0", "Find text · page", "Other input video_query"]) {
+    assert.ok(mixed.includes(action), mixed);
+  }
+  assert.doesNotMatch(mixed, /\d+ operations|not a supported operation/);
+});
+
 test("early Pi calls use the selected project's source visibility on the first frame", async t => {
   const { manager, emit, resolver, root, close } = await nestedSession();
   t.after(close);

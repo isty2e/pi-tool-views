@@ -102,9 +102,17 @@ export type FileChangeRequest = (
   | { readonly kind: "change.rename-file"; readonly path: string; readonly newPath: string; readonly intent: ApplyIntent }) & { readonly fileContext?: FileContext };
 export type RelativeWait = { readonly milliseconds: number };
 export type PollWait = RelativeWait | { readonly untilUtc: string };
-export type StdinRepresentation = { readonly encoding: "utf8" | "c-escaped-utf8" | "base64"; readonly text: string };
+export type StdinRepresentation = { readonly encoding: "utf8" | "base64"; readonly text: string };
+
+export function isBashCompatible(shell: string): boolean {
+  return /(?:^|[/\\])(?:bash|zsh|sh)(?:\.exe)?$/i.test(shell);
+}
+
 export type ShellRequest =
-  | { readonly kind: "shell.launch"; readonly command: string; readonly cwd?: string; readonly shell?: string; readonly login?: boolean; readonly pty?: boolean; readonly processTimeoutMs?: number; readonly wait?: RelativeWait }
+  // An omitted shell allows the usual syntax fallback. Null means the interpreter is unresolved.
+  | { readonly kind: "shell.launch"; readonly command: string; readonly cwd?: string; readonly shell?: string | null; readonly login?: boolean; readonly pty?: boolean; readonly processTimeoutMs?: number; readonly wait?: RelativeWait }
+  | { readonly kind: "session.unknown" }
+  | { readonly kind: "session.terminate"; readonly sessionId: number }
   | { readonly kind: "session.poll"; readonly sessionId: number; readonly wait?: PollWait }
   | { readonly kind: "session.send"; readonly sessionId: number; readonly input: StdinRepresentation; readonly wait?: RelativeWait };
 export type ProgramRequest =
@@ -151,7 +159,7 @@ export type WebRequest =
   | { readonly kind: "web.fetch"; readonly targets: UrlInput; readonly mode?: "readable" | "raw" | "answer"; readonly prompt?: string }
   | { readonly kind: "web.stored-slice"; readonly responseId: string; readonly selectors: StoredSelectors; readonly offsetUtf16?: number; readonly limitUtf16?: number }
   | { readonly kind: "web.stored-find"; readonly responseId: string; readonly selectors: StoredSelectors; readonly needles: readonly string[]; readonly mode: "exact" | "case-insensitive" | "fuzzy" }
-  | { readonly kind: "web.compound"; readonly actions: readonly WebAction[] };
+  | { readonly kind: "web.compound"; readonly actions: readonly WebAction[]; readonly additionalInputs?: readonly string[] };
 export type NavigationOperation = "definition" | "typeDefinition" | "declaration" | "references" | "hover" | "signatureHelp" | "implementation";
 export type CodeRequest =
   | { readonly kind: "code.navigation"; readonly operation: NavigationOperation; readonly target: PositionRequest }
@@ -182,6 +190,7 @@ export type OutlineEntry =
 export type FileMatchRow = { readonly kind: "line"; readonly text: string; readonly line1?: number; readonly identifier?: string; readonly role: "match" | "context" | "unreported" } | { readonly kind: "gap"; readonly text: string };
 export interface FileMatchGroup { readonly path: string; readonly annotation?: string; readonly rows: readonly [FileMatchRow, ...FileMatchRow[]] }
 export type ProcessObservation = { readonly state: "active"; readonly sessionId?: number } | { readonly state: "exited"; readonly exitCode?: number; readonly signal?: string };
+export type OutputReceipt = "received" | "empty";
 export interface ReportedChange { readonly path: string; readonly activity: "added" | "updated" | "deleted" | "moved"; readonly moveTo?: string }
 export type ApplicationOutcome = "reported-complete" | "reported-partial" | "reported-failure";
 export type ChangeScope = { readonly kind: "call" } | { readonly kind: "file"; readonly path: string; readonly moveTo?: string };
@@ -213,9 +222,9 @@ export type ResultPart =
   | { readonly kind: "notice"; readonly severity: "error" | "warning" | "info"; readonly text: string; readonly origin: "producer" | "host" };
 export interface ContentCaptureObservation { readonly producerTruncated?: boolean; readonly omittedBytes?: number; readonly fullOutputPath?: string; readonly logPath?: string }
 export interface TargetCoverageObservation { readonly kind: "fetch" | "diagnostics"; readonly completedTargets: number; readonly attemptedTargets: number }
-export interface ResultView { readonly parts: readonly [ResultPart, ...ResultPart[]]; readonly process?: ProcessObservation; readonly reportedFailure?: true; readonly contentCapture?: ContentCaptureObservation; readonly targetCoverage?: TargetCoverageObservation; readonly sourceSelection?: SourceSelection; readonly completeEditReceipt?: true }
+export interface ResultView { readonly parts: readonly [ResultPart, ...ResultPart[]]; readonly process?: ProcessObservation; readonly outputReceipt?: OutputReceipt; readonly termination?: "requested" | "already-exited"; readonly reportedFailure?: true; readonly contentCapture?: ContentCaptureObservation; readonly targetCoverage?: TargetCoverageObservation; readonly sourceSelection?: SourceSelection; readonly completeEditReceipt?: true }
 
 export interface FamilyProjection {
-  request(args: Json): RequestView;
+  request(args: Json | undefined): RequestView;
   result(result: SuppliedToolResult, request?: RequestView): ResultView;
 }
