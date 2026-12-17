@@ -1,5 +1,5 @@
 import { deflateRawSync, inflateRawSync } from "node:zlib";
-import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import type { Json, ReportedLocation, ResultPart, ScopedApplicationReport, SourceText } from "../presentation.ts";
@@ -236,14 +236,35 @@ export interface PreparedSource {
   readonly fallback: boolean;
 }
 
+// Pi’s Bash grammar looks for a function declaration at every word character.
+// On a plain line, a long, space-delimited word cannot be a keyword or affect its neighbors.
+function highlightLiteralBash(text: string): string[] | undefined {
+  const marker = "__TOOL_VIEWS_BARE_WORD__";
+  if (text.length < 512 || /[^\w ./+~:,@%=-]/.test(text) || text.includes(marker)) return undefined;
+
+  const words: string[] = [];
+  const compact = text.replace(/(^| )(\w{512,})(?= |$)/g, (_, space: string, word: string) => {
+    words.push(word);
+    return space + marker;
+  });
+  if (!words.length) return undefined;
+
+  const [line] = highlightCode(compact, "bash");
+  let index = 0;
+  const restored = line?.replaceAll(marker, () => words[index++] ?? marker);
+  return restored && stripTerminalSequences(restored) === text ? [restored] : undefined;
+}
+
 export function prepareSource(source: SourceText, path: string | undefined, numbered: boolean, theme: Theme,
   minimumLabelWidth = 0): PreparedSource {
   const raw = safeText(source.text, false);
   const language = source.language ?? (path ? getLanguageFromPath(path) : undefined);
   let highlighted: string[];
   let fallback = false;
-  try { highlighted = language ? highlightCode(raw, language) : raw.split("\n"); }
-  catch { highlighted = raw.split("\n"); fallback = true; }
+  try {
+    const literal = language === "bash" ? highlightLiteralBash(raw) : undefined;
+    highlighted = literal ?? (language ? highlightCode(raw, language) : raw.split("\n"));
+  } catch { highlighted = raw.split("\n"); fallback = true; }
 
   return measureSource(source, numbered, theme, minimumLabelWidth, highlighted, fallback);
 }
