@@ -26,7 +26,7 @@ export function suppliedResult(value: unknown, isError: boolean, durationMs?: nu
     ? Array.from({ length: raw.length }, (_, index) => suppliedContent(ownValue(raw, String(index))))
     : [{ kind: "unavailable" }];
   const details = toJson(ownValue(value, "details"));
-  const structuredContent = toJson(ownValue(value, "structuredContent"));
+  const structuredContent = structuredChannel(value);
 
   return {
     content,
@@ -72,6 +72,24 @@ export interface Sample {
   readonly partial: boolean;
   readonly error: boolean;
   readonly duration: number | undefined;
+}
+
+export interface DirectReport {
+  readonly sample: Sample;
+  readonly structuredContent: Json;
+}
+
+export function structuredChannel(value: unknown): Json | undefined {
+  return toJson(ownValue(value, "structuredContent"));
+}
+
+// Pi can drop the additional channel while recording. A corrected message wins as a whole.
+export function recordedResult(value: unknown, isError: boolean, duration: number | undefined, report?: DirectReport): SuppliedToolResult {
+  const result = suppliedResult(value, isError, duration);
+  if (!report || result.structuredContent !== undefined) return result;
+  const saved = captureSample(value, false, isError, duration);
+  if (!saved?.digest || saved.opaque || saved.digest !== report.sample.digest || saved.duration !== report.sample.duration) return result;
+  return { ...result, structuredContent: report.structuredContent };
 }
 
 // A bridge may reorder object keys, but not array elements.

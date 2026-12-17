@@ -83,13 +83,18 @@ test("stored child facts use the parent's declaration and preserve siblings inde
   const { reader, index, parameters } = fixture();
   reader.append({ role: "toolResult", toolCallId: "root", toolName: "codemode", isError: false, timestamp: 2, content: [{ type: "text", text: "output" }],
     nestedCalls: { complete: false, calls: [{ id: "c1", name: "read", arguments: { path: "a.ts" }, status: "ok" },
-      { id: "c2", name: "read", argumentsBytes: 9000, status: "ok" }] } });
+      { id: "c2", name: "read", argumentsBytes: 9000, status: "ok" },
+      { id: "c3", name: "read", argumentsBytes: 0, status: "ok" }] } });
   reader.append({ role: "system", content: "", timestamp: 3, toolsAdded: [{ name: "read", description: "later read", parameters }] });
   index.branch.refresh(reader);
   assert.deepEqual(index.associateChild("c1", "read")?.arguments, { path: "a.ts" });
   assert.equal(index.associateChild("c1", "read")?.declaration?.description, "old read");
   assert.equal(index.associateChild("c1", "read")?.settled, true);
   assert.equal(index.associateChild("c2", "read")?.arguments, undefined);
+  assert.equal(index.associateChild("c2", "read")?.omittedBytes, 9000);
+  const invalidSize = index.associateChild("c3", "read");
+  assert.ok(invalidSize?.settled);
+  assert.equal(invalidSize.omittedBytes, undefined);
   assert.equal(index.associateChild("c2", "read")?.declaration?.description, "old read");
 });
 

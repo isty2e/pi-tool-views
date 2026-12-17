@@ -15,7 +15,7 @@ import type { Json } from "../presentation.ts";
 import { InvocationContinuity, type CardOrigin, type ReloadHistory } from "./invocation-continuity.ts";
 import { advanceCard, newCard, repeatsDelivery } from "./card-attribution.ts";
 import type { CardObservation, CardState, Supply } from "./card-attribution.ts";
-import { captureSample, suppliedResult } from "./result.ts";
+import { captureSample, structuredChannel, suppliedResult } from "./result.ts";
 import { CallPreparations } from "./prepared.ts";
 import type { CallbackInput, CommittedPresentation, PreparedRequest } from "./prepared.ts";
 import type { BranchUpdate, CallSource, ChildSource } from "./source.ts";
@@ -120,8 +120,10 @@ export class ToolViewsRuntime {
 
   constructor(pi: ExtensionAPI, engine: PresentationEngine, observations = new FileObservations()) {
     this.pi = pi;
+    this.preparations = new CallPreparations(engine);
     this.services = {
-      ...engine, diffSyntax: this.diffSyntax, choices: this.localChoices,
+      ...engine, indexedProjection: this.preparations.indexedProjection,
+      diffSyntax: this.diffSyntax, choices: this.localChoices,
       settings: () => this.store?.effective ?? defaults, initialSettings: () => this.store?.committed ?? defaults,
       get home() { return homedir(); }, now: () => Date.now(),
       stopWatching: ref => {
@@ -129,7 +131,6 @@ export class ToolViewsRuntime {
         this.unsettledRows.delete(ref);
       },
     };
-    this.preparations = new CallPreparations(engine);
     this.observations = observations;
   }
 
@@ -264,7 +265,8 @@ export class ToolViewsRuntime {
       }
       const { parentToolCallId: parent, toolCallId: id, toolName: name } = event;
       this.source.execution(parent, id, name, false, event.isError,
-        this.source.samples.observe(event.result, false, event.isError, event.durationMs), event.durationMs);
+        this.source.samples.observe(event.result, false, event.isError, event.durationMs), event.durationMs,
+        parent === undefined ? structuredChannel(event.result) : undefined);
       this.reconcile(this.byId([id]));
     }));
     this.stops.push(this.pi.on("turn_end", (event, ctx) => this.finishTurn(ctx, event)));
@@ -284,6 +286,7 @@ export class ToolViewsRuntime {
     }));
     this.stops.push(this.pi.on("session_compact", (_event, ctx) => this.reconcile(this.affected(this.refresh(ctx)))));
     this.stops.push(this.pi.on("session_tree", (_event, ctx) => {
+      this.source.clearDirectReports();
       this.refresh(ctx);
       this.reconcile(this.activeRows);
     }));
@@ -440,7 +443,7 @@ export class ToolViewsRuntime {
     const evidence = this.source.evidence(pi.origin, pi.input, pi.state.binding, input);
     const check = evidence.check;
     const direct = check.kind === "present" && check.invocation.kind === "direct" ? check.invocation.source : undefined;
-    const prepared = direct && this.preparations.capture(direct, this.source.branch.readResult, current);
+    const prepared = direct && this.preparations.capture(direct, this.source.branch.readResult, current, evidence.directReport);
     const state = advanceCard(pi.state, observation, evidence, prepared?.result, prepared);
     if (state.retired) {
       row.retire();
@@ -454,7 +457,17 @@ export class ToolViewsRuntime {
     if (this.canSkipUnrelated(pi)) this.unsettledRows.delete(record.ref);
     else this.unsettledRows.add(record.ref);
 
-    const changed = row.publish(state.frame, state.edition, state.frame.kind === "attributed" ? prepared : undefined,
+    let frame = state.frame;
+    const { binding } = state;
+    if (frame.kind === "attributed" && !frame.result && !frame.isPartial && binding?.kind === "child"
+        && binding.source.arguments !== undefined && binding.parent.resultEntryId !== undefined) {
+      const parent = this.preparations.capture(binding.parent, this.source.branch.readResult);
+      const child = binding.source;
+      // Capture now, but do not project the parent and all its children at mount.
+      frame = { ...frame, get recordedOutcome() { return parent.cell()?.activity.get(child)?.outcome; } };
+    }
+
+    const changed = row.publish(frame, state.edition, frame.kind === "attributed" ? prepared : undefined,
       state.suspended.size > 0 || check.kind === "unavailable");
     if (changed && state.binding && state.frame.kind === "attributed" && state.frame.result && this.retainedObservations.size) {
       this.applyObservations(row, state.binding.source);

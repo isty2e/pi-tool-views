@@ -60,6 +60,12 @@ test("target context overrides call context while ordinary path spelling stays l
   const prepared = new CallPreparations({ compile: compileProjection, compare: buildDiffPresentation }).prepare(declaration, input);
   const files = prepareFiles(prepared, directory);
   assert.deepEqual(files.targets.map(target => target.before), ["one", "two"].map(name => ({ kind: "local", absolutePath: resolve(directory, "packages", name, "a.ts") })));
+  const uncertain = new CallPreparations({ compile: compileProjection, compare: buildDiffPresentation }).prepare(declaration, {
+    ...input, edits: [{ ...input.edits[0], root: null }, input.edits[1]!],
+  });
+  const mixed = prepareFiles(uncertain, directory);
+  assert.equal(mixed.targets[0]?.before.kind, "unresolved");
+  assert.deepEqual(mixed.targets[1]?.before, files.targets[1]?.before);
   assert.deepEqual(input, before);
   assert.deepEqual(fileReference("'@name.ts'", directory), { kind: "local", absolutePath: resolve(directory, "'@name.ts'") });
 });

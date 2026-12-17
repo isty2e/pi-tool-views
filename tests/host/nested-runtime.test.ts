@@ -440,6 +440,9 @@ test("standalone cells show each round's recorded calls and keep cumulative trac
     { name: "web_run", description: "Browse", parameters: { type: "object", properties: {
       search_query: queries, image_query: queries, open: queries, click: queries, find: queries,
     } } },
+    { name: "exec_command", description: "", parameters: { type: "object", properties: { cmd: string }, required: ["cmd"] } },
+    { name: "run_or_inspect", description: "", parameters: { type: "object", required: ["cmd"],
+      properties: { cmd: string, tty: { type: "boolean" }, dry_run: { type: "boolean" } } } },
     { name: "write_stdin", description: "Shell", parameters: { type: "object", required: ["session_id"],
       properties: { session_id: { type: "number" }, chars: string } } },
   ] });
@@ -477,12 +480,59 @@ test("standalone cells show each round's recorded calls and keep cumulative trac
   const duplicate = record(resume, "result", ["FAILURE_SUMMARY"], { complete: true, calls: [first, first, second] }, { nestedFailureSummary: true });
   const raced = record({ ...resume, terminate: true }, "result", ["RACED_OUTPUT"]);
   const secondPoll = { ...poll, id: "e", arguments: { session_id: 6 } };
+  const input = { cmd: "build" };
+  const launch = { name: "exec_command", status: "ok" as const, argumentsBytes: Buffer.byteLength(JSON.stringify(input)) };
+  const commandTrace = { name: launch.name, status: "done", input, result: { details: { exit_code: 7, output: "PRIVATE_BODY" } } };
+  const launches = record(resume, "result", ["BODY"], { complete: false, calls: [
+    { ...launch, id: "no-trace" }, { ...launch, id: "exited" }, { ...launch, id: "preview" },
+    { ...launch, id: "exit-only" },
+    { name: launch.name, id: "running", status: "ok", arguments: { cmd: "job" } },
+  ] }, { traces: [
+    { ...commandTrace, nativeCallIds: ["exited"] },
+    { name: launch.name, status: "done", nativeCallIds: ["exit-only"], result: { details: { exit_code: 2 } } },
+    { ...commandTrace, nativeCallIds: ["preview"], preview: true },
+    { ...commandTrace, nativeCallIds: ["running"], input: { cmd: "job" }, result: { details: { session_id: 17, output: "" } } },
+  ] });
+
+  // Both inputs have the same recorded byte count but select different actions.
+  const inspect = { cmd: "check", dry_run: true }, execute = { cmd: "make", dry_run: false };
+  const choice = { name: "run_or_inspect", status: "ok" as const, argumentsBytes: Buffer.byteLength(JSON.stringify(inspect)) };
+  const choices = record(resume, "result", ["BODY"], { complete: false, calls: [
+    { ...choice, id: "unknown" }, { ...choice, id: "inspect" }, { ...choice, id: "execute" },
+    { name: choice.name, id: "retained", status: "ok", arguments: execute },
+  ] }, { traces: [
+    { ...commandTrace, name: choice.name, nativeCallIds: ["inspect"], input: inspect },
+    { ...commandTrace, name: choice.name, nativeCallIds: ["execute"], input: execute },
+    { ...commandTrace, name: choice.name, nativeCallIds: ["retained"], input: execute },
+  ] });
+
+  const invalid = { cmd: [] };
+  const contradicted = record(resume, "result", ["BODY"], { complete: false, calls: [
+    { ...launch, id: "bad-input", argumentsBytes: Buffer.byteLength(JSON.stringify(invalid)) },
+  ] }, { traces: [{ ...commandTrace, nativeCallIds: ["bad-input"], input: invalid }] });
+  const retainedPoll = record(resume, "result", ["BODY"], { complete: true, calls: [poll] }, { traces: [
+    { name: poll.name, status: "done", nativeCallIds: [poll.id], result: { details: { output: "" } } },
+  ] });
+  const failures = record(resume, "result", ["BODY"], { complete: false, calls: [
+    { ...launch, id: "failed", status: "error" }, { ...poll, status: "error" },
+    { ...launch, id: "disagree", status: "error" }, { ...launch, id: "zero", status: "error" },
+    { ...launch, id: "signal", status: "error" },
+  ] }, { traces: [
+    { ...commandTrace, nativeCallIds: ["failed"], result: { ...commandTrace.result, isError: true } },
+    { ...trace(poll), result: { isError: true, details: { exitCode: 3, output: "", termination: "requested" } } },
+    { ...commandTrace, nativeCallIds: ["disagree"], result: { isError: false, details: { exitCode: 11 } } },
+    { ...commandTrace, nativeCallIds: ["zero"], result: { isError: true, details: { exitCode: 0 } } },
+    { ...commandTrace, nativeCallIds: ["signal"], result: { isError: true, details: { signal: "SIGTERM" } } },
+  ] });
   const rawPoll = { ...poll, arguments: { ...poll.arguments, chars: null } };
   const differentInput = record(resume, "result", ["BODY"], { complete: true, calls: [rawPoll] }, { traces: [trace(poll)] });
-  const receipts = record(resume, "result", ["BODY"], { complete: false, calls: [poll, secondPoll,
-    { id: "f", name: poll.name, status: "ok", argumentsBytes: 12000 }] }, { traces: [
+  const thirdPoll = { ...poll, id: "g", arguments: { session_id: 7 } };
+  const receipts = record(resume, "result", ["BODY"], { complete: false, calls: [poll, secondPoll, thirdPoll,
+    { id: "f", name: poll.name, status: "ok", argumentsBytes: Buffer.byteLength(JSON.stringify(poll.arguments)) }] }, { traces: [
     { ...trace(poll), result: { details: { output: "data" }, structuredContent: { sessionId: 42 } } },
+    { ...trace(thirdPoll), result: { details: { output: "" }, structuredContent: { output: "data" } } },
     { ...trace(secondPoll), result: { structuredContent: { sessionId: 6, output: "" } } },
+    { ...trace({ ...poll, id: "f" }), result: { details: { session_id: 5, output: "" } } },
   ] });
   emit("session_start", { reason: "resume" });
 
@@ -523,10 +573,123 @@ test("standalone cells show each round's recorded calls and keep cumulative trac
   }
   assert.match(render(conflict), /Checked output.*session 5/);
   assert.match(render(differentInput), /Checked output session 5.*BODY/);
-  assert.match(render(receipts), /Checked output session 5.*No new output.*session 6.*Shell session.*BODY/);
+  assert.match(render(retainedPoll), /No new output session 5.*BODY/);
+  assert.match(render(contradicted), /\bRan\b.*BODY/);
+  assert.doesNotMatch(render(contradicted), /exit 7|PRIVATE_BODY/);
+  const failedCalls = render(failures);
+  assert.match(failedCalls, /Run failed build · exit 7.*Output check failed session 5 · exit 3/);
+  assert.match(failedCalls, /Run failed build · signal SIGTERM/);
+  assert.doesNotMatch(failedCalls, /exit (?:0|11)\b|No new output|PRIVATE_BODY|Stop requested/);
+  const checks = render(receipts);
+  assert.match(checks, /Checked output session 5.*No new output.*session 6.*Checked output session 7.*Shell session.*BODY/);
+
+  const actions = render(choices);
+  assert.equal(actions.match(/Called run_or_inspect/g)?.length, 3, actions);
+  assert.equal(actions.match(/Run failed make · exit 7/g)?.length, 1, actions);
+  assert.doesNotMatch(actions, /\bRan\b|Run failed check|PRIVATE_BODY/);
+
+  const commands = render(launches);
+  assert.equal(commands.match(/\bRan\b/g)?.length, 2);
+  assert.match(commands, /Run failed build · exit 7/);
+  assert.match(commands, /Run failed · exit 2/);
+  assert.match(commands, /Started job/);
+  assert.doesNotMatch(commands, /PRIVATE_BODY|Called exec_command/);
   const partial = render(duplicate);
   assert.match(partial, /No new output.*incomplete.*FAILURE_SUMMARY/);
   assert.equal(partial.match(/Search current/g)?.length, 1);
+});
+
+test("call-only child titles share recorded outcomes but never borrow results", async t => {
+  const compile = t.mock.fn(compileProjection);
+  const { root, manager, emit, resolver, close } = await nestedSession(compile);
+  t.after(close);
+  const string = { type: "string" };
+  manager.appendMessage({ ...readDeclaration, toolsAdded: [
+    { name: "exec", description: "Run JavaScript that calls tools.",
+      parameters: { type: "object", properties: { code: string }, required: ["code"] } },
+    { name: "exec_command", description: "Run", parameters: { type: "object", properties: { cmd: string }, required: ["cmd"] } },
+    { name: "write_stdin", description: "Shell", parameters: { type: "object", required: ["session_id"],
+      properties: { session_id: { type: "number" }, chars: string } } },
+  ] });
+  const parent: ToolCall = { type: "toolCall", id: "parent", name: "exec", arguments: { code: "example()" } };
+  manager.appendMessage(assistant(parent));
+  const launch = { id: "run", name: "exec_command", arguments: { cmd: "one" }, status: "ok" as const };
+  const poll = (id: number) => ({ id: String(id), name: "write_stdin", arguments: { session_id: id, chars: "" }, status: "ok" as const });
+  const failed = poll(31), exited = poll(32), foreign = poll(33), clipped = poll(34);
+  const extended = { ...launch, id: "added", arguments: { cmd: "two", session_id: 17 } };
+  const uncertain = { ...poll(35), arguments: { session_id: 35, chars: "", cmd: "not a launch" } };
+  type Child = typeof launch | typeof failed;
+  type Report = Record<string, string | number>;
+  const trace = (child: Child, details: Report, structuredContent?: Report) => ({
+    nativeCallIds: [child.id], status: "done", name: child.name, input: child.arguments,
+    result: { content: [{ type: "text", text: "PRIVATE_TRACE" }], details, ...(structuredContent && { structuredContent }) },
+  });
+  const details = { codeMode: true, cellId: "cell", status: "result", traces: [
+    trace(launch, { failure_message: "REJECTED" }),
+    trace(extended, { failure_message: "REJECTED" }),
+    trace(uncertain, { session_id: 35, failure_message: "REJECTED", exit_code: 9 }),
+    trace(failed, { session_id: 31, output: "" }, { failureMessage: "REJECTED" }),
+    trace(exited, { session_id: 32, output: "PRIVATE_OUTPUT", exit_code: 11 }),
+    trace(foreign, { failureMessage: "FOREIGN", session_id: 77 }),
+    { ...trace(clipped, { session_id: 34, failure_message: "REJECTED", exit_code: 9 }), preview: true },
+  ] };
+  const message: ToolResultMessage = { role: "toolResult", toolCallId: parent.id, toolName: parent.name, timestamp: 2,
+    content: [{ type: "text", text: "PARENT_BODY" }], isError: false, details,
+    nestedCalls: { complete: true, calls: [launch, failed, exited, foreign, clipped, extended, uncertain] } };
+  const entry = manager.getEntry(manager.appendMessage(message));
+  assert.ok(entry?.type === "message");
+  emit("session_start", { reason: "resume" });
+
+  const paint = (card: Component) => card.render(100).map(stripTerminalSequences).join("\n");
+  function mount(child: Child, isError = false) {
+    const renderer = resolver(child.name, () => undefined)!;
+    const context: RenderContext = { ...keybindings, args: { ...child.arguments }, state: {}, toolCallId: child.id, cwd: root,
+      argsComplete: true, executionStarted: true, isPartial: false, isError, durationMs: undefined, expanded: true,
+      showImages: false, outputPad: 1, lastComponent: undefined, invalidate() {} };
+    const card = renderer.renderCall!(context.args, theme, context);
+    return { card, renderer, context };
+  }
+
+  const first = mount(launch), second = mount(launch, true);
+  const check = mount(failed), output = mount(exited), other = mount(foreign, true), preview = mount(clipped);
+  const extra = mount(extended), session = mount(uncertain);
+  assert.equal(compile.mock.callCount(), 0);
+  for (const { card } of [first, second, check, output, other, preview, extra, session]) {
+    assert.doesNotMatch(paint(card), /PRIVATE_|PARENT_BODY|REJECTED|FOREIGN/);
+  }
+  assert.match(paint(first.card), /× Run failed one/);
+  assert.match(paint(second.card), /× Run failed one/);
+  assert.match(paint(check.card), /× Output check failed session 31/);
+  assert.match(paint(output.card), /× Received output · exit 11 session 32/);
+  assert.match(paint(other.card), /✓ Checked output session 33/);
+  assert.match(paint(preview.card), /× Output check failed session 34/);
+  assert.match(paint(extra.card), /× Run failed two/);
+  assert.match(paint(session.card), /× Shell session failed/);
+  assert.doesNotMatch(paint(session.card), /exit 9|Output check/);
+
+  const body = first.renderer.renderResult!({ content: [{ type: "text", text: "LOCAL_BODY" }], details: undefined },
+    { expanded: true, isPartial: false }, theme, first.context);
+  assert.match(paint(first.card), /✓ Ran one/);
+  assert.match(paint(body), /LOCAL_BODY/);
+  assert.match(paint(second.card), /× Run failed one/);
+  assert.doesNotMatch(paint(second.card), /LOCAL_BODY/);
+  assert.equal(compile.mock.callCount(), 3, "one projection per declaration across recorded activity and child placements");
+
+  emit("message_start", { message });
+  assert.equal(paint(second.card), "");
+  entry.message = { ...message, details: { ...details, traces: [
+    trace(launch, { exit_code: 0 }), trace(failed, { output: "" }),
+    trace(exited, { exit_code: 9 }), trace(exited, { exit_code: 10 }),
+    { ...trace(foreign, { failure_message: "WRONG" }), input: failed.arguments },
+    trace(uncertain, { session_id: 77, failure_message: "FOREIGN", exit_code: 9 }),
+  ] } };
+  emit("message_end", { message: entry.message });
+  emit("turn_end", {});
+  assert.match(paint(second.card), /✓ Ran one/);
+  assert.match(paint(check.card), /✓ No new output session 31/);
+  assert.match(paint(output.card), /✓ Checked output session 32/);
+  assert.match(paint(other.card), /✓ Checked output session 33/);
+  assert.doesNotMatch(paint(session.card), /failed|exit 9|FOREIGN/);
 });
 
 test("standalone replay shows session outcomes and each web request once", async t => {
@@ -1315,6 +1478,26 @@ test("a bare end, a reused array or a copy cannot prove execution of a revised r
   one.deliver("replay");
   assert.doesNotMatch(one.paint(), /replay/);
   assert.doesNotMatch(two.paint(), /verified/);
+});
+
+test("a consumer can revise a declaration in place when it replaces a nested snapshot", async t => {
+  const { emit, mount } = await recordedSession(t);
+  emit("session_start", {});
+  const card = mount("owned", "item.ts", "local");
+  const parts = (card.call as RowComponent)[compositionParts];
+  const { description, parameters } = readDeclaration.toolsAdded[0]!;
+  const declaration = { description, input: { kind: "json" as const, schema: structuredClone(parameters) } };
+  const publish = () => {
+    assert.ok(parts.admitNested({ identity: "own", arguments: { path: "item.ts" }, complete: true, declaration,
+      result: { content: [], isError: false } }));
+    return parts.header.render(100).map(stripTerminalSequences).join("\n");
+  };
+
+  assert.match(publish(), /Read item\.ts/);
+  declaration.input.schema.properties.path.type = "number";
+  const revised = publish();
+  assert.match(revised, /item\.ts/);
+  assert.doesNotMatch(revised, /Read item\.ts/);
 });
 
 test("a late hint cannot reactivate a removed child, but an explicit snapshot can take over", async t => {

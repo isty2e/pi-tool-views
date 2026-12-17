@@ -11,7 +11,7 @@ model {
       description 'src/host/source.ts indexes direct slots, parent and child occurrences, result entries and the declarations available at each request. It applies checkpoints and context edits in branch order.'
     }
     continuity = component 'Invocation continuity' {
-      description 'src/host/invocation-continuity.ts tracks parent edges separately from senders on each route. A pinned delivery can confirm a live request when Pi keeps only its byte count. src/host/result.ts tracks array identity separately from sample fingerprints and completion times. src/host/parent-writes.ts reconciles notices with stored records and keeps corrections in force even when no card is mounted.'
+      description 'src/host/invocation-continuity.ts tracks parent edges separately from senders on each route. A pinned delivery can confirm a live request when Pi keeps only its byte count. A live direct route can also identify a final channel omitted by Pi. src/host/result.ts checks the recorded delivery against the event fingerprint and completion time. src/host/parent-writes.ts reconciles notices with stored records and keeps corrections in force even when no card is mounted.'
     }
     attribution = component 'Card attribution' {
       description 'src/host/card-attribution.ts binds one placement, matches receipts to execution progress and selects the fields it may display. It performs no I/O.'
@@ -25,8 +25,8 @@ model {
     sourceLayout = component 'Result source layout' {
       description 'src/display/text.ts measures a highlighted block. Previews keep the styled ends and the hidden count and maximum width, with compressed syntax paint for disclosure. A missed preview becomes a full layout until invalidation.'
     }
-    preparations = component 'Direct presentations' {
-      description 'src/host/prepared.ts captures a direct request and its saved result. Placements share the projection and diff when first needed.'
+    preparations = component 'Call preparation' {
+      description 'src/host/prepared.ts reuses projections by indexed declaration and tool name. Direct placements with the same report evidence share a presentation on demand. Linked child titles can read their recorded outcomes without adopting the parent’s result.'
     }
     presentation = component 'Presentation and diffs' {
       description 'src/projection, src/operations.ts and src/diff/compose.ts interpret supplied facts and plan change views without host I/O.'
@@ -52,7 +52,7 @@ model {
     preparations -> source 'Reads the indexed result only during capture'
     preparations -> presentation 'Projects and compares once per shared snapshot'
     presentation -> comparison 'Refines selected changes under the plan budget'
-    row -> preparations 'Requests the presentation for the published snapshot'
+    row -> preparations 'Requests a direct presentation or a projection for an indexed child'
     row -> presentation 'Projects live, nested and consumer-supplied facts and plans diffs'
     parts -> row 'Exposes slots, controls and per-card snapshot admission'
     row -> sourceLayout 'Lays out a published source part at the requested width and preview window'

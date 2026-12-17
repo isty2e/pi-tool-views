@@ -2,7 +2,7 @@ import { createInitialSystemMessage, getCurrentTools } from "@earendil-works/pi-
 import type { AssistantMessage, SystemMessage, Tool, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { buildSessionProjection } from "@earendil-works/pi-coding-agent";
 import type { CompactionEntry, ContextEditEntry, SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
-import { effectiveDeclaration, suppliedResult } from "./result.ts";
+import { effectiveDeclaration, recordedResult, type DirectReport } from "./result.ts";
 import { toJson } from "../json.ts";
 import type { EffectiveDeclaration, Json, SuppliedToolResult } from "../presentation.ts";
 
@@ -374,12 +374,12 @@ export class SourceIndex {
     } catch { return undefined; }
   }
 
-  readonly readResult = (source: CallSource): StoredResult | undefined => {
+  readonly readResult = (source: CallSource, report?: DirectReport): StoredResult | undefined => {
     const id = source.resultEntryId;
     if (id === undefined || this.calls.get(source.key) !== source) return undefined;
     const message = this.results.get(id)?.message.deref();
     if (message?.toolCallId !== source.call.id || message.toolName !== source.call.name) return undefined;
-    const result = suppliedResult(message, message.isError, message.durationMs);
+    const result = recordedResult(message, message.isError, message.durationMs, report);
     if (!message.nestedCalls || this.writeHints) return result;
     const calls = [...this.knownChildren(source.key)];
     const complete = message.nestedCalls.complete === true && calls.length === message.nestedCalls.calls?.length;
@@ -594,11 +594,12 @@ export class SourceIndex {
       let args: Json | undefined;
       try { args = toJson(record.arguments); } catch { args = undefined; }
       const settled = record.status === "ok" || record.status === "error";
-      const { durationMs } = record;
+      const { durationMs, argumentsBytes } = record;
+      const omitted = nested.complete === false && record.arguments === undefined && argumentsBytes !== undefined
+        && Number.isSafeInteger(argumentsBytes) && argumentsBytes > 0;
       const child: ChildSource = { key: JSON.stringify([source.key, "child", record.id, record.name]), parentKey: source.key, rootParentId: source.call.id,
         id: record.id, name: record.name, arguments: args,
-        ...(nested.complete === false && record.arguments === undefined && record.argumentsBytes !== undefined
-          ? { omittedBytes: record.argumentsBytes } : {}),
+        ...(omitted ? { omittedBytes: argumentsBytes } : {}),
         declaration: this.childDeclaration(source, record.name, conflicts),
         settled, ...(settled ? { isError: record.status === "error" } : {}),
         ...(settled && durationMs !== undefined && Number.isFinite(durationMs) && durationMs >= 0

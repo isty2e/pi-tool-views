@@ -10,7 +10,7 @@ import { terminalControls } from "./terminal-controls.ts";
 export function applicationText(report: ScopedApplicationReport): string {
   const target = report.scope.kind === "call" ? "Call" : report.scope.path + (report.scope.moveTo ? ` → ${report.scope.moveTo}` : "");
   const outcome = report.outcome === "reported-complete" ? "reported complete"
-    : report.outcome === "reported-partial" ? "reported partial result" : "reported failure";
+    : report.outcome === "reported-partial" ? "reported partial result" : report.partialEffects ? "reported failure with possible partial changes" : "reported failure";
   return `${target}: ${outcome}`;
 }
 

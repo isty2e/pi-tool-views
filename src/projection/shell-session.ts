@@ -1,26 +1,26 @@
 import type { ShellRequest } from "../presentation.ts";
-import { activeControls, possible, scalar, stringFacet, type Control } from "./control-options.ts";
+import { accepts, activeControls, directObject, possible, scalar, stringFacet, type Control } from "./control-options.ts";
 import type { RequestMatch } from "./request.ts";
-import { actionArguments, numberAt, object, required, schemaProperties, stringAt, type Schema } from "./schema.ts";
+import { numberAt, object, required, schemaProperties, stringAt, type Schema } from "./schema.ts";
 
 const options = new Map<string, Control>([
 	["terminate", "boolean"], ["yield_time_ms", "number"], ["yield_until", "deadline"],
 	["max_output_tokens", "number"], ["max_output_bytes", "number"],
 ]);
-const unknownSession = { kind: "session.unknown" } as const;
+const unknownSession = { kind: "session.unknown", sessionId: null } as const;
 
 export function matchStdin(schema: Schema): RequestMatch | undefined {
 	const properties = schemaProperties(schema);
 	if (!properties || (!required(schema, "session_id") && !required(schema, "sessionId"))) return undefined;
 	const controls = new Map(options);
 	let id: string | undefined, text: string | undefined, bytes: string | undefined;
-	let ambiguous = false;
+	let ambiguousTarget = false, ambiguousInput = false;
 	for (const [key, raw] of Object.entries(properties)) {
 		if (raw === false) continue;
 		const field = object(raw) ?? {};
 		if (key === "session_id" || key === "sessionId") {
 			if (!possible(field, "number")) continue;
-			if (id || !required(schema, key) || !scalar(field, "number")) ambiguous = true;
+			if (id || !required(schema, key)) ambiguousTarget = true;
 			if (required(schema, key)) id = key;
 			controls.set(key, "number");
 			continue;
@@ -31,38 +31,43 @@ export function matchStdin(schema: Schema): RequestMatch | undefined {
 			text = key;
 			controls.set(key, "text");
 		} else if (key === "chars_b64" || (key === "binary" && stringFacet(field, "contentEncoding") === "base64")) {
-			if (bytes) ambiguous = true;
+			if (bytes) ambiguousInput = true;
 			bytes = key;
 			controls.set(key, "bytes");
 		} else {
-			ambiguous = true;
+			ambiguousInput = true;
 		}
 	}
 	if (!id || (!text && !bytes)) return undefined;
 	const target = id;
+	const targetField = object(properties[target]);
+	const targetKnown = !ambiguousTarget && directObject(schema) && scalar(targetField, "number");
+	const alternate = target === "session_id" ? "sessionId" : "session_id";
 
 	return {
-		family: "session",
+		family: "session", recordedAction: null,
 		incompleteRequest: unknownSession,
 		construct(args): ShellRequest {
-			const supplied = actionArguments(args, schema);
-			if (ambiguous || !supplied) return unknownSession;
-			const values = activeControls(schema, supplied, controls);
-			if (!values) return unknownSession;
-			const sessionId = numberAt(values, target);
-			if (sessionId === undefined || !Number.isSafeInteger(sessionId)) return unknownSession;
+			const supplied = object(args);
+			if (!targetKnown || !supplied || supplied[alternate] != null) return unknownSession;
+			const sessionId = numberAt(supplied, target);
+			if (sessionId === undefined || !Number.isSafeInteger(sessionId) || sessionId < 0 || !accepts(targetField, sessionId)) return unknownSession;
+
+			const unresolved = { kind: "session.unknown", sessionId } as const;
+			const values = ambiguousInput ? undefined : activeControls(schema, supplied, controls);
+			if (!values) return unresolved;
 			if (values.terminate === true) {
-				return Object.keys(values).length === 2 ? { kind: "session.terminate", sessionId } : unknownSession;
+				return Object.keys(values).length === 2 ? { kind: "session.terminate", sessionId } : unresolved;
 			}
 
 			const chars = text && stringAt(values, text), encoded = bytes && stringAt(values, bytes);
 			const until = stringAt(values, "yield_until"), ms = numberAt(values, "yield_time_ms");
 			if (until !== undefined) {
-				if (ms !== undefined || chars || encoded?.trim() || !isRfc3339Utc(until)) return unknownSession;
+				if (ms !== undefined || chars || encoded?.trim() || !isRfc3339Utc(until)) return unresolved;
 				return { kind: "session.poll", sessionId, wait: { untilUtc: until } };
 			}
 			const wait = ms !== undefined ? { wait: { milliseconds: ms } } : {};
-			if (chars && encoded?.trim()) return unknownSession;
+			if (chars && encoded?.trim()) return unresolved;
 			if (chars) return { kind: "session.send", sessionId, input: { encoding: "utf8", text: chars }, ...wait };
 			if (encoded?.trim()) return { kind: "session.send", sessionId, input: { encoding: "base64", text: encoded }, ...wait };
 			return { kind: "session.poll", sessionId, ...wait };

@@ -64,6 +64,10 @@ test("structured anchor operations keep their declared line and a blank insertio
 			} } },
 		},
 	} } });
+	const items = [{ op: "delete", anchor: { line: 5, hash: "hT0" }, end: null }];
+	assert.equal(anchored.request({ path: "a", edits: items }).kind, "change.replacements");
+	assert.equal(anchored.request({ path: "a", edits: JSON.stringify(items) }).kind, "uninterpreted");
+
 	const result = anchored.request({ path: "a", edits: [
 		{ op: "delete", anchor: { line: 5, hash: "hT0" } }, { op: "append", body: [""] },
 	] });

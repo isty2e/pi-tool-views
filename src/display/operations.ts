@@ -22,12 +22,16 @@ export function operationTitle(operation: OperationView): { readonly label: stri
 }
 
 export function queryObservationLines(observation: QueryObservation, width: number, theme: Theme): string[] {
+  const answer = observation.answer?.trim() ? observation.answer : undefined;
+  const error = observation.error?.trim() ? observation.error : undefined;
   return [
-    ...(observation.answer ? wrap(observation.answer, width) : []),
-    ...(observation.error ? wrap(observation.error, width).map(line => theme.fg("error", line)) : []),
+    ...(answer ? wrap(answer, width) : []),
+    ...(error ? wrap(error, width).map(line => theme.fg("error", line)) : []),
+    ...(!answer && !error && observation.sources?.length === 0
+      ? wrap("No sources returned", width).map(line => theme.fg("dim", line)) : []),
     ...(observation.sources?.flatMap(source => [
-      ...wrap(source.title ? `${source.title} · ${source.url}` : source.url, width),
-      ...(source.snippet ? wrap(source.snippet, width) : []),
+      ...wrap(source.title?.trim() ? `${source.title} · ${source.url}` : source.url, width),
+      ...(source.snippet?.trim() ? wrap(source.snippet, width) : []),
     ]) ?? []),
   ];
 }

@@ -53,6 +53,13 @@ test("outline results show ordered files and nested symbols with corroborated re
 	] }) + suffix);
 });
 
+test("blank signatures do not hide usable symbol names", () => {
+	const output = supplied({ outline: [{ path: "a.ts", items: [{ name: "counter", signature: "  " }] }] });
+	const part = projection.result(output, request).parts.find(item => item.kind === "code-outline");
+	assert.ok(part);
+	assert.match(outlineLines(part, 80, theme, "/home").join(" "), /counter/);
+});
+
 test("partial, conflicting and unrecognized records remain visible without inventing positions", () => {
 	const range = { start: { line: 8, column: 0 }, end: { line: 10, column: 1 } };
 	const original = supplied({ outline: [

@@ -134,4 +134,8 @@ test("calls share the schema interpretation, not arguments, and use a replacemen
   const other = { description: "Record a value.", input: { kind: "json", schema: { type: "object" } } } as const;
   assert.equal(prepare.request({ ...call, declaration: other }).request.kind, "uninterpreted");
   assert.equal(compilations, 2);
+
+  prepare.reset();
+  assert.equal(prepare.request({ ...call, declaration: other }).request.kind, "uninterpreted");
+  assert.equal(compilations, 3);
 });

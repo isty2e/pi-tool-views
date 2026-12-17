@@ -853,6 +853,62 @@ test("a bridge copy keeps an uncontested result without borrowing an interpretat
   assert.doesNotMatch(frame, /NOT_THE_CALLBACK/);
 });
 
+test("Pi narrowing a live final report does not erase conflicts or add channels to replay", async t => {
+  const name = "write_stdin", id = "session";
+  const host = unstarted(SessionManager.inMemory("/fixture"), name);
+  t.after(host.dispose);
+  const { manager, emit, delegate } = host;
+  manager.appendMessage({ role: "system", content: "", timestamp: 0, toolsAdded: [{ name, description: "Shell",
+    parameters: { type: "object", required: ["session_id"], properties: { session_id: { type: "integer" }, chars: { type: "string" } } } }] });
+  emit({ type: "session_start", reason: "startup" });
+  const ui = interactive(manager, delegate);
+  const edge = { toolCallId: id, toolName: name };
+  const report = { ...result(""), details: { session_id: 11, output: "" } };
+
+  async function run(channel?: Record<string, unknown>, replacement?: string) {
+    const args = { session_id: 11, chars: "" };
+    const message = assistant({ type: "toolCall", id, name, arguments: args });
+    const both = async <T extends { type: string }>(event: T) => { emit(event); await ui.dispatch(event); };
+    emit({ type: "agent_start" });
+    emit({ type: "message_start", message });
+    await both({ type: "message_update", message });
+    await both({ type: "message_end", message });
+    const messageEntryId = manager.appendMessage(message);
+    await both({ type: "tool_execution_start", ...edge, args });
+    const terminal = { ...report, ...(channel && { structuredContent: channel }) };
+    await both({ type: "tool_execution_end", ...edge, result: terminal, isError: false, durationMs: 6 });
+    const live = ui.paint().at(-1)!;
+
+    const details = replacement === undefined ? report.details : { session_id: 11, output: replacement };
+    const saved = { role: "toolResult" as const, ...edge, content: report.content, details, isError: false, durationMs: 6, timestamp: 2 };
+    emit({ type: "message_start", message: saved });
+    const pin = manager.appendMessage(saved);
+    emit({ type: "message_end", message: saved });
+    emit({ type: "turn_end", message, messageEntryId, toolResultEntryIds: [pin] });
+    emit({ type: "agent_end" });
+    return live;
+  }
+
+  const channel = { sessionId: 11, output: "conflict" };
+  assert.match(await run(channel), /Checked output/);
+  channel.output = "";
+  assert.doesNotMatch(ui.paint().join(" "), /No new output|still running|conflict/);
+  assert.match(ui.paint().join(" "), /Checked output/);
+
+  // The second invocation reuses the ID, content array and details, but has its own delivery.
+  await run();
+  assert.match(ui.paint().join(" "), /Checked output.*No new output/);
+  const restored = interactive(manager, delegate);
+  restored.restore();
+  assert.equal(restored.paint().filter(line => line.includes("No new output")).length, 2);
+  assert.match(ui.paint().join(" "), /Checked output.*No new output/);
+
+  emit({ type: "session_tree", newLeafId: manager.getLeafId() });
+  assert.doesNotMatch(ui.paint().join(" "), /Checked output/);
+  assert.match(await run({ sessionId: 99, output: "" }, "replacement"), /Checked output/);
+  assert.match(ui.paint().at(-1)!, /Received output.*replacement/);
+});
+
 test("a copied final can rule out an older partial, error or different time but not a possible replay", async t => {
   for (const prior of ["partial", "error", "time", "missing", "same"]) {
     const host = standalone();
