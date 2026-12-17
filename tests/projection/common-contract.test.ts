@@ -16,6 +16,193 @@ const pair = { oldText: "alpha", newText: "beta" };
 const top = { oldText: "return 1;", newText: "return 2;" };
 const supplied = (text: string, details?: Json): SuppliedToolResult => ({ content: [{ kind: "text", text }], isError: false, ...(details ? { details } : {}) });
 
+test("optional nulls do not erase recorded alternatives or overwrite the saved input", () => {
+  const edit = compileProjection(declaration({ path: string, patch: { ...string, description: "Codex-style patch" },
+    oldText: string, newText: string, multi: { type: "array", items: { type: "object", required: ["oldText", "newText"],
+      properties: { cwd: string, path: string, oldText: string, newText: string } } },
+  }, []));
+  const input = { path: "file", ...pair, patch: null, multi: null };
+  assert.deepEqual(edit.request(input), { kind: "change.replacements", requestedEdits: [{ path: "file", ...pair }] });
+  assert.equal(input.patch, null);
+  assert.deepEqual(edit.request({ path: "file", multi: [{ path: null, ...pair }] }), edit.request(input));
+  assert.deepEqual(edit.request({ path: "file", multi: [{ ...pair, path: null, cwd: null }] }), {
+    kind: "change.replacements", requestedEdits: [{ path: "file", ...pair, fileContext: { kind: "unresolved" } }],
+  });
+  assert.equal(edit.request({ path: "file", multi: JSON.stringify([{ path: null, ...pair }]) }).kind, "uninterpreted");
+
+  const fetch = compileProjection(declaration({ url: { ...string, description: "URL to fetch" },
+    urls: { type: "array", items: string },
+  }, []));
+  const args = { url: "https://example.org" };
+  const request = fetch.request({ ...args, urls: null });
+  assert.deepEqual(request, { kind: "web.fetch", targets: { kind: "single", ...args } });
+  assert.deepEqual(request, fetch.request(args));
+});
+
+test("nullable arrays preserve concrete filters, alternatives and null elements, never a missing target", () => {
+  const paths = { anyOf: [{ type: "array", items: string }, { type: "null" }] };
+  const lang = { ...string, enum: ["typescript"] };
+  const ast = compileProjection(declaration({ lang, pattern: string, paths,
+    dump: { type: ["boolean", "null"], default: null }, validateOnly: { type: ["boolean", "null"] },
+  }, ["lang", "pattern"]));
+  const query = { lang: "typescript", pattern: "foo()" };
+  const full = ast.request({ ...query, paths: ["src"], validateOnly: null });
+  assert.ok(full.kind === "search.ast");
+  assert.deepEqual(full.paths, ["src"]);
+  assert.deepEqual(ast.request({ ...query, paths: null, dump: null }), ast.request(query));
+  assert.equal(ast.request({ ...query, paths: [42] }).kind, "uninterpreted");
+  const rewrite = compileProjection(declaration({ lang, pattern: { ...string, description: "AST pattern" },
+    rewrite: string, apply: { type: ["boolean", "null"], default: null }, paths,
+  }, ["lang", "pattern", "rewrite"])).request({ ...query, rewrite: "bar()", apply: null, paths: [] });
+  assert.ok(rewrite.kind === "change.structural");
+  assert.equal(rewrite.intent, null);
+  assert.deepEqual(rewrite.paths, []);
+
+  const command = compileProjection(declaration({ operation: { ...string, description: "LSP operation" },
+    command: string, commandArguments: { type: ["array", "null"], items: {} },
+  }, ["operation"]));
+  const call = { operation: "executeCommand", command: "organize" };
+  const args = command.request({ ...call, commandArguments: [null, false, 0] });
+  assert.ok(args.kind === "code.command");
+  assert.deepEqual(args.arguments, [null, false, 0]);
+  assert.deepEqual(command.request({ ...call, commandArguments: null }), command.request(call));
+
+  const fetch = compileProjection(declaration({ url: { type: ["string", "null"], description: "URL to fetch" }, urls: paths }, []));
+  assert.equal(fetch.request({ url: null, urls: null }).kind, "uninterpreted");
+  assert.deepEqual(fetch.request({ url: null, urls: ["a"] }), { kind: "web.fetch", targets: { kind: "multiple", urls: ["a"] } });
+  const files = compileProjection(declaration({ pattern: { ...string, description: "Fuzzy filename search" },
+    path: { ...string, description: "Path constraint" }, exclude: { ...paths, description: "Exclude paths" },
+  }, ["pattern"]));
+  const search = files.request({ pattern: "index", exclude: null });
+  assert.ok(search.kind === "search.files");
+  assert.equal(search.scope.exclude, undefined);
+  const filtered = files.request({ pattern: "index", exclude: ["dist"] });
+  assert.ok(filtered.kind === "search.files");
+  assert.deepEqual(filtered.scope.exclude, { kind: "list", entries: ["dist"] });
+});
+
+test("nullable declarations still identify a literal search and distinguish empty from missing sources", () => {
+  const patterns = { type: ["array", "null"], items: string, description: "Literal patterns" };
+  const search = compileProjection(declaration({ patterns, constraints: string }, ["patterns"]));
+  assert.deepEqual(search.request({ patterns: ["literal"] }), { kind: "search.literal-any", patterns: ["literal"], scope: {} });
+  assert.equal(search.request({ patterns: null }).kind, "uninterpreted");
+
+  const resultItem = { type: "object", properties: { query: string, results: { type: ["array", "null"], items: { type: "object" } } } };
+  const web = compileProjection({ ...declaration({ query: { ...string, description: "Single search query" } }, ["query"]),
+    outputSchema: { type: "object", properties: { searches: { anyOf: [{ type: "array", items: resultItem }, { type: "null" }] } } },
+  });
+  const view = web.result(supplied("", { searches: [{ query: "a", results: [] }, { query: "b", results: null }] }));
+  assert.deepEqual(view.parts.find(part => part.kind === "query-results")?.items, [{ query: "a", sources: [] }, { query: "b" }]);
+});
+
+test("only a known start or a corroborated range can number a native read", () => {
+  const read = compileProjection(declaration({ path: { ...string, description: "Path to the file to read" },
+    offset: { type: ["integer", "null"], default: 1 }, limit: { type: ["integer", "null"] },
+  }, ["path"], "Read the contents of a file. Supports text files and images."));
+  const target = (args: Record<string, Json>, result = supplied("three\nfour")) => {
+    const request = read.request({ path: "file", ...args });
+    return titleFacts("read", request, read.result(result, request), true, true, false, false, true).target;
+  };
+  assert.equal(target({ limit: null }), "file (L1–2)");
+  assert.equal(target({ offset: null }), "file");
+  const truncated = { truncation: { content: "three\nfour", truncated: true } };
+  const footer = "\n\n[Showing lines 3-4 of 50. Use offset=5 to continue.]";
+  assert.equal(target({ offset: null }, supplied("three\nfour" + footer, truncated)), "file (L3–4)");
+  assert.equal(target({ offset: null }, supplied("three\nfour" + footer.replace("3-4", "2-4"), truncated)), "file");
+
+  const single = "\n\n[Showing lines 3-3 of 50. Use offset=4 to continue.]";
+  const cut = (truncation: Record<string, Json>) => read.result(
+    supplied(single, { truncation: { truncated: true, content: "", ...truncation } }),
+    read.request({ path: "file", offset: null }),
+  );
+  for (const result of [cut({}), cut({ outputLines: 0 })]) {
+    assert.ok(result.parts.some(part => part.kind === "notice" && part.text === single));
+    assert.ok(!result.parts.some(part => part.kind === "source" || part.kind === "coverage"));
+  }
+  const blank = cut({ outputLines: 1 });
+  assert.ok(blank.parts.some(part => part.kind === "source" && part.source.firstLine1 === 3 && part.source.text === ""));
+  assert.ok(blank.parts.some(part => part.kind === "coverage" && part.reason === "truncated"));
+});
+
+test("a saved action can outlive its arguments without authorizing an effect or a target", () => {
+  const patch = compileProjection(declaration({ patch: string }, ["patch"]), "apply_patch");
+  const launch = compileProjection(declaration({ cmd: string }, ["cmd"]), "exec_command");
+  const label = (request: RequestView) => titleFacts("tool", request, undefined, true, true, false, false, true);
+
+  assert.equal(label(patch.request(undefined, "recorded")).label, "Patch request");
+  assert.equal(label(replacement.request(undefined, "recorded")).label, "Edit request");
+  assert.deepEqual(label(launch.request(undefined, "recorded")), { state: "complete", label: "Ran" });
+  assert.equal(launch.request(undefined).kind, "uninterpreted");
+  assert.equal(compileProjection(undefined, "exec_command").request(undefined, "recorded").kind, "uninterpreted");
+});
+
+test("a program needs a fixed execution role to survive loss of its entire input", () => {
+  const program = (fields: Record<string, Json>) => compileProjection(declaration({ code: string, ...fields }, ["code"]), "codemode");
+  const fixed = program({ resultFormat: { ...string, enum: ["text", "json"] } });
+  assert.deepEqual(fixed.request(undefined, "recorded"), { kind: "recorded", action: "program" });
+  for (const choice of [program({ code: { type: ["string", "null"] } }), program({ dry_run: { type: "boolean" } })]) {
+    assert.equal(choice.request({ code: "1+1" }).kind, "program.javascript");
+    assert.equal(choice.request(undefined, "recorded").kind, "uninterpreted");
+  }
+});
+
+test("a shell declaration can identify the family without selecting execution", () => {
+  const flag = { type: "boolean" };
+  const run = (extra: Record<string, Json>) => compileProjection(declaration({ cmd: string, ...extra }, ["cmd"]), "exec_command");
+  const args = { cmd: "build" };
+  const fixed = run({ max_output_bytes: { type: "number" }, tty: flag,
+    displaySummary: { ...string, description: "[intent] Summary" } });
+  assert.deepEqual(fixed.request(undefined, "recorded"), { kind: "shell.launch", command: null });
+  assert.equal(fixed.request({ ...args, max_output_bytes: 0 }).kind, "shell.launch");
+  for (const extra of [{ dry_run: flag }, { inspect: { ...flag, default: false } }, { mode: string }]) {
+    const choice = run(extra);
+    assert.equal(choice.request(args).kind, "shell.launch");
+    assert.equal(choice.request(undefined, "recorded").kind, "uninterpreted");
+  }
+  const nullable = run({ cmd: { type: ["string", "null"] } });
+  assert.equal(nullable.request(args).kind, "shell.launch");
+  assert.equal(nullable.request(undefined, "recorded").kind, "uninterpreted");
+});
+
+test("only a permitted, inactive inspection switch establishes a shell launch", () => {
+  const flag = { type: "boolean" };
+  const shell = (field: Json, required = ["command"]) =>
+    compileProjection(declaration({ command: string, timeout: { type: "number" }, inspect: field }, required), "bash");
+  const args = { command: "build" };
+  for (const choice of [shell({ ...flag, default: true }), shell(flag, ["command", "inspect"])]) {
+    assert.equal(choice.request(undefined, "recorded").kind, "uninterpreted");
+    assert.equal(choice.request(args).kind, "uninterpreted");
+    assert.equal(choice.request({ ...args, inspect: true }).kind, "uninterpreted");
+    assert.equal(choice.request({ ...args, inspect: false }).kind, "shell.launch");
+  }
+  assert.equal(shell({ ...flag, const: true }).request({ ...args, inspect: false }).kind, "uninterpreted");
+  assert.equal(shell({ type: ["boolean", "null"] }).request({ ...args, inspect: null }).kind, "uninterpreted");
+  assert.equal(shell(flag).request({ ...args, inspect: null }).kind, "shell.launch");
+});
+
+test("a completed launch with unresolved controls is neutral unless the call failed", () => {
+  const launch = compileProjection(declaration({ cmd: string, yield_time_ms: { type: "number", minimum: -1, default: -1 } }, ["cmd"]), "exec_command");
+  for (const request of [launch.request(undefined, "recorded"), launch.request({ cmd: "build" })]) {
+    const title = (details: Json) => titleFacts("exec_command", request,
+      launch.result({ content: [], isError: false, details }, request), true, true, false, false, true);
+    const report = { exit_code: 7, wall_time_seconds: 1, output: "" };
+    assert.equal(title(report).state, "unconfirmed");
+    assert.equal(title({ ...report, failure_message: "refused" }).state, "error");
+  }
+});
+
+test("an uninterpreted launch cannot promote rejected output to a running process", () => {
+  const launch = compileProjection(declaration({ cmd: string }, ["cmd"]), "exec_command");
+  const delivery = { content: [], isError: false, details: { session_id: 17, output: "hello" } };
+  const rejected = launch.request({ cmd: 123 });
+  const view = launch.result(delivery, rejected);
+  assert.equal(view.output, null);
+  assert.equal(titleFacts("exec_command", rejected, view, true, true, false, false, true).state, "complete");
+
+  const recorded = launch.request(undefined, "recorded");
+  assert.deepEqual(launch.result(delivery, recorded).process, { state: "active", sessionId: 17 });
+});
+
 test("replacement carriers use the same constructor without simulating execution", () => {
   const expected = { kind: "change.replacements", requestedEdits: [{ path: "a.ts", ...pair }, { path: "a.ts", ...top }] };
   for (const edits of [[pair], pair, JSON.stringify([pair]), JSON.stringify(pair)]) {
@@ -62,11 +249,27 @@ test("numbered anchored reads normalize positions and identifiers but raw mode n
   } }], "identifiers remain opaque and retain their supplied case across read/search/diff");
   for (const raw of [true, null, "false"]) {
     const rawRequest = projection.request({ path: "a.ts", raw });
+    assert.ok(rawRequest.kind === "source.lines" && rawRequest.path === "a.ts");
     assert.deepEqual(projection.result(supplied("1#MY:literal source"), rawRequest).parts, [{ kind: "original-content" }]);
   }
   for (const invalid of ["40#MY:a\n42#QV:b", "40#MY:a\nnot annotated", "0#MY:a", "40#MY:a\n41#QV:b\n\n[Showing lines 40-41 of 50. Use offset=99 to continue.]"]) {
     assert.deepEqual(projection.result(supplied(invalid), request).parts, [{ kind: "original-content" }]);
   }
+});
+
+test("native reads distinguish omitted and unreadable coordinates from validated numeric strings", () => {
+  const read = compileProjection(declaration({
+    path: { ...string, description: "Path to the file to read" }, offset: { type: "number" }, limit: { type: "number" },
+  }, ["path"], "Read the contents of a file. Supports text files and images."));
+  const render = (options: Record<string, Json>, text: string) => {
+    const request = read.request({ path: "file", ...options });
+    const view = read.result(supplied(text), request);
+    return titleFacts("read", request, view, true, true, false, false, true).target;
+  };
+  assert.equal(render({}, "one\ntwo"), "file (L1–2)");
+  assert.equal(render({ offset: "3", limit: "2" }, "three\r\nfour\r\n\n[1 more lines in file. Use offset=5 to continue.]"), "file (L3–4)");
+  assert.equal(render({ offset: "unavailable" }, "three\nfour"), "file");
+  assert.equal(render({ offset: 17 }, "Read image file [image/bmp]\n[Image omitted: cannot convert.]"), "file");
 });
 
 test("read titles prefer actual returned extent and never invent requested endpoints", () => {
@@ -204,6 +407,32 @@ test("directory and annotated listings preserve real labels and decline partial 
   ]) assert.deepEqual(listing.result(invalid, request).parts, [{ kind: "original-content" }]);
 });
 
+test("rewrite mode and reported effects are independent of the parameter's stored representation", () => {
+  const rewrite = compileProjection(declaration({
+    lang: { ...string, enum: ["typescript"] }, pattern: { ...string, description: "AST pattern" },
+    rewrite: string, apply: { type: "boolean" },
+  }, ["lang", "pattern", "rewrite"]));
+  const label = (apply: Json, details: Json) => {
+    const request = rewrite.request({ lang: "typescript", pattern: "foo()", rewrite: "bar()", apply });
+    const view = rewrite.result(supplied("result", details), request);
+    return titleFacts("replace", request, view, true, true, false, false, true).label;
+  };
+  assert.equal(label("true", { applied: true }), "Processed rewrite");
+  assert.equal(label("false", { applied: false }), "Previewed changes");
+  assert.equal(label("unknown", {}), "Processed rewrite");
+  assert.equal(label(false, { applied: true }), "Processed rewrite");
+  const request = rewrite.request({ lang: "typescript", pattern: "foo()", rewrite: "bar()", apply: false });
+  const effect = (a: Json, b: Json) => rewrite.result({ ...supplied("", { applied: a }), structuredContent: { applied: b } }, request);
+  for (const flag of [true, false]) {
+    assert.equal(effect(null, flag).reportedApply, flag);
+    assert.equal(effect(flag, null).reportedApply, flag);
+    assert.equal(effect(flag, !flag).reportedApply, null);
+    assert.equal(effect("false", flag).reportedApply, null);
+  }
+  assert.equal(label(false, { applied: null }), "Processed rewrite");
+  assert.equal(label(false, {}), "Previewed changes");
+});
+
 test("source footer roles do not demote diagnostics or change original bytes", () => {
   const projection = compileProjection(declaration({
     path: { ...string, description: "Absolute or workspace-relative path to the source file" },
@@ -220,6 +449,42 @@ test("source footer roles do not demote diagnostics or change original bytes", (
   assert.ok(view.parts.some(part => part.kind === "notice" && part.severity === "warning" && part.text.includes("check this")));
   assert.equal(view.parts.flatMap(part => part.kind === "text" || part.kind === "notice" ? [part.text] : []).join(""), footer);
   assert.deepEqual(result, before);
+});
+
+test("partial effects qualify a failed call without replacing its outcome or its error", () => {
+  const request = replacement.request({ path: "a.ts", ...pair });
+  const failed = { status: "failed", error: "writer stopped" };
+  for (const [details, structuredContent] of [[{ ...failed, partialFailure: true }, {}],
+    [failed, { partialFailure: true }], [{ partialFailure: true }, failed]] as const) {
+    const view = replacement.result({ ...supplied("Edited a.ts.", details), structuredContent }, request);
+    assert.equal(titleFacts("edit", request, view, true, true, false, false, true).state, "error");
+    assert.ok(view.parts.some(part => part.kind === "notice" && part.text === "writer stopped"));
+    assert.ok(view.parts.some(part => part.kind === "changes" && part.application?.partialEffects));
+    assert.ok(view.parts.some(part => part.kind === "original-content"));
+  }
+  const partial = replacement.result(supplied("Edited a.ts.", { status: "completed", partialFailure: true }), request);
+  assert.equal(titleFacts("edit", request, partial, true, true, false, false, true).state, "partial");
+  const repeated = replacement.result({ ...supplied("Edited a.ts.", failed), structuredContent: { outcome: "error" } }, request);
+  assert.equal(titleFacts("edit", request, repeated, true, true, false, false, true).state, "error");
+});
+
+test("a successful host call cannot settle conflicting change reports or hide a later failure", () => {
+  const request = replacement.request({ path: "a.ts", ...pair });
+  const failed = { status: "failed" }, completed = { outcome: "completed" };
+  for (const [details, structuredContent] of [[failed, completed], [completed, failed], [{ ...failed, ...completed }, {}]] as const) {
+    const view = replacement.result({ ...supplied("partial write", details), structuredContent }, request);
+    const title = titleFacts("edit", request, view, true, true, false, false, true);
+    assert.equal(title.warning, true);
+    assert.doesNotMatch(title.label, /Updated/);
+    assert.equal(title.state, "conflicting");
+    assert.equal(titleFacts("edit", request, view, true, true, true, false, true).state, "error");
+    const reports = view.parts.flatMap(part => part.kind === "changes" && part.application ? [part.application.outcome] : []);
+    assert.deepEqual(new Set(reports), new Set(["reported-complete", "reported-failure"]));
+  }
+  const view = replacement.result({ ...supplied("partial write", failed),
+    structuredContent: { updatedFiles: [], updated: ["a.ts", ""] } }, request);
+  assert.deepEqual(view.parts.flatMap(part => part.kind === "changes" ? part.changes : []), [{ path: "a.ts", activity: "updated" }]);
+  assert.equal(titleFacts("edit", request, view, true, true, false, false, true).state, "error");
 });
 
 test("exact replacement receipts are secondary but mixed warnings and partial outcomes are not", () => {

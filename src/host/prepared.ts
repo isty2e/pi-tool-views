@@ -1,7 +1,9 @@
 import { toJson } from "../json.ts";
 import type { EffectiveDeclaration, FamilyProjection, Json, RequestView, ResultPart, ResultView, SuppliedToolResult } from "../presentation.ts";
+import { projectCell, type CellView } from "../projection/code-cell.ts";
 import type { DiffPresentation } from "../diff/model.ts";
 import type { CallSource, StoredResult } from "./source.ts";
+import type { DirectReport } from "./result.ts";
 import { prepareRequestedChanges } from "../diff/requested.ts";
 import type { PreparedRequestedChanges } from "../diff/requested.ts";
 import type { PresentationOptions } from "../diff/compose.ts";
@@ -34,36 +36,46 @@ export interface DirectPreparation {
   readonly args: Json | undefined;
   readonly result: SuppliedToolResult | undefined;
   prepare(): PreparedRequest | CommittedPresentation;
+  cell(): CellView | undefined;
 }
 
 /** Placements share the publication, not the host objects that produced it. */
 export class CallPreparations {
   private readonly engine: PreparationEngine;
   private projections = new WeakMap<EffectiveDeclaration, { name: string | undefined; projection: FamilyProjection }>();
-  private calls = new WeakMap<CallSource, WeakRef<DirectPreparation>>();
+  private calls = new WeakMap<CallSource, WeakRef<DirectPreparation & { report: DirectReport | undefined }>>();
 
   constructor(engine: PreparationEngine) { this.engine = engine; }
 
-  capture(source: CallSource, readResult?: (source: CallSource) => StoredResult | undefined,
-    current?: CallbackInput): DirectPreparation {
+  capture(source: CallSource, readResult?: (source: CallSource, report?: DirectReport) => StoredResult | undefined,
+    current?: CallbackInput, live?: DirectReport): DirectPreparation {
     const prior = this.calls.get(source)?.deref();
     const saved = source.resultEntryId !== undefined && readResult !== undefined;
-    if (prior && (!saved || prior.result)) return prior;
+    const report = saved ? live : undefined;
+    if (prior && prior.report === report && (!saved || prior.result)) return prior;
 
     const { declaration, eligible } = source;
     const { name, arguments: raw } = source.call;
     const args = current && current.raw === raw ? current.input : toJson(raw);
-    const result = saved ? readResult(source) : undefined;
+    const result = saved ? readResult(source, report) : undefined;
+    let request: PreparedRequest | undefined;
+    let cell: CellView | undefined;
+    const project = () => {
+      if (!request) {
+        request = this.project(declaration, args, eligible, name);
+        if (eligible && result) {
+          cell = projectCell({ name, declaration, request: request.request, input: args, partial: false },
+            result, result.recorded, this.indexedProjection);
+        }
+      }
+      return request;
+    };
+
     let prepared: PreparedRequest | CommittedPresentation | undefined;
     const snapshot = {
-      args, result,
-      prepare: () => {
-        if (!prepared) {
-          const request = this.project(declaration, args, eligible, name);
-          prepared = result ? this.committed(request, result) : request;
-        }
-        return prepared;
-      },
+      args, result, report,
+      cell: () => { project(); return cell; },
+      prepare: () => prepared ??= result ? this.committed(project(), result) : project(),
     };
     this.calls.set(source, new WeakRef(snapshot));
     return snapshot;
@@ -100,15 +112,18 @@ export class CallPreparations {
     return this.project(declaration, toJson(input), true, name);
   }
 
+  readonly indexedProjection: PreparationEngine["compile"] = (declaration, name) => {
+    const prior = declaration && this.projections.get(declaration);
+    if (prior && prior.name === name) return prior.projection;
+
+    const projection = this.engine.compile(declaration, name);
+    if (declaration) this.projections.set(declaration, { name, projection });
+    return projection;
+  };
+
   private project(declaration: EffectiveDeclaration | undefined, args: Json | undefined, eligible: boolean,
     name: string | undefined, compiled?: FamilyProjection): PreparedRequest {
-    const prior = declaration && this.projections.get(declaration);
-    let projection = compiled ?? (prior && prior.name === name ? prior.projection : undefined);
-    if (!projection) {
-      projection = this.engine.compile(declaration, name);
-      if (declaration) this.projections.set(declaration, { name, projection });
-    }
-
+    const projection = compiled ?? this.indexedProjection(declaration, name);
     const request = projection.request(eligible ? args : undefined);
     const changes = prepareRequestedChanges(request);
     return { args, projection, request, ...(changes ? { changes } : {}) };

@@ -8,31 +8,33 @@ import type {
 	ImageRequest,
 	Json,
 	PositionRequest,
+	RecordedAction,
+	RecordedLaunch,
+	RequestOrigin,
 	RequestView,
 	RequestedReplacement,
 	SearchRequest,
 	SearchScope,
-	SourceRequest,
+	LineEncoding,
 } from "../presentation.ts";
 import { isBashCompatible } from "../presentation.ts";
 import { matchCompoundWeb } from "./compound-web.ts";
 import { matchLocatedEdit } from "./located-edit.ts";
 import { matchStdin } from "./shell-session.ts";
 import { declaresContinuation } from "./code-cell.ts";
-import { accepts, defaultsMatch, directObject, isDisplayIntent, possible, scalar, sourceString, stringFacet } from "./control-options.ts";
+import { accepts, compatibleOption, defaultsMatch, directObject, isDisplayIntent, possible, scalar, sourceString, stringFacet } from "./control-options.ts";
 import { normalizeFileContext } from "./file-context.ts";
 import {
 	arrayItem,
 	booleanAt,
-	actionArguments,
 	description,
+	effectiveOptions,
 	enumValues,
 	hasPhrase,
 	hasType,
 	isJson,
 	numberAt,
 	object,
-	onlyType,
 	propertyEntries,
 	reconstructArray,
 	required,
@@ -61,8 +63,11 @@ export type ResultFamily =
 
 export interface RequestMatch {
 	readonly family: ResultFamily;
+	readonly recordedAction: RecordedAction | RecordedLaunch | null;
+	readonly inputSelectsAction?: boolean;
 	readonly incompleteRequest?: RequestView;
-	readonly construct: (args: Json) => RequestView | undefined;
+	readonly readEncoding?: (saved: Args) => LineEncoding | null;
+	readonly construct: (args: Json, origin?: RequestOrigin) => RequestView | undefined;
 }
 
 type Fields = Readonly<Record<string, string | undefined>>;
@@ -108,19 +113,18 @@ function copyNumber(
 	if (value !== undefined) result[output] = value;
 }
 
+function hasInput(args: Args, key: string, field: Schema | undefined): boolean {
+	return Object.hasOwn(args, key) && !(args[key] === null && field && hasType(field, "null") && accepts(field, null));
+}
+
 function declaredArray<T extends Json>(
 	args: Args,
-	fields: Fields,
-	role: string,
-	arraySchema: Schema | undefined,
-	accepts: (value: Json, schema: Schema) => value is T,
+	key: string,
+	field: Schema | undefined,
+	acceptsElement: (value: Json, schema: Schema) => value is T,
 ): readonly T[] | undefined {
-	const key = fields[role];
-	if (!key || !arraySchema || !onlyType(arraySchema, "array")) return undefined;
-	const itemSchema = arrayItem(arraySchema);
-	if (!itemSchema || !(key in args)) return undefined;
-	const raw = args[key];
-	return reconstructArray(raw, itemSchema, accepts);
+	const item = arrayItem(field);
+	return item && args[key] != null ? reconstructArray(args[key], item, acceptsElement) : undefined;
 }
 
 function numberRole(property: Schema, marker: string): boolean {
@@ -198,8 +202,7 @@ function scalarOrArray<T extends Json>(
 	property: Schema,
 	acceptsElement: (value: Json, schema: Schema) => value is T,
 ): { readonly kind: "none" } | { readonly kind: "invalid" } | { readonly kind: "value"; readonly values: readonly T[] } {
-	if (!(key in args)) return { kind: "none" };
-	if (args[key] === null && hasType(property, "null")) return { kind: "none" };
+	if (!hasInput(args, key, property)) return { kind: "none" };
 	const raw = args[key];
 	if (typeof raw === "string" && hasType(property, "string")) return { kind: "value", values: [raw as T] };
 	const arraySchema = schemaBranch(property, "array", "alternative");
@@ -208,11 +211,27 @@ function scalarOrArray<T extends Json>(
 	return { kind: "value", values: raw as readonly T[] };
 }
 
+function readPosition(schema: Schema, values: Args, key: string | undefined, standard: string): number | null | undefined {
+	if (!key) return values[standard] === undefined ? undefined : null;
+	const field = schemaProperty(schema, key);
+	if (!field) return null;
+	const raw = values[key];
+	if (raw === undefined) {
+		const neutral = defaultsMatch(schema, field, value => standard === "offset" && value === 1 && accepts(field, value));
+		return !required(schema, key) && neutral ? undefined : null;
+	}
+
+	const value = typeof raw === "string" && /^\d+$/.test(raw) && scalar(field, "number") ? Number(raw) : raw;
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && accepts(field, value) ? value : null;
+}
+
 function matchRead(declaration: EffectiveDeclaration, schema: Schema): RequestMatch | undefined {
 	const path = selectRole(schema, "path", (_key, property) => hasType(property, "string")
 		&& hasPhrase(description(property), "path to the file to read"), ["path"]);
-	const offset = selectRole(schema, "offset", (_key, property) => numberRole(property, "line number to start"), ["offset"]);
-	const limit = selectRole(schema, "limit", (_key, property) => numberRole(property, "number of lines"), ["limit"]);
+	const native = hasPhrase(declaration.description, "read the contents of a file");
+	const position = (key: string, marker: string) => selectRole(schema, key, (name, field) =>
+		numberRole(field, marker) || (native && name === key && !description(field) && scalar(field, "number")), [key]);
+	const offset = position("offset", "line number to start"), limit = position("limit", "number of lines");
 	if (!path || !required(schema, path)) return undefined;
 	const raw = uniqueProperty(schema, (_key, field) => hasType(field, "boolean")
 		&& hasPhrase(description(field), "plain text without line#hash"))?.[0];
@@ -220,18 +239,19 @@ function matchRead(declaration: EffectiveDeclaration, schema: Schema): RequestMa
 		: hasPhrase(declaration.description, "anchor│content") && hasPhrase(declaration.description, "5-character lowercase anchor") ? "anchor" : undefined;
 
 	return {
-		family: "source",
+		family: "source", recordedAction: "read",
+		...(lineEncoding ? { readEncoding: (saved: Args) => {
+			const flag = raw ? saved[raw] : undefined;
+			return flag === true ? "plain" : flag === undefined || flag === false ? lineEncoding : null;
+		} } : {}),
 		construct: (args) => {
 			const values = argsObject(args);
 			const target = values && stringAt(values, path);
 			if (!values || target === undefined) return undefined;
-			if (raw && values[raw] !== undefined && typeof values[raw] !== "boolean") return undefined;
-			const request: Extract<SourceRequest, { kind: "source.lines" }> = { kind: "source.lines", path: target,
-				...(lineEncoding ? { lineEncoding: raw && values[raw] === true ? "plain" : lineEncoding } : {}) };
-			const firstLine1 = offset ? numberAt(values, offset) : undefined;
-			const lineLimit = limit ? numberAt(values, limit) : undefined;
+			const firstLine1 = readPosition(schema, values, offset, "offset");
+			const lineLimit = readPosition(schema, values, limit, "limit");
 			return {
-				...request,
+				kind: "source.lines", path: target,
 				...(firstLine1 === undefined ? {} : { firstLine1 }),
 				...(lineLimit === undefined ? {} : { lineLimit }),
 			};
@@ -247,7 +267,7 @@ function matchWrite(schema: Schema): RequestMatch | undefined {
 	if (!path || !content || !required(schema, path) || !required(schema, content)) return undefined;
 
 	return {
-		family: "original",
+		family: "original", recordedAction: "write",
 		construct: (args) => {
 			const values = argsObject(args);
 			const target = values && stringAt(values, path);
@@ -303,12 +323,12 @@ function matchReplacements(schema: Schema): RequestMatch | undefined {
 	if (!itemSchema) return undefined;
 
 	return {
-		family: "replacement",
+		family: "replacement", recordedAction: "edit",
 		construct: (args) => {
 			const values = argsObject(args);
 			const path = values && stringAt(values, "path");
 			if (!values || path === undefined) return undefined;
-			const edits = declaredArray(values, { edits: editsKey }, "edits", editsSchema, replacementElement);
+			const edits = declaredArray(values, editsKey, editsSchema, replacementElement);
 			const requestedEdits = edits?.map((edit) => replacementEdit(edit, itemSchema, path)) ?? [];
 			if (typeof values.oldText === "string" && typeof values.newText === "string") {
 				requestedEdits.push(replacementEdit(values, itemSchema, path));
@@ -345,9 +365,9 @@ function matchPatch(schema: Schema): RequestMatch | undefined {
 		: "unconfirmed";
 
 	return {
-		family: "patch",
+		family: "patch", recordedAction: "patch",
 		construct: (args) => {
-			const values = actionArguments(args, schema);
+			const values = argsObject(args);
 			if (!values || (inferredFromKey && Object.keys(values).some(other => other !== key
 				&& !isDisplayIntent(other, schemaProperty(schema, other), values[other])))) return undefined;
 			const text = stringAt(values, key);
@@ -369,34 +389,34 @@ function matchMitsupiEdit(schema: Schema): RequestMatch | undefined {
 	if (!item || !schemaProperty(item, "path") || !required(item, "oldText") || !required(item, "newText")) return undefined;
 
 	return {
-		family: "replacement",
+		family: "replacement", recordedAction: "edit", inputSelectsAction: true,
 		construct: (args) => {
 			const values = argsObject(args);
 			if (!values) return undefined;
-			const hasPatch = "patch" in values;
-			const hasClassicFacts = "oldText" in values || "newText" in values || "multi" in values;
+			const hasOld = hasInput(values, "oldText", oldText);
+			const hasNew = hasInput(values, "newText", newText);
+			const hasMulti = hasInput(values, "multi", multi);
+			const hasPatch = hasInput(values, "patch", patch);
 			if (hasPatch) {
-				if (hasClassicFacts) return undefined;
+				if (hasOld || hasNew || hasMulti) return undefined;
 				const text = stringAt(values, "patch");
 				return text === undefined ? undefined : { kind: "change.patch", text, format: "codex" };
 			}
 
 			const rootPath = stringAt(values, "path");
-			const hasOld = "oldText" in values;
-			const hasNew = "newText" in values;
 			if (hasOld !== hasNew) return undefined;
 			const edits: RequestedReplacement[] = [];
 			if (hasOld && hasNew) {
 				if (typeof values.oldText !== "string" || typeof values.newText !== "string" || rootPath === undefined) return undefined;
 				edits.push(replacementEdit(values, item, rootPath));
 			}
-			if ("multi" in values) {
-				const multiValues = declaredArray(values, { edits: "multi" }, "edits", multi, replacementElement);
+			if (hasMulti) {
+				const multiValues = declaredArray(values, "multi", multi, replacementElement);
 				if (!multiValues) return undefined;
 				for (const entry of multiValues) {
-					const path = "path" in entry ? stringAt(entry, "path") : undefined;
-					if ("path" in entry && path === undefined) return undefined;
-					const inherited = path === undefined ? rootPath : path;
+					const fields = Array.isArray(values.multi) ? effectiveOptions(entry, object(multi.items)) : entry;
+					const hasPath = hasInput(fields, "path", schemaProperty(item, "path"));
+					const inherited = hasPath ? stringAt(fields, "path") : rootPath;
 					if (inherited === undefined || inherited === "") return undefined;
 					edits.push(replacementEdit(entry, item, inherited));
 				}
@@ -412,17 +432,37 @@ function sourceOptions(schema: Schema, keys: readonly string[]): boolean {
 		|| (!required(schema, key) && defaultsMatch(schema, field, () => false)));
 }
 
-function validSourceOption(field: Schema, value: Json): boolean {
-	return accepts(field, value) && (typeof value !== "number" || value >= 0);
+// A complete object can prove an option was unused. An omitted object cannot.
+function fixedExecution(schema: Schema, source: Schema, executionKeys: readonly string[]): boolean {
+	return !accepts(source, null) && Object.entries(schemaProperties(schema) ?? {}).every(([key, raw]) => {
+		const field = object(raw);
+		return raw === false || (!!field && executionKeys.includes(key)) || isDisplayIntent(key, field);
+	});
 }
 
-function sourceValues(schema: Schema, values: Args, keys: readonly string[]): boolean {
-	return Array.isArray(schema.required) && schema.required.every(key => Object.hasOwn(values, key))
-		&& Object.entries(values).every(([key, value]) => {
-			const field = schemaProperty(schema, key);
-			if (!keys.includes(key)) return isDisplayIntent(key, field, value);
-			return !!field && validSourceOption(field, value);
-		});
+function negative(value: Json | undefined): boolean {
+	return typeof value === "number" && value < 0;
+}
+
+function sourceCoverage(schema: Schema, values: Args, keys: readonly string[], opaqueKey?: string): "declared" | "extended" | undefined {
+	if (!Array.isArray(schema.required) || !schema.required.every(key => Object.hasOwn(values, key))) return undefined;
+	let coverage: "declared" | "extended" = "declared";
+	for (const [key, value] of Object.entries(values)) {
+		const field = schemaProperty(schema, key);
+		if (keys.includes(key)) {
+			const matches = key === opaqueKey ? compatibleOption : accepts;
+			if (!field || !matches(field, value)) return undefined;
+		} else if (!isDisplayIntent(key, field, value)) {
+			if (Object.hasOwn(schemaProperties(schema) ?? {}, key)) return undefined;
+			const extra = schema.additionalProperties;
+			if (extra !== undefined && extra !== true) {
+				const constraint = object(extra);
+				if (!constraint || !compatibleOption(constraint, value)) return undefined;
+			}
+			coverage = "extended";
+		}
+	}
+	return coverage;
 }
 
 function allowsBashFallback(schema: Schema, field: Schema): boolean {
@@ -449,37 +489,63 @@ function matchShellLaunch(schema: Schema, output: Schema | undefined, name?: str
 	const captured = scalar(schemaProperty(output, "output"), "string") && scalar(schemaProperty(output, "truncated"), "boolean");
 	if (!shell && !pty && !cwd && !wait && !captured && name !== "bash" && name !== "exec_command") return undefined;
 
-	const keys = [command, cwd, shell, login, pty, wait, timeoutMs, seconds, option("number", "max_output_tokens"),
+	const interpreterField = schemaProperty(schema, "shell");
+	const launchKeys = [command, cwd, interpreterField ? "shell" : undefined, login, pty, wait, timeoutMs, seconds,
+		option("number", "max_output_tokens"), option("number", "max_output_bytes"),
 		option("number", "cols"), option("number", "rows"), option("string", "on_exit")]
 		.filter(key => key !== undefined);
-	if (!sourceOptions(schema, keys)) return undefined;
+	const inspectionFlags = ["dry_run", "inspect"].flatMap(key => {
+		const field = schemaProperty(schema, key);
+		if (!scalar(field, "boolean")) return [];
+		const inactiveByDefault = defaultsMatch(schema, field, value => value === false && accepts(field, value));
+		return [{ key, inactiveByDefault }];
+	});
+	const inputKeys = [...launchKeys, ...inspectionFlags.map(flag => flag.key)];
+	if (!sourceOptions(schema, inputKeys)) return undefined;
 
 	const timeoutKey = timeoutMs ?? seconds;
-	const legacyTimeout = timeoutMs !== undefined && !Object.hasOwn(schemaProperties(schema) ?? {}, "timeout");
-	const interpreterField = schemaProperty(schema, "shell");
+	const legacyTimeout = schema.additionalProperties === false && timeoutMs !== undefined && !Object.hasOwn(schemaProperties(schema) ?? {}, "timeout");
 	const suppressBash = interpreterField && (!shell || !allowsBashFallback(schema, interpreterField));
 
-	const invalidDefaults = keys.filter(key => {
-		if (key === command || key === shell) return false;
+	const incompatibleDefaults: string[] = [];
+	const negativeDefaults = new Set<string>();
+	for (const key of launchKeys) {
+		if (key === command || key === "shell") continue;
 		const field = schemaProperty(schema, key);
-		return field && !defaultsMatch(schema, field, value => validSourceOption(field, value));
-	});
+		if (!field || !defaultsMatch(schema, field, value => accepts(field, value))) incompatibleDefaults.push(key);
+		else if (!defaultsMatch(schema, field, value => !negative(value))) negativeDefaults.add(key);
+	}
 
+	const fixed = !incompatibleDefaults.length && fixedExecution(schema, source, launchKeys);
+	const callOnly: RecordedLaunch = { kind: "shell.launch", command: null, shellScope: "call" };
+	const recorded: RecordedLaunch = negativeDefaults.size ? callOnly : { kind: "shell.launch", command: null };
 	return {
 		family: "shell",
-		construct: (args) => {
-			let values = actionArguments(args, schema);
+		recordedAction: fixed ? recorded : null,
+		construct: (args, origin) => {
+			let values = argsObject(args);
 			if (!values) return undefined;
 
 			// Saved calls can include this alias, but only the declared timeout_ms supplies a deadline.
-			if (legacyTimeout && values.timeout !== undefined) {
+			if (origin !== "trace" && legacyTimeout && values.timeout !== undefined) {
 				const { timeout, ...rest } = values;
 				if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout < 0) return undefined;
 				values = rest;
 			}
 
 			const line = stringAt(values, command);
-			if (!line || !sourceValues(schema, values, keys) || invalidDefaults.some(key => values[key] == null)) return undefined;
+			const coverage = sourceCoverage(schema, values, inputKeys, shell ? undefined : "shell");
+			if (line === undefined || !coverage || incompatibleDefaults.some(key => values[key] == null)) return undefined;
+			const runsCommand = inspectionFlags.every(({ key, inactiveByDefault }) =>
+				values[key] === undefined ? inactiveByDefault : values[key] === false);
+			if (!runsCommand) return undefined;
+
+			if (launchKeys.some(key => values[key] == null ? negativeDefaults.has(key) : negative(values[key]))) {
+				return origin === "trace" && fixed ? callOnly : { kind: "uninterpreted", shellScope: "call" };
+			}
+			if (origin === "trace" && (coverage === "extended" || (!shell && values.shell !== undefined))) {
+				return { kind: "shell.launch", command: null };
+			}
 
 			const directory = cwd ? stringAt(values, cwd) : undefined;
 			const interpreter = (shell ? stringAt(values, shell) : undefined) ?? (suppressBash ? null : undefined);
@@ -528,11 +594,11 @@ function matchProgram(schema: Schema, name?: string): RequestMatch | undefined {
 	if (strings && !isTypeScript) return undefined;
 
 	return {
-		family: "program",
+		family: "program", recordedAction: fixedExecution(schema, code, keys) ? "program" : null,
 		construct: (args) => {
-			const values = actionArguments(args, schema);
+			const values = argsObject(args);
 			const source = values && stringAt(values, "code");
-			if (!values || source === undefined || !sourceValues(schema, values, keys)) return undefined;
+			if (!values || source === undefined || sourceCoverage(schema, values, keys) !== "declared") return undefined;
 			if (isJavaScript) return { kind: "program.javascript", source };
 
 			const bindings = object(values.strings);
@@ -556,7 +622,7 @@ function matchFreeform(declaration: EffectiveDeclaration, name?: string): Reques
 	if (!hasPhrase(definition, "options_source") || !hasPhrase(definition, "plain_source")
 		|| !hasPhrase(definition, "source") || !hasPhrase(definition, "@options", "options_line")) return undefined;
 	return {
-		family: "program",
+		family: "program", recordedAction: "program",
 		construct: (args) => typeof args === "string" ? { kind: "program.javascript", source: args } : undefined,
 	};
 }
@@ -575,7 +641,7 @@ function matchSourceByDescription(schema: Schema): RequestMatch | undefined {
 		&& hasPhrase(description(property), "maximum lines", "maximum body size"), ["maxLines"]);
 	if (symbol && !line && required(schema, path) && required(schema, symbol)) {
 		return {
-			family: "source",
+			family: "source", recordedAction: "read",
 			construct: (args) => {
 				const values = argsObject(args);
 				const target = values && stringAt(values, path);
@@ -588,7 +654,7 @@ function matchSourceByDescription(schema: Schema): RequestMatch | undefined {
 	}
 	if (line && maxLines && required(schema, path) && required(schema, line)) {
 		return {
-			family: "source",
+			family: "source", recordedAction: "read",
 			construct: (args) => {
 				const values = argsObject(args);
 				const target = values && stringAt(values, path);
@@ -616,19 +682,25 @@ function matchSearch(schema: Schema): RequestMatch | undefined {
 	const excludeKey = selectRole(schema, "exclude", (key, property) => hasType(property, "string") || hasType(property, "array")
 		? hasPhrase(description(property), "exclude paths", "exclude")
 		: false, ["exclude"]);
+	const excludeSchema = excludeKey ? schemaProperty(schema, excludeKey) : undefined;
+	function addExclusions(scope: SearchScope, values: Args): boolean {
+		if (!excludeKey || !hasInput(values, excludeKey, excludeSchema)) return true;
+		const raw = values[excludeKey];
+		if (typeof raw === "string" && hasType(excludeSchema, "string")) Object.assign(scope, { exclude: { kind: "text", text: raw } });
+		else if (Array.isArray(raw) && hasType(excludeSchema, "array") && raw.every(entry => typeof entry === "string")) {
+			Object.assign(scope, { exclude: { kind: "list", entries: raw } });
+		} else return false;
+		return true;
+	}
+
 	const pathExpression = pathProperty && hasPhrase(description(pathProperty[1]), "path constraint", "full repo-relative path") ? pathProperty[0] : undefined;
 	const rootPath = pathProperty && hasPhrase(description(pathProperty[1]), "directory or file to search", "directory to search") ? pathProperty[0] : undefined;
 
 	if (pattern && fff && pathExpression) {
-		const fields: Record<string, string> = { query: pattern, path: pathExpression };
 		const limit = byKeyAndType(schema, ["limit"], "number");
 		const cursor = byKeyAndType(schema, ["cursor"], "string");
-		if (excludeKey) fields.exclude = excludeKey;
-		if (limit) fields.limit = limit;
-		if (cursor) fields.cursor = cursor;
-		const excludeSchema = excludeKey ? schemaProperty(schema, excludeKey) : undefined;
 		return {
-			family: "search",
+			family: "search", recordedAction: "search",
 			construct: (args) => {
 				const values = argsObject(args);
 				const query = values && stringAt(values, pattern);
@@ -636,14 +708,8 @@ function matchSearch(schema: Schema): RequestMatch | undefined {
 				const scope: SearchScope = {};
 				const pathValue = stringAt(values, pathExpression);
 				if (pathValue !== undefined) Object.assign(scope, { pathExpression: pathValue });
-				if (excludeKey && excludeSchema && excludeKey in values) {
-					const raw = values[excludeKey];
-					if (typeof raw === "string") Object.assign(scope, { exclude: { kind: "text", text: raw } });
-					else if (Array.isArray(raw) && raw.every((entry) => typeof entry === "string")) {
-						Object.assign(scope, { exclude: { kind: "list", entries: raw as readonly string[] } });
-					} else return undefined;
-				}
-			return {
+				if (!addExclusions(scope, values)) return undefined;
+				return {
 					kind: "search.files",
 					query,
 					dialect: "fuzzy-glob",
@@ -658,7 +724,7 @@ function matchSearch(schema: Schema): RequestMatch | undefined {
 		const fields = { query: pattern, root: rootPath };
 		const limit = byKeyAndType(schema, ["limit"], "number");
 		return {
-			family: "search",
+			family: "search", recordedAction: "search",
 			construct: (args) => {
 				const values = argsObject(args);
 				const query = values && stringAt(values, pattern);
@@ -694,7 +760,7 @@ function matchSearch(schema: Schema): RequestMatch | undefined {
 		const hasSearchDialect = Boolean(literalKey || smartCaseKey || ignoreKey || caseModeKey);
 		if (!caseModeConflict && hasSearchDialect && (rootPath || pathExpression)) {
 			return {
-				family: "search-text",
+				family: "search-text", recordedAction: "search",
 				construct: (args) => {
 					const values = argsObject(args);
 					const query = values && stringAt(values, pattern);
@@ -714,12 +780,7 @@ function matchSearch(schema: Schema): RequestMatch | undefined {
 					if (pathRole === "root" && rootPath && stringAt(values, rootPath) !== undefined) Object.assign(scope, { root: stringAt(values, rootPath) });
 					if (pathRole === "pathExpression" && pathExpression && stringAt(values, pathExpression) !== undefined) Object.assign(scope, { pathExpression: stringAt(values, pathExpression) });
 					if (includeGlob && stringAt(values, includeGlob) !== undefined) Object.assign(scope, { includeGlob: stringAt(values, includeGlob) });
-					if (excludeKey && values && excludeKey in values) {
-						const raw = values[excludeKey];
-						if (typeof raw === "string") Object.assign(scope, { exclude: { kind: "text", text: raw } });
-						else if (Array.isArray(raw) && raw.every((entry) => typeof entry === "string")) Object.assign(scope, { exclude: { kind: "list", entries: raw as readonly string[] } });
-						else return undefined;
-					}
+					if (!addExclusions(scope, values)) return undefined;
 					return {
 						kind: "search.text", query, dialect, caseMode, scope,
 						...(context && numberAt(values, context) !== undefined ? { contextLines: numberAt(values, context)! } : {}),
@@ -731,8 +792,8 @@ function matchSearch(schema: Schema): RequestMatch | undefined {
 		}
 	}
 
-	const patternsKey = selectRole(schema, "patterns", (_key, property) => property.type === "array"
-		&& hasType(arrayItem(property), "string") && hasPhrase(description(property), "literal patterns", "patterns (or)"), ["patterns"]);
+	const patternsKey = selectRole(schema, "patterns", (_key, property) => hasType(arrayItem(property), "string")
+		&& hasPhrase(description(property), "literal patterns", "patterns (or)"), ["patterns"]);
 	if (patternsKey) {
 		const patternsSchema = schemaProperty(schema, patternsKey)!;
 		const constraints = schemaProperty(schema, "constraints");
@@ -741,11 +802,11 @@ function matchSearch(schema: Schema): RequestMatch | undefined {
 		const limit = byKeyAndType(schema, ["limit"], "number");
 		const cursor = byKeyAndType(schema, ["cursor"], "string");
 		return {
-			family: "search",
+			family: "search", recordedAction: "search",
 			construct: (args) => {
 				const values = argsObject(args);
 				if (!values) return undefined;
-				const patterns = declaredArray(values, { patterns: patternsKey }, "patterns", patternsSchema, (value) => typeof value === "string");
+				const patterns = declaredArray(values, patternsKey, patternsSchema, (value) => typeof value === "string");
 				if (!patterns || !required(schema, patternsKey)) return undefined;
 				const scope: SearchScope = {};
 				if (stringAt(values, "constraints") !== undefined) Object.assign(scope, { pathExpression: stringAt(values, "constraints") });
@@ -764,7 +825,7 @@ function matchSearch(schema: Schema): RequestMatch | undefined {
 	if (listPath && !pattern && !propertyByKey(schema, "glob", "string")) {
 		const limit = byKeyAndType(schema, ["limit"], "number");
 		return {
-			family: "search",
+			family: "search", recordedAction: "list",
 			construct: (args) => {
 				const values = argsObject(args);
 				if (!values) return undefined;
@@ -786,14 +847,14 @@ function matchSearch(schema: Schema): RequestMatch | undefined {
 	if (symbolQuery && lang && paths && hasType(paths, "array") && hasType(arrayItem(paths), "string")) {
 		const limit = byKeyAndType(schema, ["limit"], "number");
 		return {
-			family: "search",
+			family: "search", recordedAction: "search",
 			construct: (args) => {
 				const values = argsObject(args);
 				const query = values && stringAt(values, symbolQuery);
 				if (!values || query === undefined) return undefined;
 				let pathValues: readonly string[] | undefined;
-				if ("paths" in values) {
-					pathValues = declaredArray(values, { paths: "paths" }, "paths", paths, (value) => typeof value === "string");
+				if (hasInput(values, "paths", paths)) {
+					pathValues = declaredArray(values, "paths", paths, (value) => typeof value === "string");
 					if (!pathValues) return undefined;
 				}
 				const languageValue = stringAt(values, lang);
@@ -810,6 +871,27 @@ function matchSearch(schema: Schema): RequestMatch | undefined {
 	return undefined;
 }
 
+function modeFlag(schema: Schema, values: Args, key: string): boolean | null {
+	const field = schemaProperty(schema, key);
+	const raw = values[key];
+	if (!field) return raw === undefined ? false : null;
+	if (!scalar(field, "boolean")) return null;
+	if (raw === undefined || raw === null) {
+		const inactiveNull = key !== "apply" && hasType(field, "null") && accepts(field, null);
+		if (required(schema, key) || (raw === null && !inactiveNull)) return null;
+		return defaultsMatch(schema, field, value => value === false || (inactiveNull && value === null)) ? false : null;
+	}
+
+	const value = raw === "true" || raw === 1 ? true : raw === "false" || raw === 0 ? false : raw;
+	return typeof value === "boolean" && accepts(field, value) ? value : null;
+}
+
+function applyIntent(schema: Schema, values: Args): ApplyIntent {
+	if (!schemaProperty(schema, "apply")) return null;
+	const apply = modeFlag(schema, values, "apply");
+	return apply === null ? null : apply ? "apply" : "preview";
+}
+
 function matchAst(schema: Schema): RequestMatch | undefined {
 	const language = selectRole(schema, "language", (key, property) => key === "lang" && hasType(property, "string")
 		&& enumValues(property) !== undefined, ["lang"]);
@@ -817,15 +899,15 @@ function matchAst(schema: Schema): RequestMatch | undefined {
 	const pattern = propertyByKey(schema, "pattern", "string") ? "pattern" : undefined;
 	const dump = byKeyAndType(schema, ["dump"], "boolean");
 	const validate = byKeyAndType(schema, ["validateOnly"], "boolean");
-	const outlinePaths = schemaProperty(schema, "paths");
-	const outlineDescription = outlinePaths ? description(outlinePaths) : "";
-	if (outlinePaths && outlinePaths.type === "array" && hasPhrase(outlineDescription, "to outline")) {
+	const pathsSchema = schemaProperty(schema, "paths");
+	const pathsCan = hasType(arrayItem(pathsSchema), "string");
+	if (pathsCan && hasPhrase(description(pathsSchema), "to outline")) {
 		return {
-			family: "code",
+			family: "code", recordedAction: "outline",
 			construct: (args) => {
 				const values = argsObject(args);
 				if (!values) return undefined;
-				const valuesArray = declaredArray(values, { paths: "paths" }, "paths", outlinePaths, (value) => typeof value === "string");
+				const valuesArray = declaredArray(values, "paths", pathsSchema, (value) => typeof value === "string");
 				if (!valuesArray) return undefined;
 				return {
 					kind: "code.outline",
@@ -837,23 +919,21 @@ function matchAst(schema: Schema): RequestMatch | undefined {
 	}
 	const rewrite = schemaProperty(schema, "rewrite");
 	if (pattern && rewrite && hasType(rewrite, "string") && hasPhrase(description(schemaProperty(schema, pattern)), "ast pattern")) {
-		const pathsSchema = schemaProperty(schema, "paths");
-		const pathsCan = pathsSchema && onlyType(pathsSchema, "array") && hasType(arrayItem(pathsSchema), "string");
-		const apply = byKeyAndType(schema, ["apply"], "boolean");
-		const constraints = astConstraintsFromInput(schema, undefined, "");
+		const constraints = astConstraintsFromInput(schema);
 		return {
-			family: "code",
+			family: "code", recordedAction: "rewrite", inputSelectsAction: !!schemaProperty(schema, "apply"),
 			construct: (args) => {
 				const values = argsObject(args);
 				const lang = values && stringAt(values, language);
 				const codePattern = values && stringAt(values, pattern);
 				const replacement = values && stringAt(values, "rewrite");
-				if (!values || lang === undefined || codePattern === undefined || replacement === undefined || !constraints) return undefined;
-				const projectedConstraints = constraints.construct(values);
+				if (!values || lang === undefined || codePattern === undefined || replacement === undefined) return undefined;
+				const projectedConstraints = constraints(values);
 				if (!projectedConstraints) return undefined;
 				let projectedPaths: readonly string[] | undefined;
-				if (pathsCan && pathsSchema && "paths" in values) {
-					projectedPaths = declaredArray(values, { paths: "paths" }, "paths", pathsSchema, (value) => typeof value === "string");
+				if (pathsSchema && hasInput(values, "paths", pathsSchema)) {
+					if (!pathsCan) return undefined;
+					projectedPaths = declaredArray(values, "paths", pathsSchema, (value) => typeof value === "string");
 					if (!projectedPaths) return undefined;
 				}
 				return {
@@ -861,7 +941,7 @@ function matchAst(schema: Schema): RequestMatch | undefined {
 					language: lang, pattern: codePattern, rewrite: replacement,
 					...(projectedPaths === undefined ? {} : { paths: projectedPaths }),
 					constraints: projectedConstraints,
-					intent: apply && booleanAt(values, apply) === true ? "apply" : "preview",
+					intent: applyIntent(schema, values),
 				};
 			},
 		};
@@ -875,50 +955,46 @@ function matchAst(schema: Schema): RequestMatch | undefined {
 		const hasDescendantKind = byKeyAndType(schema, ["hasDescendantKind"], "string");
 		const follows = byKeyAndType(schema, ["follows"], "string");
 		const precedes = byKeyAndType(schema, ["precedes"], "string");
-		const pathsSchema = schemaProperty(schema, "paths");
-		const pathsCan = pathsSchema && onlyType(pathsSchema, "array") && hasType(arrayItem(pathsSchema), "string");
 		const skip = byKeyAndType(schema, ["skip"], "number");
 		const maxMatches = byKeyAndType(schema, ["maxMatches"], "number");
 		return {
-			family: "code",
+			family: "code", recordedAction: null,
 			construct: (args) => {
 				const values = argsObject(args);
 				if (!values) return undefined;
 				const codePattern = stringAt(values, pattern);
-				const isDump = dump ? booleanAt(values, dump) === true : false;
-			const isValidation = validate ? booleanAt(values, validate) === true : false;
+				const isDump = modeFlag(schema, values, "dump");
+				const isValidation = modeFlag(schema, values, "validateOnly");
+				if (isDump === null || isValidation === null || (isDump && isValidation)) return undefined;
 				if (isDump) {
 					const languageValue = stringAt(values, language);
 					return codePattern === undefined || languageValue === undefined ? undefined : {
 						kind: "code.ast-dump", language: languageValue, source: codePattern,
 					};
 				}
-			const selector = makeAstSelector(values, { pattern, selectorKey, ruleKey, nodeKind, insideKind, hasKind, hasDescendantKind, follows, precedes });
-			if (!selector || !stringAt(values, language)) return undefined;
-			if (isValidation) return { kind: "code.ast-validate", language: stringAt(values, language)!, selector };
-			let projectedPaths: readonly string[] | undefined;
-			if (pathsCan && pathsSchema && "paths" in values) {
-				projectedPaths = declaredArray(values, { paths: "paths" }, "paths", pathsSchema, (value) => typeof value === "string");
-				if (!projectedPaths) return undefined;
-			}
-			return {
-				kind: "search.ast", language: stringAt(values, language)!, selector,
-				...(projectedPaths === undefined ? {} : { paths: projectedPaths }),
+				const selector = makeAstSelector(values, { pattern, selectorKey, ruleKey, nodeKind, insideKind, hasKind, hasDescendantKind, follows, precedes });
+				if (!selector || !stringAt(values, language)) return undefined;
+				if (isValidation) return { kind: "code.ast-validate", language: stringAt(values, language)!, selector };
+				let projectedPaths: readonly string[] | undefined;
+				if (pathsSchema && hasInput(values, "paths", pathsSchema)) {
+					if (!pathsCan) return undefined;
+					projectedPaths = declaredArray(values, "paths", pathsSchema, (value) => typeof value === "string");
+					if (!projectedPaths) return undefined;
+				}
+				return {
+					kind: "search.ast", language: stringAt(values, language)!, selector,
+					...(projectedPaths === undefined ? {} : { paths: projectedPaths }),
 					...(skip && numberAt(values, skip) !== undefined ? { skip: numberAt(values, skip)! } : {}),
 					...(maxMatches && numberAt(values, maxMatches) !== undefined ? { maxMatches: numberAt(values, maxMatches)! } : {}),
-			};
+				};
 			},
 		};
 	}
 	return undefined;
 }
 
-function astConstraintsFromInput(
-	schema: Schema,
-	known: Readonly<Record<string, string | undefined>> | undefined,
-	_key: string,
-): { construct: (args: Args) => AstConstraints | undefined } | undefined {
-	const fields = known ?? {
+function astConstraintsFromInput(schema: Schema): (args: Args) => AstConstraints | undefined {
+	const fields = {
 		nodeKind: byKeyAndType(schema, ["nodeKind"], "string"),
 		insideKind: byKeyAndType(schema, ["insideKind"], "string"),
 		hasKind: byKeyAndType(schema, ["hasKind"], "string"),
@@ -926,22 +1002,18 @@ function astConstraintsFromInput(
 		follows: byKeyAndType(schema, ["follows"], "string"),
 		precedes: byKeyAndType(schema, ["precedes"], "string"),
 	};
-	const hasAny = Object.values(fields).some((key) => key && schemaProperty(schema, key));
-	if (!hasAny) return undefined;
-	return {
-		construct: (args) => {
-			const constraints: Record<string, unknown> = {};
-			copyString(constraints, args, fields, "nodeKind");
-			copyString(constraints, args, fields, "insideKind");
-			const child = stringAt(args, fields.hasKind ?? "");
-			const descendant = stringAt(args, fields.hasDescendantKind ?? "");
-			if (child !== undefined && descendant !== undefined) return undefined;
-			if (child !== undefined) constraints.contains = { relation: "child", kind: child };
-			else if (descendant !== undefined) constraints.contains = { relation: "descendant", kind: descendant };
-			copyString(constraints, args, fields, "follows");
-			copyString(constraints, args, fields, "precedes");
-			return constraints as AstConstraints;
-		},
+	return args => {
+		const constraints: Record<string, unknown> = {};
+		copyString(constraints, args, fields, "nodeKind");
+		copyString(constraints, args, fields, "insideKind");
+		const child = stringAt(args, fields.hasKind ?? "");
+		const descendant = stringAt(args, fields.hasDescendantKind ?? "");
+		if (child !== undefined && descendant !== undefined) return undefined;
+		if (child !== undefined) constraints.contains = { relation: "child", kind: child };
+		else if (descendant !== undefined) constraints.contains = { relation: "descendant", kind: descendant };
+		copyString(constraints, args, fields, "follows");
+		copyString(constraints, args, fields, "precedes");
+		return constraints as AstConstraints;
 	};
 }
 
@@ -992,13 +1064,13 @@ function matchDiagnostics(schema: Schema): RequestMatch | undefined {
 	const path = byKeyAndType(schema, ["path"], "string");
 	const pathsSchema = schemaProperty(schema, "paths");
 	return {
-		family: "code",
+		family: "code", recordedAction: "diagnostics",
 		construct: (args) => {
 			const values = argsObject(args);
 			if (!values) return undefined;
 			let paths: readonly string[] | undefined;
-			if (pathsSchema && "paths" in values) {
-				paths = declaredArray(values, { paths: "paths" }, "paths", pathsSchema, (value) => typeof value === "string");
+			if (pathsSchema && hasInput(values, "paths", pathsSchema)) {
+				paths = declaredArray(values, "paths", pathsSchema, (value) => typeof value === "string");
 				if (!paths) return undefined;
 			}
 			const sourceValue = stringAt(values, "source");
@@ -1026,7 +1098,7 @@ function matchCodeReports(schema: Schema): RequestMatch | undefined {
 		&& hasPhrase(description(property), "who-uses-this entries"), ["maxRefsPerSymbol"]);
 	if (path && maxRefs && required(schema, path)) {
 		return {
-			family: "code",
+			family: "code", recordedAction: "inspect",
 			construct: (args) => {
 				const values = argsObject(args);
 				const target = values && stringAt(values, path);
@@ -1040,7 +1112,7 @@ function matchCodeReports(schema: Schema): RequestMatch | undefined {
 	if (limit && focus && hasType(limit, "number")
 		&& hasPhrase(description(limit), "scales every ranked section")
 		&& hasPhrase(description(focus), "task hint used only to rank", "task hint used only to re-rank")) {
-		return { family: "code", construct: (args) => argsObject(args) ? { kind: "code.project-report" } : undefined };
+		return { family: "code", recordedAction: "project", construct: (args) => argsObject(args) ? { kind: "code.project-report" } : undefined };
 	}
 	return undefined;
 }
@@ -1058,18 +1130,17 @@ function matchLsp(schema: Schema): RequestMatch | undefined {
 	const newPath = byKeyAndType(schema, ["newFilePath"], "string");
 	const query = byKeyAndType(schema, ["query"], "string");
 	const command = byKeyAndType(schema, ["command"], "string");
-	const apply = byKeyAndType(schema, ["apply"], "boolean");
 	const commandArgs = schemaProperty(schema, "commandArguments");
 	const callItem = schemaProperty(schema, "callHierarchyItem");
-	const fieldKeys = { pathKey, lineKey, characterKey, symbolKey, endLine, endCharacter, newName, newPath, query, command, apply };
+	const fieldKeys = { pathKey, lineKey, characterKey, symbolKey, endLine, endCharacter, newName, newPath, query, command };
 
 	return {
-		family: "code",
+		family: "code", recordedAction: null,
 		construct: (args) => {
 			const values = argsObject(args);
 			const operation = values && stringAt(values, "operation");
 			if (!values || operation === undefined) return undefined;
-			const intent: ApplyIntent = apply && booleanAt(values, apply) === true ? "apply" : "preview";
+			const intent = applyIntent(schema, values);
 			if (operation === "documentSymbol") {
 				const path = pathKey ? stringAt(values, pathKey) : undefined;
 				return path === undefined ? undefined : { kind: "code.document-symbols", path };
@@ -1103,8 +1174,8 @@ function matchLsp(schema: Schema): RequestMatch | undefined {
 				const commandValue = command ? stringAt(values, command) : undefined;
 				if (commandValue === undefined) return undefined;
 				let argumentsValue: readonly Json[] | undefined;
-				if (commandArgs && "commandArguments" in values) {
-					argumentsValue = declaredArray(values, { arguments: "commandArguments" }, "arguments", commandArgs, (value): value is Json => isJson(value));
+				if (commandArgs && hasInput(values, "commandArguments", commandArgs)) {
+					argumentsValue = declaredArray(values, "commandArguments", commandArgs, (value): value is Json => isJson(value));
 					if (!argumentsValue) return undefined;
 				}
 				return { kind: "code.command", command: commandValue, ...(argumentsValue === undefined ? {} : { arguments: argumentsValue }), intent };
@@ -1169,7 +1240,7 @@ function matchWeb(schema: Schema): RequestMatch | undefined {
 			const queryIndex = byKeyAndType(schema, ["queryIndex"], "number");
 			const urlIndex = byKeyAndType(schema, ["urlIndex"], "number");
 			return {
-				family: "web",
+				family: "web", recordedAction: "stored", inputSelectsAction: !!findText,
 				construct: (args) => {
 					const values = argsObject(args);
 					const id = values && stringAt(values, "responseId");
@@ -1185,7 +1256,7 @@ function matchWeb(schema: Schema): RequestMatch | undefined {
 					if (urlValue !== undefined && uIndex !== undefined) selectors.url = { kind: "both", value: urlValue, index0: uIndex };
 					else if (urlValue !== undefined) selectors.url = { kind: "text", value: urlValue };
 					else if (uIndex !== undefined) selectors.url = { kind: "index", index0: uIndex };
-					if (findText && "findText" in values) {
+					if (findText && hasInput(values, "findText", findText)) {
 						const findKey = "findText";
 						const findValues = scalarOrArray(values, findKey, findText, (value) => typeof value === "string");
 						if (findValues.kind !== "value") return undefined;
@@ -1193,7 +1264,7 @@ function matchWeb(schema: Schema): RequestMatch | undefined {
 						if (!["exact", "case-insensitive", "fuzzy"].includes(mode)) return undefined;
 						return { kind: "web.stored-find", responseId: id, selectors, needles: findValues.values, mode: mode as "exact" | "case-insensitive" | "fuzzy" };
 					}
-					if (findMode && "findMode" in values) return undefined;
+					if (findMode && hasInput(values, "findMode", findMode)) return undefined;
 					return {
 						kind: "web.stored-slice", responseId: id, selectors,
 						...(offset && numberAt(values, offset) !== undefined ? { offsetUtf16: numberAt(values, offset)! } : {}),
@@ -1209,14 +1280,14 @@ function matchWeb(schema: Schema): RequestMatch | undefined {
 	if (claim) {
 		const queries = schemaProperty(schema, "queries");
 		return {
-			family: "web",
+			family: "web", recordedAction: "check-sources", inputSelectsAction: !!queries,
 			construct: (args) => {
 				const values = argsObject(args);
 				const statement = values && stringAt(values, claim);
 				if (!values || statement === undefined) return undefined;
 				let queryValues: readonly string[] | undefined;
-				if (queries && "queries" in values) {
-					queryValues = declaredArray(values, { queries: "queries" }, "queries", queries, (value) => typeof value === "string");
+				if (queries && hasInput(values, "queries", queries)) {
+					queryValues = declaredArray(values, "queries", queries, (value) => typeof value === "string");
 					if (!queryValues) return undefined;
 				}
 				return { kind: "web.source-check", claim: statement, ...(queryValues === undefined ? {} : { queries: queryValues }) };
@@ -1230,12 +1301,12 @@ function matchWeb(schema: Schema): RequestMatch | undefined {
 	if (queryProp && hasType(queryProp, "string") && urlsProp && hasType(urlsProp, "array")
 		&& hasType(arrayItem(urlsProp), "string") && hasPhrase(description(queryProp), "question or task to perform on the urls")) {
 		return {
-			family: "web",
+			family: "web", recordedAction: "web-context",
 			construct: (args) => {
 				const values = argsObject(args);
 				const query = values && stringAt(values, "query");
 				if (!values || query === undefined) return undefined;
-				const urls = declaredArray(values, { urls: "urls" }, "urls", urlsProp, (value) => typeof value === "string");
+				const urls = declaredArray(values, "urls", urlsProp, (value) => typeof value === "string");
 				return urls ? { kind: "web.url-context", query, urls } : undefined;
 			},
 		};
@@ -1247,18 +1318,18 @@ function matchWeb(schema: Schema): RequestMatch | undefined {
 		const mode = byKeyAndType(schema, ["mode"], "string");
 		const prompt = byKeyAndType(schema, ["prompt"], "string");
 		return {
-			family: "web-fetch",
+			family: "web-fetch", recordedAction: "fetch",
 			construct: (args) => {
 				const values = argsObject(args);
 				if (!values) return undefined;
 				let single: string | undefined;
 				let multiple: readonly string[] | undefined;
-				if (urlField && "url" in values) {
+				if (urlField && hasInput(values, "url", urlField)) {
 					if (typeof values.url !== "string") return undefined;
 					single = values.url;
 				}
-				if (urlsProp && "urls" in values) {
-					multiple = declaredArray(values, { urls: "urls" }, "urls", urlsProp, (value) => typeof value === "string");
+				if (urlsProp && hasInput(values, "urls", urlsProp)) {
+					multiple = declaredArray(values, "urls", urlsProp, (value) => typeof value === "string");
 					if (!multiple) return undefined;
 				}
 				if (single === undefined && multiple === undefined) return undefined;
@@ -1287,18 +1358,18 @@ function matchWeb(schema: Schema): RequestMatch | undefined {
 		const contextUrls = urlsProp && hasType(urlsProp, "array") && hasType(arrayItem(urlsProp), "string")
 			&& hasPhrase(description(urlsProp), "additional urls") ? urlsProp : undefined;
 		return {
-			family: "web",
+			family: "web", recordedAction: "web-search",
 			construct: (args) => {
 				const values = argsObject(args);
 				if (!values) return undefined;
 				let queryValue: string | undefined;
 				let queriesValue: readonly string[] | undefined;
-				if (searchQuery && searchQuery in values) {
+				if (searchQuery && hasInput(values, searchQuery, queryProp)) {
 					if (typeof values[searchQuery] !== "string") return undefined;
 					queryValue = values[searchQuery] as string;
 				}
-				if (searchQueries && searchQueries in values) {
-					queriesValue = declaredArray(values, { queries: searchQueries }, "queries", queriesProp!, (value) => typeof value === "string");
+				if (searchQueries && hasInput(values, searchQueries, queriesProp)) {
+					queriesValue = declaredArray(values, searchQueries, queriesProp, (value) => typeof value === "string");
 					if (!queriesValue) return undefined;
 				}
 				if (queryValue === undefined && queriesValue === undefined) return undefined;
@@ -1306,8 +1377,8 @@ function matchWeb(schema: Schema): RequestMatch | undefined {
 					: queryValue !== undefined ? { kind: "single" as const, query: queryValue }
 						: { kind: "multiple" as const, queries: queriesValue! };
 				let context: readonly string[] | undefined;
-				if (contextUrls && "urls" in values) {
-					context = declaredArray(values, { contextUrls: "urls" }, "contextUrls", contextUrls, (value) => typeof value === "string");
+				if (contextUrls && hasInput(values, "urls", contextUrls)) {
+					context = declaredArray(values, "urls", contextUrls, (value) => typeof value === "string");
 					if (!context) return undefined;
 				}
 				return { kind: "web.search", input, ...(context === undefined ? {} : { contextUrls: context }) };
@@ -1329,7 +1400,7 @@ function matchImage(declaration: EffectiveDeclaration, schema: Schema): RequestM
 	if (path && (explicitPaths || count || promptDescribesImage)) return undefined;
 	if (path) {
 		return {
-			family: "image",
+			family: "image", recordedAction: "view-image",
 			construct: (args) => {
 				const values = argsObject(args);
 				const target = values && stringAt(values, path);
@@ -1340,25 +1411,21 @@ function matchImage(declaration: EffectiveDeclaration, schema: Schema): RequestM
 	if (!prompt && !explicitPaths && !count) return undefined;
 	if (prompt && !promptDescribesImage
 		&& !explicitPaths && !count) return undefined;
-	const explicitArray = schemaBranch(explicitPaths, "array");
-	const pathsArray = explicitArray && hasType(arrayItem(explicitArray), "string");
-	const pathRequests = explicitArray && !pathsArray ? arrayItem(explicitArray) : undefined;
-	if (explicitPaths && !pathsArray && !pathRequests) return undefined;
+	const refItem = arrayItem(explicitPaths);
+	if (explicitPaths && !refItem) return undefined;
 	return {
-		family: "image",
+		family: "image", recordedAction: "create-image",
 		construct: (args) => {
 			const values = argsObject(args);
 			if (!values) return undefined;
 			const referenceRequests: ({ readonly kind: "path"; readonly path: string } | { readonly kind: "recent"; readonly count: number })[] = [];
-			if (explicitPaths && "referenced_image_paths" in values) {
-				if (values.referenced_image_paths === null) {
-					// Null means no explicit image references.
-				} else if (pathsArray) {
-					const paths = reconstructArray(values.referenced_image_paths, arrayItem(explicitArray!)!, (value) => typeof value === "string");
+			if (explicitPaths && refItem && hasInput(values, "referenced_image_paths", explicitPaths)) {
+				if (hasType(refItem, "string")) {
+					const paths = reconstructArray(values.referenced_image_paths, refItem, value => typeof value === "string");
 					if (!paths) return undefined;
 					for (const imagePath of paths) referenceRequests.push({ kind: "path", path: imagePath });
-				} else if (pathRequests) {
-					const refs = reconstructArray(values.referenced_image_paths, arrayItem(explicitArray!)!, (value, elementSchema) => isObjectElement(value, elementSchema));
+				} else {
+					const refs = reconstructArray(values.referenced_image_paths, refItem, isObjectElement);
 					if (!refs) return undefined;
 					for (const reference of refs) {
 						if (reference.kind === "path" && typeof reference.path === "string") referenceRequests.push({ kind: "path", path: reference.path });

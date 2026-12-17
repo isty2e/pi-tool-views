@@ -502,9 +502,16 @@ test("session output with an omitted exit code retains process continuation with
 	assert.deepEqual(projection.result(result([{ kind: "text", text: "done" }], {
 		details: { output: "done", session_id: 41, exit_code: 7 },
 	})).process, { state: "exited", exitCode: 7 });
-	assert.equal(projection.result(result([{ kind: "text", text: output }], {
-		details: { output, session_id: 41 }, structuredContent: { exit_code: 7 },
-	})).process, undefined, "conflicting current reports remain indeterminate");
+	for (const [details, structuredContent] of [
+		[{ output, session_id: 41 }, { exit_code: 7 }],
+		[{ exit_code: 7 }, { output, session_id: 41 }],
+		[{ output, session_id: 41 }, { exit_code: 7, output: "conflict" }],
+	] as const) {
+		assert.deepEqual(projection.result(result([], { details, structuredContent })).process, { state: "exited", exitCode: 7 });
+	}
+	for (const structuredContent of [{ running: false }, { running: true, exit_code: 7 }, { status: "finished" }]) {
+		assert.equal(projection.result(result([], { details: { output, session_id: 41 }, structuredContent })).process, undefined);
+	}
 });
 
 test("a command needs shell evidence independent of its timeout and compatible with its media type", () => {
@@ -528,6 +535,7 @@ test("launch controls need known units, compatible declarations and nonnegative 
 	assert.equal(native.request({ command, timeout: -1 }).kind, "uninterpreted");
 	const implicit = launch({ timeout: { ...number, minimum: 0, default: -1 } }, "bash");
 	assert.equal(implicit.request({ command }).kind, "uninterpreted");
+	assert.equal(implicit.request(undefined, "recorded").kind, "uninterpreted");
 	assert.equal(implicit.request({ command, timeout: 1 }).kind, "shell.launch");
 	assert.equal(launch({ timeout: text }, "bash").request({ command, timeout: "forever" }).kind, "uninterpreted");
 	assert.equal(launch({ workdir: text, timeout: number }, "shell_command").request({ command, timeout: 3 }).kind, "uninterpreted");
@@ -539,7 +547,8 @@ test("launch controls need known units, compatible declarations and nonnegative 
 		yield_time_ms: number, cols: number, rows: number, on_exit: { ...text, enum: ["none", "wake"] } } }), "exec_command");
 	assert.deepEqual(run.request({ cmd: command, tty: true, cols: 80, rows: 24, yield_time_ms: 0, on_exit: "none" }),
 		{ kind: "shell.launch", command, pty: true, wait: { milliseconds: 0 } });
-	for (const input of [{ yield_time_ms: -1 }, { cols: -1 }, { rows: "24" }, { on_exit: "other" }, { max_output_tokens: 100 }]) {
+	assert.deepEqual(run.request({ cmd: command, max_output_tokens: 100 }), { kind: "shell.launch", command });
+	for (const input of [{ yield_time_ms: -1 }, { cols: -1 }, { rows: "24" }, { on_exit: "other" }]) {
 		assert.equal(run.request({ cmd: command, ...input }).kind, "uninterpreted");
 	}
 });
@@ -551,6 +560,9 @@ test("execution chunks and reported failures preserve liveness separately from c
 	const content = [{ kind: "text" as const, text: "Process running with session ID 41\nOutput:\n" }];
 	const chunk = { sessionId: 41, chunkId: "actual-chunk", wallTimeSeconds: 0.2, originalTokenCount: 0 };
 	assert.deepEqual(projection.result(result(content, { details: chunk })).process, { state: "active", sessionId: 41 });
+	assert.equal(projection.result(result(content, { details: { ...chunk, chunkId: "" } })).process, undefined);
+	assert.equal(projection.result(result(content, { details: { exitCode: 0, exit_code: 7 } })).process, undefined);
+	assert.deepEqual(projection.result(result(content, { details: { ...chunk, signal: "" } })).process, { state: "active", sessionId: 41 });
 	assert.equal(projection.result(result(content, { details: { sessionId: 41, chunkId: "identifier-only" } })).process, undefined);
 	const failed = projection.result(result(content, { details: {
 		status: "exited", running: false, output: "", failure_message: "process error: spawn failed",
@@ -617,8 +629,31 @@ test("session input preserves its declared encoding and refuses conflicting form
 	assert.deepEqual(session.request({ session_id: 5, chars_b64: "  ", yield_until: "2026-07-21T18:30:00Z" }), {
 		kind: "session.poll", sessionId: 5, wait: { untilUtc: "2026-07-21T18:30:00Z" },
 	});
-	assert.deepEqual(session.request({ session_id: 5, yield_until: "2026-02-29T18:30:00Z" }), { kind: "session.unknown" });
-	assert.deepEqual(session.request({ session_id: 5, chars: "send", yield_until: "2026-07-21T18:30:00Z" }), { kind: "session.unknown" });
+	assert.deepEqual(session.request({ session_id: 5, yield_until: "2026-02-29T18:30:00Z" }), { kind: "session.unknown", sessionId: 5 });
+	assert.deepEqual(session.request({ session_id: 5, chars: "send", yield_until: "2026-07-21T18:30:00Z" }), { kind: "session.unknown", sessionId: 5 });
+});
+
+test("a failed poll may supply output without a delivery receipt or inferred continuation", () => {
+	const session = compileProjection(declaration({
+		type: "object", required: ["session_id"], properties: { session_id: { type: "number" }, chars: { type: "string" } },
+	}));
+	const poll = session.request({ session_id: 0 });
+	const delivery = { content: [], isError: true, details: { session_id: 0, output: "failure text" } };
+	const failed = session.result(delivery, poll);
+	assert.equal(failed.output, "failure text");
+	assert.equal(failed.outputReceipt, undefined);
+	assert.equal(failed.process, undefined);
+
+	const chunk = { ...delivery, details: { session_id: 0, chunkId: "c1", originalTokenCount: 10, wallTimeSeconds: 0.2 } };
+	assert.equal(session.result(chunk, poll).process, undefined);
+	assert.deepEqual(session.result({ ...chunk, structuredContent: { running: true } }, poll).process,
+		{ state: "active", sessionId: 0 });
+	assert.deepEqual(session.result({ ...chunk, structuredContent: { exit_code: 7 } }, poll).process,
+		{ state: "exited", exitCode: 7 });
+
+	const empty = session.result({ ...delivery, isError: false, details: { session_id: 0, output: "" } }, poll);
+	assert.equal(empty.output, "");
+	assert.equal(empty.outputReceipt, "empty");
 });
 
 test("a session action needs complete and unambiguous values, not a closed list of optional declarations", () => {
@@ -660,7 +695,7 @@ test("a session action needs complete and unambiguous values, not a closed list 
 	const label = stringField("Display label for stdin history, never sent to the process.");
 	assert.equal(compile({ label }).request(args).kind, "session.poll");
 	assert.equal(compile({ label }).request({ ...args, label: "history" }).kind, "session.unknown");
-	assert.equal(compile({ sessionId: { type: "number" } }).request(args).kind, "session.unknown");
+	assert.deepEqual(compile({ sessionId: { type: "number" } }).request(args), { kind: "session.unknown", sessionId: null });
 	assert.equal(compile({ chars: { type: "string", default: "x" } }).request(args).kind, "session.unknown");
 	assert.equal(compile({ future: { type: "boolean", default: false } }).request(args).kind, "session.unknown");
 	assert.equal(compile({ chars: { type: "string", format: "byte" } }).request({ ...args, chars: "QQ==" }).kind, "session.unknown");
@@ -844,7 +879,7 @@ test("a current recording survives an invalid target constraint but cannot autho
 	assert.equal(view({ const: 1 }), undefined);
 	for (const target of [{ type: "string", enum: ["other"] }, { enum: ["other"] }, { const: "other" }, { type: "string", minLength: 2 }]) {
 		const current = view(target);
-		assert.deepEqual(current?.activity.map(a => a.name), ["child"]);
+		assert.deepEqual(Array.from(current?.activity.keys() ?? [], call => call.name), ["child"]);
 		assert.equal(current?.outcome, undefined);
 		assert.deepEqual(current?.fallbackDetails, details);
 		assert.equal(view(target, "other"), undefined);
@@ -852,6 +887,212 @@ test("a current recording survives an invalid target constraint but cannot autho
 	const invalid = declaration({ required: ["cell_id"], properties: { cell_id: { type: "string", const: "other" } } });
 	assert.equal(projectCell({ name: "wait", declaration: invalid, input, request: { kind: "uninterpreted" }, partial: true },
 		result([], { details: { calls: [] } }), undefined, compileProjection), undefined);
+});
+
+function omittedLaunchFixture() {
+	const input = { code: "example()" };
+	const parent = declaration({ required: ["code"], properties: { code: { type: "string" } } });
+	const request = compileProjection(parent, "exec").request(input);
+	const text = { type: "string" };
+	const schema = { required: ["cmd", "workdir"], properties: { cmd: { ...text, minLength: 3 }, workdir: text, login: { type: "boolean" } } };
+	const valid = { cmd: "echo 한글", workdir: "src" };
+	const failure = { failure_message: "refused", exit_code: 7 };
+	function activity(args: JsonObject | undefined, shape: Schema = schema, preview = false, report: JsonObject = failure) {
+		const child = { id: "a", name: "exec_command", declaration: declaration(shape), settled: true, arguments: undefined,
+			omittedBytes: Buffer.byteLength(JSON.stringify(args ?? valid)) };
+		const trace = { name: child.name, nativeCallIds: [child.id], status: "done", preview,
+			...(args === undefined ? {} : { input: args }), result: { details: report } };
+		const details = { codeMode: true, cellId: "c", status: "result", traces: [trace] };
+		const view = projectCell({ name: "exec", declaration: parent, input, request, partial: false }, result([], { details }),
+			{ complete: false, calls: [child] }, compileProjection);
+		const entry = view?.activity.get(child);
+		assert.ok(entry);
+		return entry;
+	}
+	return { activity, schema, valid };
+}
+
+test("recorded launches keep independent reports when the input carries additional data", () => {
+	const { activity, schema, valid } = omittedLaunchFixture();
+	const extended = { ...valid, extra: { note: "added by caller" } };
+	const ordinary = activity(valid);
+	assert.deepEqual(ordinary.outcome, { process: { state: "exited", exitCode: 7 }, reportedFailure: true });
+	const partial = activity(extended);
+	assert.deepEqual(partial.request, { kind: "shell.launch", command: null });
+	assert.deepEqual(partial.outcome, ordinary.outcome);
+	assert.deepEqual(activity(extended, schema, true).outcome, { reportedFailure: true });
+	const empty = { cmd: "" }, simple = { required: ["cmd"], properties: { cmd: { type: "string" } } };
+	assert.deepEqual(activity(empty, simple).outcome, ordinary.outcome);
+	assert.deepEqual(activity(empty, simple, true).outcome, { reportedFailure: true });
+
+	for (const extra of [{ dry_run: true }, { session_id: 17 }, { command: "other" }]) {
+		assert.deepEqual(activity({ ...valid, ...extra }), partial);
+	}
+	const legacy = { ...schema, additionalProperties: false, properties: { ...schema.properties, timeout_ms: { type: "number" } } };
+	const saved = { ...valid, timeout: 5000 };
+	assert.deepEqual(compileProjection(declaration(legacy), "exec_command").request(saved),
+		{ kind: "shell.launch", command: valid.cmd, cwd: valid.workdir });
+	assert.equal(activity(saved, legacy).outcome, undefined);
+	const open = { ...legacy, additionalProperties: true };
+	assert.equal(compileProjection(declaration(open), "exec_command").request({ ...valid, timeout: "label" }).kind, "shell.launch");
+
+	for (const bad of [{ cmd: valid.cmd }, { ...extended, cmd: "" }, { ...valid, workdir: 5 }, { ...extended, login: "on" }]) {
+		assert.equal(activity(bad).outcome, undefined, JSON.stringify(bad));
+	}
+	assert.equal(activity(extended, { ...schema, additionalProperties: false }).outcome, undefined);
+});
+
+test("opaque interpreter choices can corroborate a launch but cannot select its syntax", () => {
+	const { activity, schema, valid } = omittedLaunchFixture();
+	const text = { type: "string" };
+	const interpreter = (shell: Schema) => ({ ...schema, properties: { ...schema.properties, shell } });
+	const bounded = { anyOf: [{ ...text, minLength: 3, pattern: "^/" }, { type: "array", minItems: 1, items: text }] };
+	const alternative = { oneOf: [{ ...text, pattern: "^/" }, { ...text, pattern: "^[a-z]" }] };
+	const argv = { type: "array", enum: [["bash", "-lc"], ["zsh", "-c"]] };
+	const config = { type: "object", const: { name: "bash", login: true } };
+	const known = activity(valid);
+	for (const [field, shell] of [
+		[bounded, "/bin/bash"], [bounded, ["bash"]], [alternative, "/bin/bash"],
+		[argv, ["bash", "-lc"]], [config, { login: true, name: "bash" }],
+	] as const) {
+		const shape = interpreter(field);
+		const args = { ...valid, shell };
+		const entry = activity(args, shape);
+		assert.deepEqual(entry.outcome, known.outcome);
+		assert.deepEqual(entry.request, { kind: "shell.launch", command: null });
+		assert.deepEqual(compileProjection(declaration(shape), "exec_command").request(args),
+			{ kind: "shell.launch", command: valid.cmd, cwd: valid.workdir, shell: null });
+	}
+	for (const shell of ["/", [], false]) assert.equal(activity({ ...valid, shell }, interpreter(bounded)).outcome, undefined);
+	assert.equal(activity({ ...valid, shell: {} }, interpreter({ enum: argv.enum })).outcome, undefined);
+	assert.equal(activity({ ...valid, shell: [] }, interpreter({ const: config.const })).outcome, undefined);
+	const overlapping = { oneOf: [text, { ...text, minLength: 2 }, { ...text, pattern: "^/" }] };
+	assert.equal(activity({ ...valid, shell: "/bin/bash" }, interpreter(overlapping)).outcome, undefined);
+});
+
+test("a permitted negative wait preserves a launch failure without supplying process facts", () => {
+	const { activity, schema, valid } = omittedLaunchFixture();
+	const wait = (minimum: number, defaults: Schema = {}) => ({ ...schema, properties: { ...schema.properties,
+		yield_time_ms: { type: "number", minimum, ...defaults } } });
+	const negative = { ...valid, yield_time_ms: -1 };
+	const implicit = wait(-1, { default: -1 });
+	assert.deepEqual(activity(negative, wait(-1)).outcome, { reportedFailure: true });
+	assert.deepEqual(activity(valid, implicit), activity(negative, wait(-1)));
+	assert.deepEqual(activity(undefined, implicit), activity(valid, implicit));
+	const running = { session_id: 17, output: "" };
+	assert.equal(activity(undefined, implicit, false, running).outcome, undefined);
+
+	const override = { ...valid, yield_time_ms: 0 };
+	assert.deepEqual(activity(override, implicit).outcome, activity(valid).outcome);
+	const hidden = activity({ ...override, extra: true }, implicit, false, running);
+	assert.deepEqual(hidden.request, { kind: "shell.launch", command: null });
+	assert.deepEqual(hidden.outcome?.process, { state: "active", sessionId: 17 });
+	assert.equal(activity(valid, wait(0, { default: -1 })).outcome, undefined);
+	assert.equal(activity(negative, wait(0)).outcome, undefined);
+
+	const issued = { failure_message: "refused", exit_code: 7, session_id: 42 };
+	assert.deepEqual(activity(negative, wait(-1), false, issued).outcome, { reportedFailure: true });
+	const clipped = activity(negative, wait(-1), true, issued);
+	assert.equal(clipped.outcome, undefined);
+	assert.deepEqual(clipped, activity(negative, wait(-1), false, { exit_code: 7 }));
+	assert.deepEqual(activity(negative, wait(-1), false, { ...issued, trace_truncated: true }), clipped);
+	assert.deepEqual(activity(override, implicit, true, running), clipped);
+});
+
+test("a clipped shell trace can confirm a call failure but cannot supply a target or process receipt", () => {
+	const input = { code: "example()" };
+	const parent = declaration({ required: ["code"], properties: { code: { type: "string" } } });
+	const request = compileProjection(parent, "exec").request(input);
+	const run = { cmd: "build" };
+	const launch = { name: "exec_command", arguments: undefined, omittedBytes: Buffer.byteLength(JSON.stringify(run)),
+		declaration: declaration({ required: ["cmd"], properties: { cmd: { type: "string" } } }) };
+	const poll = { name: "write_stdin", arguments: { session_id: 17 }, declaration: declaration({ required: ["session_id"],
+		properties: { session_id: { type: "number" }, chars: { type: "string" } } }) };
+	function activity(call: typeof launch | typeof poll, fields: JsonObject, extra: JsonObject = {}, other?: JsonObject) {
+		const child = { ...call, id: "a", settled: true };
+		const trace = { name: child.name, nativeCallIds: [child.id], status: "done", preview: true, ...extra,
+			result: { details: fields, ...(other && { structuredContent: other }) } };
+		const details = { codeMode: true, cellId: "c", status: "result", traces: [trace] };
+		const view = projectCell({ name: "exec", declaration: parent, input, request, partial: false }, result([], { details }),
+			{ complete: false, calls: [child] }, compileProjection);
+		const entry = view?.activity.get(child);
+		assert.ok(entry);
+		return entry;
+	}
+
+	const failure = { failure_message: "rejected", exit_code: 7, output: "" };
+	const failed = { reportedFailure: true };
+	assert.deepEqual(activity(launch, failure).outcome, failed);
+	const withInput = activity(launch, failure, { input: run });
+	assert.deepEqual(withInput.request, { kind: "shell.launch", command: null });
+	assert.deepEqual(withInput.outcome, failed);
+	const invalid = { cmd: 1234567 };
+	assert.equal(Buffer.byteLength(JSON.stringify(invalid)), launch.omittedBytes);
+	assert.equal(activity(launch, failure, { input: invalid }).outcome, undefined);
+	assert.equal(activity(launch, { ...failure, session_id: 17 }).outcome, undefined);
+	assert.equal(activity(launch, failure, { preview: "true" }).outcome, undefined);
+
+	assert.deepEqual(activity(poll, { session_id: 99 }, {}, { failureMessage: "denied", sessionId: 17 }).outcome, failed);
+	assert.deepEqual(activity(poll, failure, {}, { sessionId: 99 }).outcome, failed);
+	for (const fields of [{ session_id: 99 }, { sessionId: "17" }, { session_id: 17, sessionId: 99 }, { failure_message: " " }]) {
+		assert.equal(activity(poll, { ...failure, ...fields }).outcome, undefined);
+	}
+	assert.equal(activity(poll, { session_id: 17, running: true, output: "" }).outcome, undefined);
+
+	const lost = { ...failure, trace_truncated: true };
+	const intact = { session_id: 17, output: "", exit_code: 5 };
+	for (const preview of [false, true]) {
+		assert.equal(activity(poll, lost, { preview }, intact).outcome, undefined);
+		assert.equal(activity(poll, intact, { preview }, lost).outcome, undefined);
+		assert.deepEqual(activity(poll, lost, { preview }, { ...intact, failureMessage: "ours" }).outcome, failed);
+		assert.equal(activity(poll, lost, { preview }, { ...failure, session_id: 99 }).outcome, undefined);
+	}
+	const direct = compileProjection(poll.declaration, poll.name);
+	const delivered = direct.result(result([], { details: lost }), direct.request(poll.arguments));
+	assert.equal(delivered.reportedFailure, true);
+	assert.deepEqual(delivered.process, { state: "exited", exitCode: 7 });
+});
+
+test("a matching trace adds detail to a fixed action but cannot select an omitted operation", () => {
+	const input = { code: "example()" };
+	const parent = declaration({ type: "object", required: ["code"], properties: { code: { type: "string" } } });
+	const request = compileProjection(parent, "exec").request(input);
+	const text = { type: "string" };
+	const item = (properties: JsonObject, required: string[]) => ({ type: "array", items: { type: "object", properties, required } });
+	const rewrite = declaration({ required: ["lang", "pattern", "rewrite"], properties: {
+		lang: { ...text, enum: ["ts", "js"] }, pattern: stringField("AST pattern to match"), rewrite: text, apply: { type: "boolean" },
+	} });
+	const open = item({ ref_id: text }, ["ref_id"]);
+	const web = declaration({ type: "object", properties: { search_query: item({ q: text }, ["q"]), open, click: open, find: open } });
+	const edit = declaration({ properties: { path: text, oldText: text, newText: text, patch: stringField("Codex-style patch"),
+		multi: item({ path: text, oldText: text, newText: text }, ["oldText", "newText"]) } });
+	const stored = declaration({ required: ["responseId"], properties: { responseId: text, findText: text, offset: { type: "number" } } });
+	const fixed = declaration({ required: ["path"], properties: { path: text } }, { description: "View an image from the supplied path." });
+
+	function activity(tool: EffectiveDeclaration, actual: Json, reported: Json) {
+		const trace = { name: "tool", status: "done", input: reported, nativeCallIds: ["a"] };
+		const details = { codeMode: true, cellId: "c", status: "result", traces: [trace] };
+		const child = { id: "a", name: "tool", declaration: tool, settled: true, arguments: undefined,
+			omittedBytes: Buffer.byteLength(JSON.stringify(actual)) };
+		assert.equal(child.omittedBytes, Buffer.byteLength(JSON.stringify(reported)));
+		const view = projectCell({ name: "exec", declaration: parent, input, request, partial: false }, result([], { details }),
+			{ complete: false, calls: [child] }, compileProjection);
+		return view?.activity.get(child)?.request;
+	}
+
+	const common = { lang: "ts", rewrite: "bar" };
+	for (const [tool, actual, reported, family] of [
+		[rewrite, { ...common, pattern: "foo1", apply: true }, { ...common, pattern: "foo", apply: false }, "rewrite"],
+		[web, { open: [{ ref_id: "https://a.ex" }] }, { search_query: [{ q: "abcdefghi" }] }, "web"],
+		[edit, { path: "a.ts", oldText: "12345", newText: "67890" }, { patch: "*** Begin Patch\n*** End Patch         " }, "edit"],
+		[stored, { responseId: "r", offset: 12345 }, { responseId: "r", findText: "a" }, "stored"],
+	] as const) {
+		const projection = compileProjection(tool, "tool");
+		assert.notEqual(projection.request(actual).kind, "uninterpreted");
+		assert.notEqual(projection.request(reported).kind, "uninterpreted");
+		assert.deepEqual(activity(tool, actual, reported), { kind: "recorded", action: family });
+	}
+	assert.deepEqual(activity(fixed, { path: "a.png" }, { path: "a.png" }), { kind: "image.view", path: "a.png" });
 });
 
 test("structural channels preserve literal values regardless of help text", () => {
@@ -981,7 +1222,7 @@ test("nullable TypeScript options preserve the source, bindings and recorded act
 
 		const view = projectCell({ name: "codemode", declaration: tool, request, input, partial: false }, result([]),
 			{ complete: true, calls: [{ id: "1", name: "read", arguments: {}, declaration: undefined, settled: true }] }, compileProjection);
-		assert.deepEqual(view?.activity.map(call => call.name), ["read"]);
+		assert.deepEqual(Array.from(view?.activity.keys() ?? [], call => call.name), ["read"]);
 	}
 
 	const program = compileProjection(declaration({ required: ["code"], properties: {
@@ -1130,6 +1371,9 @@ test("AST modes, one-based navigation positions, and action lookup preserve inte
 	assert.deepEqual(ast.request({ lang: "typescript", validateOnly: true, rule: "id: rule" }), {
 		kind: "code.ast-validate", language: "typescript", selector: { kind: "rule", rule: "id: rule" },
 	});
+	assert.equal(ast.request({ lang: "typescript", validateOnly: "true", pattern: "foo()" }).kind, "code.ast-validate");
+	assert.notEqual(ast.request({ lang: "typescript", dump: "unknown", pattern: "foo()" }).kind, "search.ast");
+
 	assert.deepEqual(ast.request({ lang: "typescript", pattern: "foo()", rule: "id: rule" }), { kind: "uninterpreted" });
 	const rewrite = compileProjection(declaration({
 		type: "object", required: ["lang", "pattern", "rewrite"], properties: {

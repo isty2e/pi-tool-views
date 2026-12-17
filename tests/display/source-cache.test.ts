@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { initTheme, type Theme } from "@earendil-works/pi-coding-agent";
+import { highlightCode, initTheme, type Theme } from "@earendil-works/pi-coding-agent";
 import { SourcePaintCache } from "../../src/display/source-cache.ts";
 import { clipRows, layoutResultSource, layoutSource, prepareSource, PreviewEdges, type ResultSource, sourceLines } from "../../src/display/text.ts";
 
@@ -17,6 +17,21 @@ test("a result painted before the SDK theme loads is retried instead of cached",
   const ready = draw();
   assert.ok(ready.retained);
   assert.notDeepEqual(ready.lines, fallback.lines);
+});
+
+test("long Bash words keep the complete source and Pi syntax colors", () => {
+  initTheme("dark", false);
+  const first = "abc123_".repeat(140), last = "Z".repeat(1400);
+  for (const text of [
+    `echo 0 ${first}  && echo "${last}"`,
+    `  echo ${first}  true ${last} ${"0".repeat(512)} ${first}`,
+    `${first} test -f ./path ${last}  `,
+    `echo __TOOL_VIEWS_BARE_WORD__ ${first}`,
+    `cat <<${first}\n${last}\n${first}`,
+  ]) {
+    const paint = prepareSource({ text, language: "bash" }, undefined, false, theme);
+    assert.deepEqual(paint.lines, highlightCode(text, "bash"));
+  }
 });
 
 test("result previews agree with full styled output across the gutter, both joins and every window", () => {

@@ -2,7 +2,7 @@ import type { Json, JsonObject, WebAction } from "../presentation.ts";
 import { accepts, defaultsMatch, directObject, isDisplayIntent, scalar } from "./control-options.ts";
 import type { RequestMatch } from "./request.ts";
 import {
-	actionArguments, arrayItem, effectiveOptions, hasType, object, parseJson, propertyEntries, reconstructArray,
+	arrayItem, effectiveOptions, hasType, object, parseJson, propertyEntries, reconstructArray,
 	schemaBranch, schemaProperties, schemaProperty, stringAt, type Schema,
 } from "./schema.ts";
 
@@ -34,9 +34,9 @@ export function matchCompoundWeb(schema: Schema): RequestMatch | undefined {
 	if (!sections.size) return undefined;
 
 	return {
-		family: "web",
+		family: "web", recordedAction: "web", inputSelectsAction: true,
 		construct(args) {
-			const values = actionArguments(args, schema);
+			const values = object(args);
 			if (!values) return undefined;
 			const actions: WebAction[] = [];
 			const other = new Set(Object.keys(values).filter(key => !inactive(key, values[key], "supplied")));

@@ -155,24 +155,8 @@ export function hasType(schema: Schema | undefined, expected: string): boolean {
 	return false;
 }
 
-export function onlyType(schema: Schema | undefined, expected: string): boolean {
-	if (!schema) return false;
-	if (schema.type === expected) return true;
-	if (Array.isArray(schema.type)) return schema.type.length > 0 && schema.type.every((type) => type === expected);
-
-	for (const branchKey of ["anyOf", "oneOf"] as const) {
-		const branches = schema[branchKey];
-		if (Array.isArray(branches)) {
-			return branches.length > 0 && branches.every((branch) => onlyType(object(branch), expected));
-		}
-	}
-
-	return false;
-}
-
-export function arrayItem(schema: Schema | undefined): Schema | undefined {
-	if (schema?.type !== "array") return undefined;
-	return object(schema.items);
+export function arrayItem(field: Schema | undefined): Schema | undefined {
+	return object(schemaBranch(field, "array")?.items);
 }
 
 export function enumValues(schema: Schema | undefined): readonly Json[] | undefined {

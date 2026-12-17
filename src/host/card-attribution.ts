@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { toJson } from "../json.ts";
 import type { EffectiveDeclaration, Json, SuppliedToolResult } from "../presentation.ts";
+import type { ActivityOutcome } from "../projection/code-cell.ts";
 import type { CardEvidence, Invocation, Progress } from "./invocation-continuity.ts";
-import { compatibleSample, jsonDigest, type Sample } from "./result.ts";
+import { compatibleSample, jsonDigest, type DirectReport, type Sample } from "./result.ts";
 
 export interface Supply {
   readonly input: Json | undefined;
@@ -17,18 +18,20 @@ export interface Supply {
 
 interface DisplayOwner {
   readonly kind: "direct" | "child";
+  readonly recordedOmission?: true;
   readonly source: { readonly key: string; readonly declaration: EffectiveDeclaration | undefined };
 }
 
 function owner(binding: Invocation): DisplayOwner {
   const { key, declaration } = binding.source;
-  return { kind: binding.kind, source: { key, declaration } };
+  return { kind: binding.kind, source: { key, declaration },
+    ...(binding.kind === "child" && binding.source.omittedBytes !== undefined ? { recordedOmission: true } : {}) };
 }
 
 export type CardFrame =
   | { readonly kind: "hidden" }
   | ({ readonly kind: "ordinary" } & Supply)
-  | ({ readonly kind: "attributed"; readonly invocation: DisplayOwner } & Supply);
+  | ({ readonly kind: "attributed"; readonly invocation: DisplayOwner; readonly recordedOutcome?: ActivityOutcome | undefined } & Supply);
 
 export type CardObservation =
   | { readonly kind: "refresh" }
@@ -178,7 +181,7 @@ function capture(state: CardState, observation: CardObservation, evidence: CardE
 }
 
 function frame(state: CardState, stored: SuppliedToolResult | undefined, progress: Progress | undefined,
-  liveInputDigest: string | undefined, prepared?: { readonly args: Json | undefined }): CardFrame {
+  liveInputDigest: string | undefined, report: DirectReport | undefined, prepared?: { readonly args: Json | undefined }): CardFrame {
   const { binding, supply } = state;
   if (!binding) {
     if (!supply || (supply.input === undefined && !supply.result)) return hidden;
@@ -188,7 +191,10 @@ function frame(state: CardState, stored: SuppliedToolResult | undefined, progres
   if (binding.kind === "direct") {
     const { source } = binding;
     const saved = source.resultEntryId !== undefined;
-    const result = saved ? stored : supply?.result;
+    const callback = supply?.result;
+    const result = saved ? stored
+      : callback && callback.structuredContent === undefined && report && progress && state.receipt && match(state.receipt, progress)
+        ? { ...callback, structuredContent: report.structuredContent } : callback;
     return {
       kind: "attributed", invocation: owner(binding), input: prepared ? prepared.args : toJson(source.call.arguments), argsComplete: source.eligible,
       result, executionStarted: saved || !!progress || !!supply?.executionStarted,
@@ -287,7 +293,7 @@ export function advanceCard(
   }
   const progress = disputed || saved || (state.revision !== undefined && !provesRequest(state, evidence.progress))
     || (evidence.progress && contradictsOutcome(state.binding, evidence.progress)) ? undefined : evidence.progress;
-  const selected = frame(state, stored, progress, evidence.liveInputDigest, prepared);
+  const selected = frame(state, stored, progress, evidence.liveInputDigest, evidence.directReport, prepared);
   // An unbound card cannot claim a terminal event's outcome. It must
   // also stop its timer when that event displaces the last receipt.
   const unknown = progress

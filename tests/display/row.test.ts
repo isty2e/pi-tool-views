@@ -344,9 +344,11 @@ test("preview budgets include the marker and never discard the full-output choic
   assert.equal(safeText("\x1b[31mred\x1b[0m\x1b[2J\x1b]52;c;secret\x07"), "\x1b[31mred\x1b[0m");
 });
 
-test("session snapshots distinguish requests from final stop receipts without previewing input", () => {
-  const row = new ToolViewRow("stream", "test", context(), theme, { ...fixture().services, compile: compileProjection }, undefined);
-  const declaration = { description: "Interact with a shell process", input: { kind: "json", schema: {
+function sessionSnapshot(name: "stream" | "exec_command" = "stream") {
+  const row = new ToolViewRow(name, "test", context(), theme, { ...fixture().services, compile: compileProjection }, undefined);
+  const declaration = name === "exec_command" ? { description: "Run a command", input: { kind: "json", schema: {
+    type: "object", required: ["cmd"], properties: { cmd: { type: "string" } },
+  } } } as const : { description: "Interact with a shell process", input: { kind: "json", schema: {
     type: "object", required: ["session_id"], properties: {
       session_id: { type: "number" }, chars: { type: "string" }, yield_time_ms: { type: ["number", "null"] },
       terminate: { type: "boolean", description: "Stop; omit other options" },
@@ -356,6 +358,129 @@ test("session snapshots distinguish requests from final stop receipts without pr
     row.parts.admitNested({ identity: "owner/session", arguments: args, declaration, complete, ...(result ? { result } : {}) });
     return row.callComponent.render(100).map(stripTerminalSequences).join(" ");
   };
+  const body = () => row.resultComponent.render(100).map(stripTerminalSequences).join(" ");
+  return { row, paint, body };
+}
+
+test("a rejected launch keeps its call error without claiming a process", () => {
+  const { paint, body } = sessionSnapshot("exec_command");
+  const header = paint({ cmd: 123 }, true, { content: [], isError: true,
+    details: { failure_message: "invalid cmd", output: "UNBOUND", running: true, cmd: "PRIVATE" } });
+  assert.match(header, /Call failed/);
+  assert.match(body(), /invalid cmd/);
+  assert.doesNotMatch(header + body(), /UNBOUND|PRIVATE|still running/);
+
+  for (const content of [[], [{ kind: "text", text: "" }]] as const) {
+    paint({ cmd: 123 }, true, { content, isError: true, details: "call refused", structuredContent: { output: null } });
+    assert.match(body(), /call refused/);
+  }
+});
+
+test("plain error details and a separate warning both reach the card", () => {
+  const { paint, body } = sessionSnapshot("exec_command");
+  const failure = { content: [], isError: true, details: "call refused" };
+  paint({ cmd: 123 }, true, { ...failure, structuredContent: { warning: "rate limited" } });
+  assert.match(body(), /call refused/);
+  assert.match(body(), /rate limited/);
+
+  paint({ cmd: 123 }, true, { ...failure, structuredContent: { failure_message: "call refused" } });
+  assert.equal(body().match(/call refused/g)?.length, 1);
+});
+
+test("call diagnostics follow the requested session even when the action is unknown", () => {
+  const { paint, body } = sessionSnapshot();
+  const args = { session_id: 2, unknown_flag: true };
+  const header = paint(args, true, { content: [], isError: true,
+    details: { failure_message: "unknown option", error: "bad arg" } });
+  assert.match(header, /Shell session failed/);
+  assert.match(body(), /unknown option/);
+  assert.match(body(), /bad arg/);
+
+  const foreign = { sessionId: 99, error: "wrong session" };
+  const local = { session_id: 2, message: "local error", output: "UNBOUND", running: true, chars: "PRIVATE" };
+  for (const [details, structuredContent] of [[local, foreign], [foreign, local], [{ message: "local error" }, foreign]] as const) {
+    const title = paint(args, true, { content: [], isError: true, details, structuredContent });
+    assert.match(body(), /local error/);
+    assert.doesNotMatch(title + body(), /wrong session|UNBOUND|PRIVATE|still running/);
+  }
+
+  paint(args, true, { content: [], isError: true, details: { ...local, sessionId: 99 } });
+  assert.doesNotMatch(body(), /local error|UNBOUND|PRIVATE/);
+});
+
+test("only local reports can fail a session call, but every session ID constrains receipts", () => {
+  const { paint, body } = sessionSnapshot();
+  const poll = { session_id: 2 };
+  const local = { ...poll, output: "LOCAL OUTPUT", message: "local note" };
+  const foreign = { sessionId: 99, failure_message: "foreign failure" };
+  for (const [details, structuredContent] of [[local, foreign], [foreign, local]] as const) {
+    const title = paint(poll, true, { content: [], isError: false, details, structuredContent });
+    assert.match(title, /Checked output session 2/);
+    assert.match(body(), /local note/);
+    assert.doesNotMatch(body(), /LOCAL OUTPUT|foreign failure/);
+  }
+
+  const title = paint(poll, true, { content: [], isError: false, details: foreign,
+    structuredContent: { failureMessage: "local rejection" } });
+  assert.match(title, /Output check failed/);
+  assert.match(body(), /local rejection/);
+  assert.doesNotMatch(body(), /foreign failure/);
+});
+
+test("a full-output save error is neither a command failure nor extra copies of the producer notice", () => {
+  const { paint, body } = sessionSnapshot("exec_command");
+  const args = { cmd: "seq 10000" };
+  const details = { truncation: { truncated: true }, fullOutputError: "ENOSPC" };
+  const structuredContent = { full_output_error: "ENOSPC", exit_code: 0, output: "1\n2", truncated: true };
+  const text = "1\n2\n\n[Showing lines 9999-10000 of 10000 (50KB limit). Could not save the full output: ENOSPC]";
+  const header = paint(args, true, { content: [{ kind: "text", text }], isError: false, details, structuredContent });
+  assert.match(header, /Ran/);
+  assert.equal(body().match(/ENOSPC/g)?.length, 1);
+
+  paint(args, true, { content: [{ kind: "text", text: "command printed ENOSPC" }], isError: false, details, structuredContent });
+  assert.match(body(), /command printed ENOSPC/);
+  assert.equal(body().match(/ENOSPC/g)?.length, 2);
+
+  paint(args, true, { content: [], isError: false, details, structuredContent: { ...structuredContent, full_output_error: "EIO" } });
+  assert.match(body(), /ENOSPC/);
+  assert.match(body(), /EIO/);
+});
+
+test("session diagnostics merge repeated reports without discarding distinct values", () => {
+  const { paint, body } = sessionSnapshot();
+  const poll = { session_id: 2 };
+  const details = { ...poll, output: "", warnings: ["slow pty"], diagnostics: { count: 0, retry: false } };
+  paint(poll, true, { content: [], isError: false, details,
+    structuredContent: { ...details, warnings: ["slow pty"], diagnostics: { retry: false, count: 0 } } });
+  assert.equal(body().match(/slow pty/g)?.length, 1);
+  assert.equal(body().match(/retry/g)?.length, 1);
+
+  paint(poll, true, { content: [], isError: false, details, structuredContent: { warnings: ["lost", "lost"] } });
+  assert.equal(body().match(/slow pty/g)?.length, 1);
+  assert.equal(body().match(/lost/g)?.length, 2);
+});
+
+test("process details survive unknown and failed output without exposing inputs or other sessions", () => {
+  const { paint, body, row } = sessionSnapshot();
+  const poll = { session_id: 2 };
+  paint(poll, true, { content: [], isError: false, details: { ...poll, output: null,
+    message: "PTY closed unexpectedly", command: "HIDDEN", chars: "HIDDEN", chunk_id: "transport-only" } });
+  assert.match(body(), /PTY closed unexpectedly/);
+  assert.doesNotMatch(body(), /HIDDEN|transport-only/);
+
+  paint(poll, true, { content: [], isError: true, details: { ...poll, output: "", code: "EPIPE" },
+    structuredContent: { retryable: false, attempts: 0 } });
+  assert.match(body(), /EPIPE/);
+  assert.match(body(), /retryable.*false/);
+  assert.match(body(), /attempts.*0/);
+
+  paint(poll, true, { content: [], isError: false, details: { session_id: 99, message: "other session" } });
+  assert.doesNotMatch(body(), /other session/);
+  assert.match(row.inspectionLines("result", 100).map(stripTerminalSequences).join(" "), /other session/);
+});
+
+test("session snapshots distinguish requests from final stop receipts without previewing input", () => {
+  const { row, paint, body } = sessionSnapshot();
   const stop = { session_id: 2, terminate: true };
   const reply = (details: Record<string, string | boolean | number | null>) => ({ content: [], isError: false, details });
   const sent = reply({ termination: "requested" });
@@ -366,7 +491,47 @@ test("session snapshots distinguish requests from final stop receipts without pr
   assert.match(row.inspectionLines("arguments", 100).map(stripTerminalSequences).join(" "), /"chars": null/);
   assert.match(paint(poll, true, reply({ output: "", exit_code: 0 })), /No new output/);
   assert.match(paint(poll, true, reply({ exit_code: 0 })), /Checked output/);
-  assert.match(paint(poll, true, { ...reply({ output: "" }), structuredContent: { output: "other" } }), /Checked output/);
+  for (const delivery of [
+    { ...reply({ output: "response" }), content: [{ kind: "text" as const, text: "" }] },
+    { ...reply({}), structuredContent: { output: "response" } },
+    { ...reply({ output: "response" }), content: [{ kind: "text" as const, text: "response" }] },
+  ]) {
+    assert.match(paint(poll, true, delivery), /Received output/);
+    assert.equal(body().match(/response/g)?.length, 1);
+  }
+  for (const [first, second] of [[{ session_id: 2, output: "hello", note: "second note" }, { output: null, warning: "first warning" }],
+    [{ output: null, warning: "first warning" }, { session_id: 2, output: "hello", note: "second note" }]] as const) {
+    assert.match(paint(poll, true, { ...reply(first), structuredContent: second }), /Received output.*still running/);
+    const rendered = body();
+    assert.equal(rendered.match(/hello/g)?.length, 1);
+    assert.match(rendered, /first warning/);
+    assert.match(rendered, /second note/);
+  }
+  for (const other of ["other text", 23]) {
+    const delivery = { ...reply({ session_id: 2, output: "untrusted", note: "same call" }), structuredContent: { output: other } };
+    assert.match(paint(poll, true, delivery), /Checked output session 2/);
+    assert.match(body(), /same call/);
+    assert.doesNotMatch(body(), /untrusted|other text/);
+    assert.match(paint(poll, true, { ...delivery, structuredContent: { output: other, running: true } }), /still running/);
+  }
+  assert.match(paint(poll, true, reply({ session_id: 2, output: null, reason: "PTY closed", exit_code: 1 })), /Checked output.*exit 1/);
+  assert.match(body(), /PTY closed/);
+  assert.match(paint(poll, true, reply({ output: "", note: "buffer drained" })), /No new output/);
+  assert.match(body(), /buffer drained/);
+  paint(poll, true, { ...reply({ output: "do not repeat", warning: "some warning" }),
+    content: [{ kind: "text", text: "do not repeat" }], structuredContent: { warning: "some warning" } });
+  assert.equal(body().match(/some warning/g)?.length, 1);
+  assert.equal(body().match(/do not repeat/g)?.length, 1);
+  paint(poll, true, reply({ output: "private", reason: "wrong session", sessionId: 99 }));
+  assert.doesNotMatch(body(), /wrong session|private|buffer drained|some warning/);
+  assert.match(paint(poll, true, reply({ output: "tail text", truncated: true, full_output_path: "capture.log" })), /Received output/);
+  assert.match(body(), /tail text.*Full output: capture\.log/);
+  assert.equal(row.inspectionLines("result", 100).join(" ").match(/tail text/g)?.length, 1);
+  assert.match(paint(poll, true, reply({ output: "", failure_message: "process unavailable" })), /Output check failed/);
+  assert.match(body(), /process unavailable/);
+  assert.match(paint(poll, true, { ...reply({ output: "stale" }), structuredContent: { output: "other" } }), /Checked output/);
+  assert.doesNotMatch(body(), /stale|other/);
+  assert.match(row.inspectionLines("result", 100).map(stripTerminalSequences).join(" "), /stale/);
   assert.match(paint(poll, true, { ...reply({ output: "failed" }), isError: true }), /Output check failed/);
   assert.match(paint({ ...poll, chars: "x" }, true, reply({ output: "reply" })), /Sent input/);
 
@@ -375,6 +540,7 @@ test("session snapshots distinguish requests from final stop receipts without pr
   assert.ok(row.resultComponent.render(100).map(stripTerminalSequences).includes("original reply"));
   assert.match(paint(poll, true, { ...foreign, isError: true }), /Output check failed/);
   assert.match(paint(poll, true, reply({ session_id: 42, output: "out" })), /Checked output session 2/);
+  assert.doesNotMatch(body(), /out/);
   assert.match(paint(poll, true, reply({ session_id: 2, sessionId: 42, output: "" })), /Checked output session 2/);
   assert.match(paint({ ...poll, chars: "a" }, true, { ...foreign, structuredContent: { session_id: 2 } }), /Sent input session 2/);
   assert.match(paint(poll, true, reply({ sessionId: 2, output: "", exitCode: 7 })), /No new output.*exit 7/);
@@ -389,11 +555,47 @@ test("session snapshots distinguish requests from final stop receipts without pr
   assert.match(paint(stop, true, { ...sent, structuredContent: { termination: "already-exited" } }), /Stop request session/);
   assert.match(paint(stop, true, { ...sent, isError: true }), /Stop request failed/);
   assert.match(paint({ ...stop, yield_time_ms: null }, true, { ...sent, isError: true }), /Stop request failed/);
-  assert.match(paint(stop, true, reply({ session_id: 42, running: true, failure_message: "failed" })), /Stop request failed/);
+  assert.match(paint(stop, true, reply({ session_id: 42, running: true, failure_message: "failed" })), /Stop request session 2/);
+  assert.match(paint(stop, true, reply({ session_id: 2, failure_message: "stop refused" })), /Stop request failed/);
+  assert.match(body(), /stop refused/);
   assert.match(paint({ session_id: 2, chars: "a" }, true, reply({ running: true })), /Sent input.*still running/);
   const conflict = paint({ ...stop, chars: "PRIVATE" }, true, reply({ termination: "requested", session_id: 42, running: true }));
   assert.match(conflict, /Shell session/);
   assert.doesNotMatch(conflict, /PRIVATE|Stop requested|still running/);
+});
+
+test("the title, backdrop and receipt visibility follow the same scoped reports", () => {
+  const request: RequestView = { kind: "change.replacements", requestedEdits: [{ path: "a", oldText: "x", newText: "y" }] };
+  const f = fixture(request);
+  f.setSettings({ backdrop: true });
+  const colors = new Set<string>();
+  const painted = { ...theme, bg: (key: string, text: string) => { colors.add(key); return text; } } as Theme;
+  const render = (view: ResultView) => {
+    colors.clear();
+    const row = new ToolViewRow("edit", "test", context(), painted, { ...f.services,
+      compile: () => ({ request: () => request, result: () => view }), compare: buildDiffPresentation,
+    }, undefined);
+    row.parts.admitNested({ identity: "owner/edit", arguments: {}, complete: true, result: { content: [], isError: false } });
+    const header = row.callComponent.render(100).map(stripTerminalSequences).join(" ");
+    const body = row.resultComponent.render(100).map(stripTerminalSequences).join(" ");
+    row.retire();
+    return { header, body };
+  };
+  const receipt = { kind: "text", text: "Edited a.", role: "receipt" } as const;
+  const done = { kind: "changes", changes: [], application: { scope: { kind: "call" }, outcome: "reported-complete" } } as const;
+  const failed = { kind: "changes", changes: [], application: { scope: { kind: "call" }, outcome: "reported-failure" } } as const;
+  const clean = render({ parts: [receipt, done, done] });
+  assert.match(clean.header, /✓/);
+  assert.ok(colors.has("toolSuccessBg"));
+  assert.doesNotMatch(clean.body, /Edited a\./);
+  for (const scope of [{ kind: "call" }, { kind: "file", path: "a" }] as const) {
+    const { header, body } = render({ parts: [receipt, done, { ...failed, application: { ...failed.application, scope } }] });
+    assert.match(header, /!/);
+    assert.ok(colors.has("toolPendingBg") && !colors.has("toolSuccessBg"));
+    assert.match(body, /Edited a\./);
+    assert.match(body, /reported failure/);
+    assert.match(body, /reported complete/);
+  }
 });
 
 test("titles distinguish partial application, active processes and nonzero normal returns", () => {

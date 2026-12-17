@@ -134,6 +134,14 @@ test("declaration-bound query results keep optional and malformed neighbors part
   const undeclared = compileProjection({ description: declaration.description, input: declaration.input }).result(result);
   assert.ok(!undeclared.parts.some(part => part.kind === "query-results"));
 
+  const text = JSON.stringify({ queries: [{ query: "one", results: [] }, { query: "two" }] });
+  const fallback = projection.result({ isError: false, content: [{ kind: "text", text }],
+    details: { queries: ["one", "two", "three"], queryCount: 3, successfulQueries: 1 } }, request);
+  assert.deepEqual(fallback.targetCoverage, { kind: "search", attemptedTargets: 3, completedTargets: 1 });
+  const items = present(request, fallback).items;
+  assert.deepEqual(items.map(item => item.kind === "web" ? item.observation : undefined),
+    [{ query: "one", sources: [] }, { query: "two" }, undefined]);
+
   const annotated = { queries: [{ query: "one", answer: "available answer" }], producerNote: "unclassified material" };
   const retained = projection.result({ isError: false, content: [{ kind: "text", text: JSON.stringify(annotated) }], structuredContent: annotated });
   assert.ok(retained.parts.some(part => part.kind === "query-results"));

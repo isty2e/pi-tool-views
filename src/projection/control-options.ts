@@ -37,8 +37,10 @@ export function possible(field: Schema, kind: Kind, allowLiteral?: (value: Json)
 const annotations = ["title", "description", "default", "examples", "deprecated", "readOnly", "writeOnly",
 	"$comment", "$schema", "$id", "$defs", "definitions"];
 const objectKeys = new Set([...annotations, "type", "properties", "required", "additionalProperties"]);
-const scalarKeys = new Set([...annotations, ...compositions, "type", "const", "enum", "format", "contentEncoding", "contentMediaType",
-	"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength"]);
+const constraintKeys = [...annotations, ...compositions, "type", "const", "enum",
+	"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength"];
+const scalarKeys = new Set([...constraintKeys, "format", "contentEncoding", "contentMediaType"]);
+const checkedKeys = new Set([...constraintKeys, "minItems", "maxItems"]);
 
 function everyNode(field: Schema, test: (node: Schema) => boolean): boolean {
 	if (!test(field)) return false;
@@ -170,12 +172,34 @@ export function sourceString(field: Schema | undefined, role: "text" | "program"
 		(node.const === undefined && node.enum === undefined) || !possible(node, "string"));
 }
 
+type ConstraintMatch = boolean | "unknown";
+
+function allowsLiteral(field: Schema, matches: (literal: Json) => boolean): boolean {
+	return (field.const === undefined || matches(field.const)) && (!Array.isArray(field.enum) || field.enum.some(matches));
+}
+
 // Evaluate role-specific constraints inside each branch before counting matches.
 export function accepts(field: Schema, value: Json, matchesRole?: (node: Schema) => boolean): boolean {
+	const same = (literal: Json) => literal === value;
+	return matchConstraints(field, value, node => (!matchesRole || matchesRole(node)) && allowsLiteral(node, same)) === true;
+}
+
+// A compatible option can corroborate a call without establishing its value or choosing a oneOf branch.
+export function compatibleOption(field: Schema, value: Json): boolean {
+	const kind = kindOf(value);
+	const container = kind === "array" || kind === "object";
+	const compatible = (literal: Json) => container ? kindOf(literal) === kind : literal === value;
+	return matchConstraints(field, value, node => {
+		if (!allowsLiteral(node, compatible)) return false;
+		if (container && (node.const !== undefined || Array.isArray(node.enum))) return "unknown";
+		return Object.keys(node).every(key => checkedKeys.has(key)) ? true : "unknown";
+	}) !== false;
+}
+
+function matchConstraints(field: Schema, value: Json, check: (node: Schema) => ConstraintMatch): ConstraintMatch {
 	if (!includesType(field.type, kindOf(value), value)) return false;
-	if (matchesRole && !matchesRole(field)) return false;
-	if (field.const !== undefined && field.const !== value) return false;
-	if (Array.isArray(field.enum) && !field.enum.includes(value)) return false;
+	let match = check(field);
+	if (match === false) return false;
 	if (Array.isArray(value)) {
 		if ((typeof field.minItems === "number" && value.length < field.minItems)
 			|| (typeof field.maxItems === "number" && value.length > field.maxItems)) return false;
@@ -194,14 +218,18 @@ export function accepts(field: Schema, value: Json, matchesRole?: (node: Schema)
 	for (const key of compositions) {
 		const branches = field[key];
 		if (!Array.isArray(branches)) continue;
-		const matches = branches.filter(branch => {
-			if (typeof branch === "boolean") return branch;
+		let confirmed = 0, possible = 0;
+		for (const branch of branches) {
 			const child = object(branch);
-			return child && accepts(child, value, matchesRole);
-		}).length;
-		if (key === "allOf" ? matches !== branches.length : key === "oneOf" ? matches !== 1 : !matches) return false;
+			const verdict = child ? matchConstraints(child, value, check) : branch === true;
+			if (verdict === true) confirmed++;
+			if (verdict !== false) possible++;
+		}
+		if (key === "allOf" ? possible !== branches.length : possible === 0) return false;
+		if (key === "oneOf" && confirmed > 1) return false;
+		if (key === "anyOf" ? confirmed === 0 : confirmed !== possible) match = "unknown";
 	}
-	return true;
+	return match;
 }
 
 function neutral(control: Control | undefined, value: Json): boolean {

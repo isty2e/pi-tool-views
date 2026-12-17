@@ -1,61 +1,91 @@
-import type { RequestView, ResultView } from "../presentation.ts";
+import { applicationFacts, shellCallOnly } from "../presentation.ts";
+import type { OutputReceipt, RecordedAction, RequestView, ResultView } from "../presentation.ts";
 import type { OperationView } from "../operations.ts";
+import type { ActivityOutcome } from "../projection/code-cell.ts";
 
 interface Action { readonly present: string; readonly past: string; readonly failure: string; readonly target?: string }
 
-function action(request: RequestView): Action | undefined {
-  if ("intent" in request && request.intent === "preview") {
+const verbs = {
+  read: { present: "Reading", past: "Read", failure: "Read failed" },
+  write: { present: "Writing", past: "Write request", failure: "Write failed" },
+  edit: { present: "Updating", past: "Edit request", failure: "Update failed" },
+  patch: { present: "Applying patch", past: "Patch request", failure: "Patch failed" },
+  rewrite: { present: "Rewriting code", past: "Processed rewrite", failure: "Rewrite failed" },
+  program: { present: "Running code", past: "Ran code", failure: "Code failed" },
+  search: { present: "Searching", past: "Searched", failure: "Search failed" },
+  list: { present: "Listing", past: "Listed", failure: "List failed" },
+  web: { present: "Web request", past: "Web request", failure: "Web request failed" },
+  fetch: { present: "Fetching", past: "Fetched", failure: "Fetch failed" },
+  "web-search": { present: "Searching web", past: "Searched web", failure: "Web search failed" },
+  "check-sources": { present: "Checking sources", past: "Checked sources", failure: "Source check failed" },
+  "web-context": { present: "Reading web context", past: "Read web context", failure: "Web context failed" },
+  stored: { present: "Reading stored content", past: "Read stored content", failure: "Stored content failed" },
+  "view-image": { present: "Viewing", past: "Viewed", failure: "Image failed" },
+  "create-image": { present: "Creating image", past: "Image generation", failure: "Image failed" },
+  outline: { present: "Reading outline", past: "Read outline", failure: "Outline failed" },
+  diagnostics: { present: "Checking diagnostics", past: "Diagnostics", failure: "Diagnostics failed" },
+  inspect: { present: "Inspecting code", past: "Inspected code", failure: "Inspection failed" },
+  project: { present: "Inspecting project", past: "Inspected project", failure: "Inspection failed" },
+} satisfies Record<RecordedAction, Action>;
+
+function action(request: RequestView, result: ResultView | undefined): Action | undefined {
+  const applied = result?.reportedApply;
+  if ("intent" in request && request.intent === "preview" && (applied === undefined || applied === false)) {
     return { present: "Previewing changes", past: "Previewed changes", failure: "Preview failed",
       ...(request.kind === "change.structural" && request.paths?.length === 1 ? { target: request.paths[0]! } : {}) };
   }
   switch (request.kind) {
+    case "recorded": return verbs[request.action];
     case "source.lines":
-      return { present: "Reading", past: "Read", failure: "Read failed", target: request.path };
     case "source.symbol": case "source.enclosing":
-      return { present: "Reading", past: "Read", failure: "Read failed", target: request.path };
-    case "change.write": return { present: "Writing", past: "Wrote", failure: "Write failed", target: request.path };
+      return { ...verbs.read, target: request.path };
+    case "change.write": return { ...verbs.write, past: "Wrote", target: request.path };
     case "change.replacements": {
       const paths = [...new Set(request.requestedEdits.map(edit => edit.path))];
-      return { present: "Updating", past: "Updated", failure: "Update failed", ...(paths.includes("") || paths.length === 0 ? {}
+      return { ...verbs.edit, past: "Updated", ...(paths.includes("") || paths.length === 0 ? {}
         : paths.length === 1 ? { target: paths[0]! } : { target: `${paths.length} files` }) };
     }
-    case "change.patch": return { present: "Applying patch", past: "Applied patch", failure: "Patch failed" };
-    case "change.structural": return { present: "Rewriting code", past: "Processed rewrite", failure: "Rewrite failed",
+    case "change.patch": return { ...verbs.patch, past: "Applied patch" };
+    case "change.structural": return { ...verbs.rewrite,
       ...(request.paths?.length === 1 ? { target: request.paths[0]! } : request.paths?.length ? { target: `${request.paths.length} paths` } : {}) };
-    case "change.rename-symbol": return { present: "Renaming", past: "Renamed", failure: "Rename failed", target: request.newName };
-    case "change.rename-file": return { present: "Renaming", past: "Renamed", failure: "Rename failed", target: request.path };
-    case "shell.launch": return { present: "Running", past: "Ran", failure: "Run failed", target: request.command };
+    case "change.rename-symbol": case "change.rename-file":
+      return { present: "Renaming", past: applied === true ? "Renamed" : "Processed rename", failure: "Rename failed",
+        target: request.kind === "change.rename-symbol" ? request.newName : request.path };
+    case "shell.launch": return { present: "Running", past: "Ran", failure: "Run failed",
+      ...(request.command === null ? {} : { target: request.command }) };
     case "session.unknown": return { present: "Shell session", past: "Shell session", failure: "Shell session failed" };
     case "session.poll": return { present: "Checking output", past: "Checked output", failure: "Output check failed", target: `session ${request.sessionId}` };
     case "session.terminate": return { present: "Requesting stop", past: "Stop request", failure: "Stop request failed", target: `session ${request.sessionId}` };
     case "session.send": return { present: "Sending input", past: "Sent input", failure: "Input failed", target: `session ${request.sessionId}` };
-    case "program.javascript": case "program.typescript": return { present: "Running code", past: "Ran code", failure: "Code failed" };
-    case "search.list": return { present: "Listing", past: "Listed", failure: "List failed", ...(request.root ? { target: request.root } : {}) };
-    case "search.literal-any": return { present: "Searching", past: "Searched", failure: "Search failed", target: request.patterns.join(" | ") };
+    case "program.javascript": case "program.typescript": return verbs.program;
+    case "search.list": return { ...verbs.list, ...(request.root ? { target: request.root } : {}) };
+    case "search.literal-any": return { ...verbs.search, target: request.patterns.join(" | ") };
     case "search.ast": return { present: "Searching code", past: "Searched code", failure: "Code search failed" };
     case "search.files": case "search.text": case "search.symbols":
-      return { present: "Searching", past: "Searched", failure: "Search failed", target: request.query };
-    case "image.view": return { present: "Viewing", past: "Viewed", failure: "Image failed", target: request.path };
-    case "image.synthesize": return { present: "Creating image", past: "Image generation", failure: "Image failed", ...(request.prompt ? { target: request.prompt } : {}) };
-    case "web.fetch": return { present: "Fetching", past: "Fetched", failure: "Fetch failed", target: request.targets.kind === "multiple" ? request.targets.urls.join(", ") : request.targets.url };
-    case "web.search": return { present: "Searching web", past: "Searched web", failure: "Web search failed", target: request.input.kind === "multiple" ? request.input.queries.join(" | ") : request.input.query };
-    case "web.source-check": return { present: "Checking sources", past: "Checked sources", failure: "Source check failed", target: request.claim };
-    case "web.url-context": return { present: "Reading web context", past: "Read web context", failure: "Web context failed", target: request.query };
-    case "web.stored-find": case "web.stored-slice": return { present: "Reading stored content", past: "Read stored content", failure: "Stored content failed", target: request.responseId };
+      return { ...verbs.search, target: request.query };
+    case "image.view": return { ...verbs["view-image"], target: request.path };
+    case "image.synthesize": return { ...verbs["create-image"], ...(request.prompt ? { target: request.prompt } : {}) };
+    case "web.fetch": return { ...verbs.fetch, ...(request.targets.kind === "both" ? {}
+      : { target: request.targets.kind === "multiple" ? request.targets.urls.join(", ") : request.targets.url }) };
+    case "web.search": return { ...verbs["web-search"], ...(request.input.kind === "both" ? {}
+      : { target: request.input.kind === "multiple" ? request.input.queries.join(" | ") : request.input.query }) };
+    case "web.source-check": return { ...verbs["check-sources"], target: request.claim };
+    case "web.url-context": return { ...verbs["web-context"], target: request.query };
+    case "web.stored-find": case "web.stored-slice": return { ...verbs.stored, target: request.responseId };
     case "web.compound": return request.additionalInputs?.length || !request.actions.length
-      ? { present: "Web request", past: "Web request", failure: "Web request failed" }
+      ? verbs.web
       : { present: "Browsing", past: "Browsed", failure: "Web request failed" };
     case "code.ast-dump": return { present: "Inspecting syntax", past: "Inspected syntax", failure: "Syntax inspection failed", target: request.language };
     case "code.ast-validate": return { present: "Checking syntax", past: "Checked syntax", failure: "Syntax check failed", target: request.language };
-    case "code.diagnostics": case "code.workspace-diagnostics": return { present: "Checking diagnostics", past: "Diagnostics", failure: "Diagnostics failed" };
+    case "code.diagnostics": case "code.workspace-diagnostics": return verbs.diagnostics;
     case "code.navigation": return { present: "Navigating code", past: "Navigated code", failure: "Navigation failed", target: request.target.path };
-    case "code.document-symbols": case "code.module-report": return { present: "Inspecting code", past: "Inspected code", failure: "Inspection failed", target: request.path };
-    case "code.symbol-query": return { present: "Finding symbol", past: "Found symbol", failure: "Symbol lookup failed", target: request.query };
-    case "code.project-report": return { present: "Inspecting project", past: "Inspected project", failure: "Inspection failed" };
-    case "code.outline": return { present: "Reading outline", past: "Read outline", failure: "Outline failed", target: request.paths.join(", ") };
+    case "code.document-symbols": case "code.module-report": return { ...verbs.inspect, target: request.path };
+    case "code.symbol-query": return { present: "Finding symbol", past: "Looked up symbol", failure: "Symbol lookup failed", target: request.query };
+    case "code.project-report": return verbs.project;
+    case "code.outline": return { ...verbs.outline, target: request.paths.join(", ") };
     case "code.capabilities": return { present: "Inspecting capabilities", past: "Inspected capabilities", failure: "Inspection failed" };
-    case "code.actions": return { present: "Finding code actions", past: "Found code actions", failure: "Code actions failed", target: request.target.path };
-    case "code.command": return { present: "Running code action", past: "Ran code action", failure: "Code action failed", target: request.command };
+    case "code.actions": return { present: "Finding code actions", past: "Looked up code actions", failure: "Code actions failed", target: request.target.path };
+    case "code.command": return { present: "Running code action", past: applied === true ? "Ran code action" : "Processed code action", failure: "Code action failed", target: request.command };
     case "code.hierarchy": return { present: "Inspecting call hierarchy", past: "Inspected call hierarchy", failure: "Call hierarchy failed" };
     case "uninterpreted": return undefined;
   }
@@ -131,7 +161,7 @@ function returnedSourceTarget(request: RequestView, result: ResultView | undefin
   return range ? `${request.path} (${range})` : undefined;
 }
 
-export function outputLabel(receipt: NonNullable<ResultView["outputReceipt"]>): string {
+export function outputLabel(receipt: OutputReceipt): string {
   return receipt === "received" ? "Received output" : "No new output";
 }
 
@@ -139,48 +169,58 @@ export interface TitleFacts {
   readonly label: string;
   readonly target?: string;
   readonly detail?: string;
-  readonly state: "pending" | "running" | "complete" | "error" | "partial" | "active";
+  readonly state: "pending" | "running" | "complete" | "error" | "partial" | "conflicting" | "active" | "unconfirmed";
   readonly warning?: true;
 }
 
-export function titleFacts(toolName: string, request: RequestView, result: ResultView | undefined,
+export function titleFacts(toolName: string, request: RequestView, report: ResultView | ActivityOutcome | undefined,
   started: boolean, complete: boolean, isError: boolean, actualName: boolean, commandPreview: boolean,
   operations: readonly OperationView[] = []): TitleFacts {
+  const result = report && "parts" in report ? report : undefined;
   const session = request.kind.startsWith("session.");
-  const exitCode = result?.process?.state === "exited" ? result.process.exitCode : undefined;
-  const processFailed = exitCode !== undefined && exitCode !== 0;
-  const applications = result?.parts.flatMap(part => part.kind === "changes" && part.application ? [part.application] : []) ?? [];
-  const calls = applications.filter(application => application.scope.kind === "call");
-  const callOutcome = calls.length === 1 ? calls[0]?.outcome : undefined;
+  const launch = request.kind === "shell.launch";
+  const exited = report?.process?.state === "exited" ? report.process : undefined;
+  const exitCode = exited?.exitCode;
+  const exitDetail = exitCode === undefined ? exited?.signal ? `signal ${exited.signal}` : undefined
+    : exitCode === 0 ? undefined : `exit ${exitCode}`;
+  const processFailed = exitDetail !== undefined;
+  const { callOutcome, fileWarning } = applicationFacts(result?.parts);
+  const conflicting = callOutcome === "conflicting";
   const coverage = result?.targetCoverage;
   const partialCoverage = complete && coverage !== undefined && coverage.completedTargets < coverage.attemptedTargets;
   const partial = callOutcome === "reported-partial" || partialCoverage;
-  const reportedFailure = callOutcome === "reported-failure" || result?.reportedFailure === true;
-  const warning = calls.length > 1 || applications.some(application => application.scope.kind === "file" && application.outcome !== "reported-complete");
+  const reportedFailure = callOutcome === "reported-failure" || report?.reportedFailure === true;
+  const warning = conflicting || fileWarning;
   const actionFailed = isError || reportedFailure || (processFailed && !session);
   const failed = actionFailed || processFailed;
-  const active = result?.process?.state === "active";
-  const state = failed ? "error" : partial ? "partial" : active ? "active" : complete ? "complete" : started ? "running" : "pending";
-  const words = action(request);
+  const active = report?.process?.state === "active";
+  const completion = shellCallOnly(request) ? "unconfirmed" : "complete";
+  const state = failed ? "error" : conflicting ? "conflicting" : partial ? "partial"
+    : active ? "active" : complete ? completion : started ? "running" : "pending";
+  const words = action(request, result);
   let label = actualName ? toolName : actionFailed ? words?.failure ?? `Call failed: ${toolName}`
     : partialCoverage ? coverage.kind === "fetch" ? `Fetched ${coverage.completedTargets}/${coverage.attemptedTargets} targets`
+      : coverage.kind === "search" ? `Searched web ${coverage.completedTargets}/${coverage.attemptedTargets} queries`
       : `Checked ${coverage.completedTargets}/${coverage.attemptedTargets} diagnostic targets`
-      : partial ? "Partial patch result" : active && request.kind === "shell.launch" ? "Started"
-      : complete && request.kind === "session.terminate" && result?.termination === "already-exited" ? "Already exited"
-      : complete && request.kind === "session.terminate" && result?.termination === "requested" ? "Stop requested"
-      : complete && request.kind === "session.poll" && result?.outputReceipt ? outputLabel(result.outputReceipt)
+      : partial ? "Partial patch result" : active && launch ? "Started"
+      : complete && request.kind === "session.terminate" && report?.termination === "already-exited" ? "Already exited"
+      : complete && request.kind === "session.terminate" && report?.termination === "requested" ? "Stop requested"
+      : complete && request.kind === "session.poll" && report?.outputReceipt !== undefined ? outputLabel(report.outputReceipt)
       : complete && coverage?.kind === "diagnostics" && coverage.attemptedTargets > 0 ? "Checked diagnostics"
       : complete ? words?.past ?? `Called ${toolName}`
       : started ? words?.present ?? `Calling ${toolName}` : words ? `Preparing ${words.failure.replace(/ failed$/, "").toLowerCase()}` : `Preparing ${toolName}`;
   if (session && !actualName && !actionFailed) {
     if (active) label += " · still running";
-    else if (complete && processFailed) label += ` · exit ${exitCode}`;
+    else if (complete && exitDetail) label += ` · ${exitDetail}`;
   }
-  if (warning && !actualName && !failed && !partial) label = complete && !active ? "Returned with scoped reports" : `${label} (scoped reports)`;
-  let target = request.kind === "shell.launch" && !commandPreview ? undefined
+  if (warning && !actualName && !failed && !partial) {
+    const reason = conflicting ? "conflicting change reports" : "scoped reports";
+    label = complete && !active ? "Returned with " + reason : label + " (" + reason + ")";
+  }
+  let target = launch && !commandPreview ? undefined
     : locatedSourceTarget(request, result, failed) ?? returnedSourceTarget(request, result)
       ?? (failed || (!complete && request.kind === "source.lines") ? requestedSourceTarget(request) : undefined) ?? words?.target;
-  let detail: string | undefined;
+  let detail = (launch || (session && actionFailed)) && complete && !actualName ? exitDetail : undefined;
   if (request.kind === "web.compound" && request.additionalInputs?.length) {
     target = "other input included";
   } else if (operations.length > 1) {

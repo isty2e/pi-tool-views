@@ -466,6 +466,28 @@ test("Native call without a native result still exposes the reported diff", () =
   assert.ok(result.includes("Applied 3 edit(s) successfully."));
 });
 
+test("only confirmed empty web results get an empty result label", () => {
+  const f = fixture({ kind: "web.search", input: { kind: "multiple", queries: ["none", "unknown", "missing"] } },
+    { targetCoverage: { kind: "search", attemptedTargets: 3, completedTargets: 1 },
+      parts: [{ kind: "query-results", items: [{ query: "none", sources: [] }, { query: "unknown" }] }] });
+  const lines = plain(f.row.callComponent.render(100)).join(" ");
+  assert.match(lines, /1\/3 queries/);
+  assert.match(lines, /Search none\s+No sources returned/);
+  assert.equal(lines.match(/No sources returned/g)?.length, 1);
+  f.row.retire();
+});
+
+test("competing single and multiple inputs cannot pick an unsupported web target", () => {
+  for (const request of [
+    { kind: "web.search", input: { kind: "both", query: "unused", queries: ["alternative"] } },
+    { kind: "web.fetch", targets: { kind: "both", url: "https://unused.test", urls: ["https://alternative.test"] } },
+  ] as const) {
+    const f = fixture(request);
+    assert.doesNotMatch(plain(f.row.callComponent.render(100)).join(" "), /unused|alternative/);
+    f.row.retire();
+  }
+});
+
 test("associated query results share the existing preview control without hiding requested headings", () => {
   const f = fixture({ kind: "web.search", input: { kind: "multiple", queries: ["first", "second", "third"] } },
     { parts: [{ kind: "query-results", responseId: "stored-id", items: [

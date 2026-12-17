@@ -5,7 +5,7 @@ import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { isDeepStrictEqual } from "node:util";
 import type { CardFrame, Supply } from "../host/card-attribution.ts";
 import { toJson } from "../json.ts";
-import { isBashCompatible } from "../presentation.ts";
+import { applicationFacts, isBashCompatible } from "../presentation.ts";
 import type { CommittedPresentation, DirectPreparation } from "../host/prepared.ts";
 import type { ObservedHunks } from "../diff/observed-context.ts";
 import type { PresentationOptions } from "../diff/compose.ts";
@@ -43,10 +43,11 @@ export interface LocalChoices {
   readonly codeSource: boolean;
 }
 
-function executionSource(request: Extract<RequestView, { kind: "shell.launch" | "program.javascript" | "program.typescript" }>): SourceText {
-  if (request.kind !== "shell.launch") {
+function executionSource(request: RequestView): SourceText | null {
+  if (request.kind === "program.javascript" || request.kind === "program.typescript") {
     return { text: request.source, language: request.kind === "program.javascript" ? "javascript" : "typescript", firstLine1: 1 };
   }
+  if (request.kind !== "shell.launch" || request.command === null) return null;
   const bash = request.shell === undefined || (request.shell !== null && isBashCompatible(request.shell));
   return { text: request.command, firstLine1: 1, ...(bash ? { language: "bash" } : {}) };
 }
@@ -59,6 +60,7 @@ export interface RowServices {
   readonly initialSettings: () => Settings;
   readonly choices: Map<string, LocalChoices>;
   readonly compile: (declaration: EffectiveDeclaration | undefined, name?: string) => FamilyProjection;
+  readonly indexedProjection?: RowServices["compile"];
   readonly compare: (request: RequestView, result: ResultView | undefined, options?: PresentationOptions) => DiffPresentation;
   readonly renderDiff: typeof renderToolDiff;
   readonly diffSyntax?: DiffSyntaxPool;
@@ -409,7 +411,8 @@ export class ToolViewRow {
   private title(frame: VisibleFrame, facts: Facts, settings: Settings): TitleFacts {
     const complete = this.resultSettled(facts.result)
       || (frame.kind === "attributed" && frame.executionStarted && !frame.isPartial && !facts.result);
-    const title = titleFacts(this.name, facts.request, facts.resultView, frame.executionStarted, complete,
+    const report = facts.resultView ?? (frame.kind === "attributed" ? frame.recordedOutcome : undefined);
+    const title = titleFacts(this.name, facts.request, report, frame.executionStarted, complete,
       frame.isError, settings.titleMode === "tool", settings.commandPreview, facts.operations.items);
     if (frame.statusUnknown) return { ...title, label: `${this.name} · status unknown` };
     const cell = facts.cell;
@@ -431,8 +434,8 @@ export class ToolViewRow {
     const label = theme.fg(color, `${icon} ${safeText(title.label, false)}`);
     const available = Math.max(1, width - visibleWidth(label) - visibleWidth(timing) - 2);
     const target = title.target ? compactTarget(title.target, available, this.home) : "";
-    const detail = title.detail && visibleWidth(target) + visibleWidth(title.detail) + 3 <= available
-      ? theme.fg("dim", ` · ${title.detail}`) : "";
+    const note = title.detail && safeText(title.detail, false).replace(/\n/g, " ");
+    const detail = note && visibleWidth(target) + visibleWidth(note) + 3 <= available ? theme.fg("dim", ` · ${note}`) : "";
     return label + (target ? ` ${target}` : "") + detail + (timing ? ` ${theme.fg("dim", timing)}` : "");
   }
 
@@ -492,11 +495,12 @@ export class ToolViewRow {
 
     if ((part === "call" || part === "source") && !nativeMode) {
       const request = facts.request;
-      if (request.kind === "shell.launch" || request.kind === "program.javascript" || request.kind === "program.typescript") {
+      const source = executionSource(request);
+      if (source) {
         const shell = request.kind === "shell.launch";
         const visible = shell ? this.choices.shellSource : this.choices.codeSource;
         button(`${visible ? "Hide" : "Show"} ${shell ? "command" : "source"}`, shell ? "shellSource" : "codeSource");
-        if (visible) output.lines.push(...this.sourcePaint.paint("source", executionSource(request), undefined, width, settings.lineNumbers, theme));
+        if (visible) output.lines.push(...this.sourcePaint.paint("source", source, undefined, width, settings.lineNumbers, theme));
       } else if (request.kind === "change.write" && !knownDiff) {
         output.lines.push(...this.sourcePaint.paint("source", { text: request.content, firstLine1: 1 }, request.path, width, settings.lineNumbers, theme));
       } else if (request.kind === "code.ast-dump") {
@@ -550,7 +554,7 @@ export class ToolViewRow {
       if (settings.horizontalRules === "bottom" || settings.horizontalRules === "both") rule();
     } else if (part === "result" || inlineResult || (part === "call" && this.resultSlot !== "mounted" && !facts.result)) bottom();
     if (settings.backdrop && output.lines.length) {
-      const color = title.state === "error" ? "toolErrorBg" : title.state === "complete" ? "toolSuccessBg" : "toolPendingBg";
+      const color = title.state === "error" ? "toolErrorBg" : title.state === "complete" && !title.warning ? "toolSuccessBg" : "toolPendingBg";
       output.lines.splice(0, output.lines.length, ...output.lines.map(text => theme.bg(color,
         text.replace(/\x1b\[(?:0|49)m/g, sequence => sequence + (typeof theme.getBgAnsi === "function" ? theme.getBgAnsi(color) : "\x1b[49m"))
         + " ".repeat(Math.max(0, width - visibleWidth(text))))));
@@ -609,8 +613,9 @@ export class ToolViewRow {
       lines = this.drawDiff(facts, facts.plan, width, settings, "source");
     } else {
       const request = facts.request;
-      if (request.kind === "shell.launch" || request.kind === "program.javascript" || request.kind === "program.typescript") {
-        return this.sourcePaint.paint("source", executionSource(request), undefined, width, settings.lineNumbers, this.theme);
+      const source = executionSource(request);
+      if (source) {
+        return this.sourcePaint.paint("source", source, undefined, width, settings.lineNumbers, this.theme);
       } else if (request.kind === "change.write") {
         return this.sourcePaint.paint("source", { text: request.content, firstLine1: 1 }, request.path, width, settings.lineNumbers, this.theme);
       } else if (request.kind === "code.ast-dump") {
@@ -649,15 +654,18 @@ export class ToolViewRow {
     const committed = prepared && "result" in prepared && prepared.result === frame.result ? prepared : undefined;
     const args = frame.input;
     const declaration = frame.kind === "snapshot" ? frame.declaration : invocation?.source.declaration;
-    const projection = prepared?.projection ?? this.services.compile(declaration, this.name);
+    // Only the branch index owns stable declaration copies. A consumer can revise a snapshot in place.
+    const compile = (invocation && this.services.indexedProjection) ?? this.services.compile;
+    const projection = prepared?.projection ?? compile(declaration, this.name);
     const request: RequestView = prepared?.request ?? (frame.kind === "ordinary"
-      ? { kind: "uninterpreted" } : projection.request(admitted ? args : undefined));
+      ? { kind: "uninterpreted" } : projection.request(admitted ? args : undefined, invocation?.recordedOmission ? "recorded" : undefined));
     const result = frame.result;
     const resultView = committed?.resultView ?? (result ? projection.result(result, request) : undefined);
     const plan = committed?.plan ?? this.services.compare(request, resultView, prepared?.changes ? { prepared: prepared.changes } : {});
     const complete = this.resultSettled(result);
     const cell = admitted && result && (frame.isPartial || (complete && invocation?.kind === "direct"))
-      ? projectCell({ name: this.name, declaration, request, input: args, partial: frame.isPartial }, result, committed?.result.recorded, this.services.compile)
+      ? committed ? this.prepared!.cell()
+        : projectCell({ name: this.name, declaration, request, input: args, partial: frame.isPartial }, result, undefined, compile)
       : undefined;
     const observed = this.facts?.plan === plan && this.facts.result === result ? this.facts.observed : undefined;
     this.facts = { cell, args, request, result, resultView, plan, operations: buildOperationPresentation(request, plan, {}, complete),
@@ -722,9 +730,9 @@ export class ToolViewRow {
     const line = (text: string) => lines.push(cardLine(text, width));
 
     if (cell.incomplete) line(this.theme.fg("dim", "Recorded activity (incomplete)"));
-    for (const child of cell.activity) {
-      const operations = requestedWeb(child.request);
-      const title = titleFacts(child.name, child.request, child.result, true, child.settled, child.isError,
+    for (const [child, { request, outcome }] of cell.activity) {
+      const operations = requestedWeb(request);
+      const title = titleFacts(child.name, request, outcome, true, child.settled, child.isError === true,
         settings.titleMode === "tool", settings.commandPreview, operations);
       line(this.titleLine(title, width, settings, false));
       for (const operation of operations) {
@@ -735,8 +743,8 @@ export class ToolViewRow {
     }
     if (!cell.continuation && (cell.outcome === "received" || cell.outcome === "empty")) {
       const caption = outputLabel(cell.outcome);
-      line(this.theme.fg("dim", cell.activity.length ? `Script · ${caption}` : caption));
-    } else if (cell.activity.length || cell.incomplete) line(this.theme.fg("dim", "Result"));
+      line(this.theme.fg("dim", cell.activity.size ? `Script · ${caption}` : caption));
+    } else if (cell.activity.size || cell.incomplete) line(this.theme.fg("dim", "Result"));
     return lines;
   }
 
@@ -792,8 +800,7 @@ export class ToolViewRow {
       }
     }
 
-    const hideReceipts = settled && !result.isError && !facts.resultView?.reportedFailure
-      && facts.plan.applicationReports.every(report => report.outcome === "reported-complete");
+    const hideReceipts = settled && !result.isError && !facts.resultView?.reportedFailure && applicationFacts(facts.resultView?.parts).canFold;
     const parts = visibleResultParts(facts.operations.remainder.context, hideReceipts);
     const preview = limit === null ? undefined : new PreviewEdges(limit, window);
     const resultDiff = showChanges && facts.operations.collapsedReported
@@ -842,7 +849,7 @@ export class ToolViewRow {
       if (hideReceipts && report.outcome === "reported-complete") continue;
       lines.push(...wrap(applicationText(report), width));
     }
-    const fallbackDetails = facts.cell ? facts.cell.fallbackDetails : result.details;
+    const fallbackDetails = facts.cell ? facts.cell.fallbackDetails : facts.resultView?.fallbackDetails;
     if (!lines.length && parts.length && !result.content.length && fallbackDetails !== undefined) {
       lines.push(...sourceLines({ text: JSON.stringify(fallbackDetails, null, 2), language: "json" }, undefined, width, false, this.theme));
     }
@@ -850,6 +857,10 @@ export class ToolViewRow {
     if ((capture?.producerTruncated || (capture?.omittedBytes ?? 0) > 0) && !parts.some(part => part.kind === "coverage" && part.reason === "truncated"))
       lines.push(...wrap(coverageLabels.truncated, width).map(text => this.theme.fg("muted", text)));
     if (capture?.fullOutputPath) lines.push(...wrap(`Full output: ${capture.fullOutputPath}`, width));
+    for (const error of capture?.fullOutputErrors ?? []) {
+      if (!error.inBody) lines.push(...wrap(`Could not save the full output: ${safeText(error.reason)}`, width)
+        .map(text => this.theme.fg("warning", text)));
+    }
     if (capture?.logPath) lines.push(...wrap(`Log: ${capture.logPath}`, width));
 
     const diffKey = facts.operations.items.length || parts.some(part => part.kind === "diff") ? diffLayoutKey(settings) : undefined;

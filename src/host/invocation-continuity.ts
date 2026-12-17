@@ -5,7 +5,7 @@ import { toJson } from "../json.ts";
 import type { Json } from "../presentation.ts";
 import { SourceIndex } from "./source.ts";
 import type { CallSource, ChildSource, Prefix, RowIdentity } from "./source.ts";
-import { jsonDigest, Samples, type Sample, type SampleHistory } from "./result.ts";
+import { jsonDigest, Samples, type DirectReport, type Sample, type SampleHistory } from "./result.ts";
 import { ParentWrites } from "./parent-writes.ts";
 
 interface Stream {
@@ -72,6 +72,7 @@ export interface CardEvidence {
   readonly hideInput?: boolean;
   readonly liveInputDigest?: string;
   readonly progress?: Progress;
+  readonly directReport?: DirectReport;
   readonly competing?: (sample: Sample) => boolean;
   readonly overlap?: boolean;
 }
@@ -174,6 +175,8 @@ export class InvocationContinuity {
   private readonly unconfirmed: ReadonlySet<string>;
   private readonly deliveries = new Map<string, Delivery>();
   readonly samples: Samples;
+  // Only a live stream (not the session delivery ledger) owns these extra fields.
+  private directReports = new WeakMap<Route, DirectReport>();
   private readonly closedRoots = new WeakMap<Stream, Set<number>>();
 
   // An earlier instance can still have nested events in flight. Its
@@ -200,6 +203,8 @@ export class InvocationContinuity {
     const unconfirmed = new Set([...this.unconfirmed, ...this.unfinished.keys()]);
     return { outstanding, unconfirmed, samples: this.samples.history, gap: this.gap };
   }
+
+  clearDirectReports(): void { this.directReports = new WeakMap(); }
 
   beginRun(): void {
     this.run = { nested: new Set() };
@@ -398,7 +403,8 @@ export class InvocationContinuity {
     this.launch(parentId, id, name, args);
   }
 
-  execution(parentId: string | undefined, id: string, name: string, partial: boolean, error: boolean, sample?: Sample, duration?: number): boolean {
+  execution(parentId: string | undefined, id: string, name: string, partial: boolean, error: boolean,
+    sample?: Sample, duration?: number, structuredContent?: Json): boolean {
     this.noteDelivery(id, name, parentId, partial ? "update" : "end");
     const key = routeKey(id, name, parentId);
     const group = this.senders.get(key);
@@ -415,6 +421,12 @@ export class InvocationContinuity {
     }
 
     sender.delivery.progress = { event, partial, error, sample, duration, proof: undefined };
+    if (!partial && parentId === undefined && sample?.digest && !sample.opaque && structuredContent !== undefined) {
+      const route = sender.stream?.routes.get(id);
+      if (route?.sender === sender.delivery && !sender.disputed && !sender.delivery.contested) {
+        this.directReports.set(route, { sample, structuredContent });
+      }
+    }
     if (!partial) {
       this.senders.delete(key);
       if (sender.child) sender.child = { ...sender.child, ...observedMember(sender) };
@@ -542,7 +554,14 @@ export class InvocationContinuity {
     const blocked = disputed || !!sender?.contested;
     const delivery = { disputed: blocked, overlap, competing,
       ...(!blocked && !overlap && sender?.progress ? { progress: sender.progress } : {}) };
-    if (invocation?.kind === "direct") return { check, ...delivery };
+    if (invocation?.kind === "direct") {
+      const source = invocation.source;
+      const pin = source.resultEntryId;
+      const livePlacement = origin.stream?.entryId === source.entryId
+        && (pin === undefined || (this.branch.position(pin) ?? -1) > (origin.prefix?.limit ?? Infinity));
+      const report = livePlacement && route && live && route.sender === live ? this.directReports.get(route) : undefined;
+      return { check, ...delivery, ...(report && report.sample === delivery.progress?.sample ? { directReport: report } : {}) };
+    }
 
     const { held, restrictions, unchecked } = this.writes.assessment(this.branch, origin,
       bound?.kind === "child" ? bound.parent : undefined, source => origin.prefix?.limit === undefined || this.inWindow(origin, source), origin.stream?.handle);
