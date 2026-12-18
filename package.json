@@ -1,6 +1,6 @@
 {
   "name": "pi-tool-views",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Tool-call and result presentation for Pi.",
   "license": "MIT",
   "repository": {

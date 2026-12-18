@@ -27,7 +27,7 @@ import { settingsChoices } from "../settings/model.ts";
 
 export type PresentationEngine = Pick<RowServices, "compile" | "compare" | "renderDiff">;
 interface Placement {
-  readonly origin: CardOrigin;
+  origin: CardOrigin;
   input: Json | undefined;
   state: CardState;
 }
@@ -221,7 +221,7 @@ export class ToolViewsRuntime {
     }));
     this.stops.push(this.pi.on("message_end", (event, ctx) => {
       if (event.message.role === "assistant") {
-        const ids = new Set(this.source.observe(event.message).map(call => call.id));
+        const ids = new Set(this.source.observe(event.message, "end").map(call => call.id));
         this.reconcile(this.affected(ids));
       } else if (event.message.role === "toolResult") this.announce(ctx, event.message, true);
     }));
@@ -439,8 +439,9 @@ export class ToolViewsRuntime {
 
   private advance(record: RowRecord, pi: Placement, observation: CardObservation, current?: CallbackInput): boolean {
     const { row } = record;
-    const input = observation.kind === "capture" ? observation.supply.input : pi.state.supply?.input;
-    const evidence = this.source.evidence(pi.origin, pi.input, pi.state.binding, input);
+    const callback = observation.kind === "capture" ? observation.supply : undefined;
+    const input = (callback ?? pi.state.supply)?.input;
+    const evidence = this.source.evidence(pi.origin, pi.input, pi.state.binding, input, callback ?? pi.state.replay?.candidate);
     const check = evidence.check;
     const direct = check.kind === "present" && check.invocation.kind === "direct" ? check.invocation.source : undefined;
     const prepared = direct && this.preparations.capture(direct, this.source.branch.readResult, current, evidence.directReport);
@@ -452,6 +453,7 @@ export class ToolViewsRuntime {
       return true;
     }
     pi.state = state;
+    if (state.binding && check.kind === "present" && check.replay) pi.origin = check.replay;
     if (state.binding?.kind === "direct") pi.input = undefined;
 
     if (this.canSkipUnrelated(pi)) this.unsettledRows.delete(record.ref);
