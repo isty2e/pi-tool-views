@@ -18,7 +18,34 @@ interface Stream {
 interface Occurrence {
   readonly anchor: Prefix | undefined;
   readonly stream: Stream;
+  generation: "unobserved" | "open" | "closed";
   calls: readonly { readonly ordinal: number; readonly id: string; readonly name: string; readonly args: unknown }[];
+}
+
+interface ReplayCallback {
+  readonly input: Json | undefined;
+  readonly isPartial: boolean;
+  readonly executionStarted: boolean;
+  readonly durationMs: number | undefined;
+}
+
+type ReplayTiming = "timed" | "untimed";
+
+export interface ReplayCandidate {
+  readonly childKey: string;
+  readonly pin: string;
+  readonly timing: ReplayTiming;
+}
+
+type ReplayEvidence = ReplayCallback | ReplayCandidate;
+type ReplayPhase = "blocked" | "ready" | { readonly timing: ReplayTiming };
+
+function replayTiming(input: Json | undefined, replay?: ReplayEvidence): ReplayTiming | undefined {
+  if (!replay || input === undefined) return;
+  if ("childKey" in replay) return replay.timing;
+  if (replay.isPartial !== false || replay.executionStarted !== false || !isDeepStrictEqual(input, replay.input)) return;
+  const { durationMs } = replay;
+  return durationMs !== undefined && Number.isFinite(durationMs) && durationMs >= 0 ? "timed" : "untimed";
 }
 
 interface Route {
@@ -58,10 +85,11 @@ export type Invocation =
   | { readonly kind: "child"; readonly source: ChildSource; readonly parent: CallSource; readonly omitted?: true };
 
 export type SourceCheck =
-  | { readonly kind: "unavailable"; readonly restricted?: true }
+  | { readonly kind: "unavailable"; readonly restricted?: true; readonly timing?: ReplayTiming | undefined }
   | { readonly kind: "gone"; readonly reason: "departure" | "removal" }
   | { readonly kind: "ambiguous"; readonly reason: "waiting" | "unlinked" | "conflict" }
-  | { readonly kind: "present"; readonly invocation: Invocation };
+  | { readonly kind: "ambiguous"; readonly reason: "confirming"; readonly candidate: ReplayCandidate }
+  | { readonly kind: "present"; readonly invocation: Invocation; readonly replay?: CardOrigin };
 
 export interface CardEvidence {
   readonly check: SourceCheck;
@@ -218,18 +246,21 @@ export class InvocationContinuity {
     this.active.clear();
   }
 
-  start(message: AssistantMessage): void {
+  private newOccurrence(generation: "open" | "unobserved"): Occurrence {
     this.active.clear();
     const stream: Stream = { handle: Symbol(), routes: new Map(), entryId: undefined };
-    this.occurrence = { anchor: this.branch.boundary(), stream, calls: [] };
+    return { anchor: this.branch.boundary(), stream, calls: [], generation };
+  }
+
+  start(message: AssistantMessage): void {
+    this.occurrence = this.newOccurrence("open");
     this.observe(message);
   }
 
-  observe(message: AssistantMessage): readonly RowIdentity[] {
-    if (!this.occurrence) {
-      this.start(message);
-      return this.occurrence!.calls;
-    }
+  observe(message: AssistantMessage, event: "update" | "end" = "update"): readonly RowIdentity[] {
+    this.occurrence ??= this.newOccurrence("unobserved");
+    if (event === "end" && this.occurrence.generation === "open") this.occurrence.generation = "closed";
+
     const { stream } = this.occurrence;
     this.occurrence.calls = callsOf(message);
     for (const { ordinal, args, id, name } of this.occurrence.calls) {
@@ -537,12 +568,48 @@ export class InvocationContinuity {
     return { id, name, reference: this.branch.reference(args), prefix, stream, awaitingParent, restored, duplicate };
   }
 
-  evidence(origin: CardOrigin, input: Json | undefined, bound?: Invocation, displayed = input): CardEvidence {
+  // Pi awaits the assistant end before executing tools, and the nested start
+  // listeners before running each child. A duration comes from a final result.
+  // These boundaries can exclude the current reply, never identify the old one.
+  private replayPhase(origin: CardOrigin, input: Json | undefined, replay?: ReplayEvidence): ReplayPhase {
+    const { stream, id } = origin;
+    const occurrence = this.occurrence;
+    if (!replay || !stream || stream !== occurrence?.stream || occurrence.generation === "unobserved"
+        || !this.branch.contains(occurrence.anchor) || !this.branch.contains(origin.prefix)) return "blocked";
+    if (stream.routes.has(id) || this.active.has(id) || origin.restored || this.unfinished.has(id)
+        || this.unconfirmed.has(id) || (this.gap && this.priorRoutes.has(id))) return "blocked";
+
+    if ("childKey" in replay && occurrence.generation !== "closed") return "blocked";
+    const timing = replayTiming(input, replay);
+    if (!timing) return "blocked";
+
+    for (const sender of this.senders.values()) if (sender.id === id) return "blocked";
+    // A chain of message_end handlers can replace even a text-only reply.
+    // Only the committed assistant tells us which direct slots survived.
+    for (const call of this.branch.namedCalls(id)) {
+      if ((this.branch.position(call.entryId) ?? Infinity) > occurrence.anchor.limit) return "blocked";
+    }
+    const canStart = stream.entryId !== undefined || this.active.size > 0;
+    if (occurrence.generation === "open") return canStart ? "blocked" : "ready";
+
+    const reply = this.branch.replyAfter(occurrence.anchor.limit);
+    if (reply === "pending") return { timing };
+    return timing === "timed" || (reply === "without-tools" && !canStart) ? "ready" : "blocked";
+  }
+
+  private matchesRecording(child: ChildSource, input: Json | undefined): boolean {
+    if (!child.settled || input === undefined) return false;
+    if (child.arguments !== undefined) return isDeepStrictEqual(input, child.arguments);
+    const live = this.delivery(child.key, this.branch.source(child.parentKey));
+    return child.omittedBytes !== undefined && !live?.contested && live?.liveInputDigest === jsonDigest(input);
+  }
+
+  evidence(origin: CardOrigin, input: Json | undefined, bound?: Invocation, displayed = input, replay?: ReplayEvidence): CardEvidence {
     const route = origin.stream?.routes.get(origin.id);
     const disputed = origin.duplicate || !!route?.collided || (route?.slots.size ?? 0) > 1
       || !!origin.restored?.nested.has(origin.id);
-    let check: SourceCheck = !this.branch.available ? { kind: "unavailable" }
-      : bound ? this.revalidate(origin, bound) : this.discover(origin, input);
+    let check: SourceCheck = !this.branch.available ? { kind: "unavailable", timing: replayTiming(input, replay) }
+      : bound ? this.revalidate(origin, bound) : this.discover(origin, input, replay);
     const invocation = check.kind === "present" ? check.invocation : bound;
     const root = invocation?.kind === "child" ? invocation.parent : invocation?.source;
     const live = invocation && this.delivery(invocation.source.key, root);
@@ -628,7 +695,15 @@ export class InvocationContinuity {
       || this.delivery(child.key, this.branch.source(child.parentKey))?.reference === origin.reference);
   }
 
-  private discover(origin: CardOrigin, input: Json | undefined): SourceCheck {
+  private pendingParent(stream: Stream): boolean {
+    for (const route of stream.routes.values()) for (const ordinal of route.slots) {
+      const parent = this.slot(stream, ordinal);
+      if (!parent || (parent.eligible && parent.resultEntryId === undefined)) return true;
+    }
+    return false;
+  }
+
+  private discover(origin: CardOrigin, input: Json | undefined, replay?: ReplayEvidence): SourceCheck {
     const conflict = { kind: "ambiguous", reason: "conflict" } as const;
     const waiting = { kind: "ambiguous", reason: "waiting" } as const;
     const direct = this.branch.namedCalls(origin.id).filter(call => call.call.name === origin.name && this.inWindow(origin, call));
@@ -638,7 +713,9 @@ export class InvocationContinuity {
     if (matches.length === 1) return { kind: "present", invocation: { kind: "direct", source: matches[0]! } };
 
     const stream = origin.stream;
-    if (stream && stream.entryId === undefined) return waiting;
+    const uncommitted = stream && stream.entryId === undefined;
+    const phase = origin.awaitingParent ? this.replayPhase(origin, input, replay) : "blocked";
+    if (uncommitted && phase === "blocked") return waiting;
     const active = this.active.get(origin.id);
     if (stream && this.occurrence?.stream === stream && active?.some(a =>
       a.stream === stream && a.name === origin.name && a.disputed)) return conflict;
@@ -648,20 +725,25 @@ export class InvocationContinuity {
     if (direct.some(call => call.entryId === stream?.entryId || couldBeCopy(call.call.arguments, input))) return conflict;
 
     const linked = children.filter(child => this.aliasesChild(origin, [child]));
-    if (origin.awaitingParent && !current.length && stream) {
-      // Closing a parent does not disprove a delayed start. Only a positive
-      // link can distinguish a historical card from one awaiting that start.
-      if (linked.length !== 1) return waiting;
-      for (const route of stream.routes.values()) for (const ordinal of route.slots) {
-        const parent = this.slot(stream, ordinal);
-        if (!parent || (parent.eligible && parent.resultEntryId === undefined)) return waiting;
-      }
-    }
+    // A closed parent alone cannot disprove a delayed start.
+    const pending = origin.awaitingParent && !current.length && stream && (uncommitted || linked.length !== 1 || this.pendingParent(stream));
+    if (pending && phase === "blocked") return waiting;
+
     const possible = children.filter(child => couldBeCopy(child.arguments, input));
     const source = linked.length === 1 ? linked[0] : current.length === 1 ? current[0]
       : children.length === 1 ? children[0] : possible.length === 1 ? possible[0] : undefined;
     if (!source || linked.length > 1 || (!linked.length && possible.some(other => other !== source))) return conflict;
-    return { kind: "present", invocation: { kind: "child", source, parent: this.branch.source(source.parentKey)! } };
+    const parent = this.branch.source(source.parentKey)!;
+    const invocation = { kind: "child", source, parent } as const;
+    if (!pending) return { kind: "present", invocation };
+
+    const pin = parent.resultEntryId;
+    if (pin === undefined || !this.matchesRecording(source, input)) return waiting;
+    if (replay && "childKey" in replay && (replay.childKey !== source.key || replay.pin !== pin)) return conflict;
+    if (typeof phase === "object") {
+      return { kind: "ambiguous", reason: "confirming", candidate: { childKey: source.key, pin, timing: phase.timing } };
+    }
+    return { kind: "present", invocation, replay: { ...origin, stream: undefined, awaitingParent: false } };
   }
 
   private revalidate(origin: CardOrigin, bound: Invocation): SourceCheck {

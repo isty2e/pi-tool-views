@@ -1152,11 +1152,11 @@ test("a byte-only recording preserves only the matching live patch, including la
     { id: "child", name: child.toolName, status: "ok", argumentsBytes: Buffer.byteLength(JSON.stringify(args)) },
   ] } };
   const renderer = resolver(child.toolName, () => undefined)!;
-  function mount(input = args.input) {
+  function mount(input = args.input, executionStarted = true, durationMs?: number) {
     const copy = { input };
     const context: RenderContext = { ...keybindings, args: copy, state: {}, cwd: root, toolCallId: child.toolCallId,
-      expanded: true, argsComplete: true, executionStarted: true, isPartial: false, isError: false,
-      durationMs: undefined, showImages: true, outputPad: 1, lastComponent: undefined, invalidate() {} };
+      expanded: true, argsComplete: true, executionStarted, isPartial: false, isError: false,
+      durationMs, showImages: true, outputPad: 1, lastComponent: undefined, invalidate() {} };
     const call = renderer.renderCall!(copy, theme, context);
     return () => call.render(100).map(stripTerminalSequences).join(" ");
   }
@@ -1175,6 +1175,17 @@ test("a byte-only recording preserves only the matching live patch, including la
   const entry = manager.getEntry(manager.appendMessage(saved));
   emit("message_end", { message: saved });
   emit("turn_end", {});
+
+  emit("message_start", { message: { ...msg, content: [] } });
+  assert.match(mount(args.input, false)(), /Requested changes/);
+  assert.doesNotMatch(mount(args.input.replace("new", "bad"), false)(), /Requested changes/);
+  assert.doesNotMatch(mount()(), /Requested changes/);
+  const next = assistant({ type: "toolCall", id: "next", name: "codemode", arguments: {} });
+  emit("message_end", { message: next });
+  manager.appendMessage(next);
+  emit("tool_execution_start", { toolCallId: "next", toolName: "codemode", args: {} });
+  assert.match(mount(args.input, false, 7)(), /Requested changes/);
+  assert.doesNotMatch(mount(args.input.replace("new", "bad"), false, 7)(), /Requested changes/);
   emit("agent_end", {});
 
   assert.match(mount()(), /Requested changes/);

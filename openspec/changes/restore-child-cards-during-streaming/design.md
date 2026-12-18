@@ -1,0 +1,34 @@
+# Design
+
+## Context
+
+Pi may mount an earlier child with a copy of its arguments while writing the next reply, while an extension handles the end of that reply, or while another tool runs. The call renderer can receive the final state without a result renderer. The assistant entry can still be missing from the branch then, even for a reply consisting only of text.
+
+## Goals / Non-Goals
+
+Restore [stable ownership, nested evidence and delivery isolation](../../specs/tool-cards/spec.md) for those mounts. Preserve the [attribution rules](../isolate-card-attribution/design.md) for live calls, competing origins, writes and revisions. Do not parse IDs, infer tool execution, or require a particular layout extension.
+
+## What must agree
+
+Opening a saved request and then starting an independent reply must give the same request as opening it during that reply, given the same evidence. Receiving the final callback directly or after an initial partial render must give the same answer. Compare refusals too: two indistinguishable records are still ambiguous. A second record with another name or a demonstrably different input is not an alternative just because it has the same ID.
+
+These operations do not commute with a competing start, a rewrite or a change of branch. A live card can receive a delayed result with the same arguments and duration as a saved one. A parent write can still remove a child. The order of those events matters.
+
+A final callback between `message_end` and the next branch read can look identical whether a later extension adds a competing direct call or not. The message seen by an intermediate handler can itself be a copy, so rereading that object cannot settle the question. Compare replay with idle **after** the final assistant entry is indexed. Until then the card can show its independently usable fields, not a historical success.
+
+## Decisions
+
+1. **One search, two questions.** Invocation continuity resolves the direct slots and children within the original placement window as at idle. It also asks whether the observed reply could have supplied this callback. Time can exclude a pending parent, never select a record. A replay needs a unique, settled child with matching input. A byte count alone is insufficient; the same recording can also be confirmed by a retained live input digest.
+2. **Use evidence at delivery.** Track an observed assistant start and end separately from branch commitment. Before the end, Pi has not begun executing this reply. After the end, distinguish two cases. If the committed reply contains no tool calls, it cannot have launched a child. Opening an older request before or after this reply must agree even if its duration was never saved. If the reply contains tools, require a valid final duration: Pi awaits the nested start listeners before running a child. Zero is valid. Duration can exclude a pending execution, not identify an old one.
+   Until the final entry is indexed, remember whether the callback had this evidence. Two identical text messages can still diverge when a handler adds a tool. Never use the provisional message or the absence of a start notification as proof that there were no calls. Never take this path on a partial callback, one reporting execution, a missed start or a competing route. The check covers the entire branch suffix since this reply began. A host can append several messages between reads: later text does not erase an earlier tool call. Compare the most recent tool-bearing assistant’s branch position with the start boundary, just as for competing direct calls. A new reply gets a new boundary.
+3. **Test the candidate before narrowing the window.** A possible replay cannot discard the stream handle used by pending writes. Check conflicts, holds and revocations against the original placement. Only once card attribution accepts the historical binding may the placement forget the unrelated stream. A refresh, lost rival or expired hold cannot itself supply replay evidence. Revalidate the accepted record on corrections and retire it on departure.
+4. **Keep receipt authority separate.** Recording the request, status and elapsed time grants no result body. The placement still needs its own uncontested delivery. Neither a sibling nor the parent result supplies it. After a reload with a continuous handoff, an ID in the saved branch still calls for caution about old results, not a blanket refusal of recorded requests. Check outstanding senders and unconfirmed starts separately. With a gap in the handoff, a previous route can still be a rival. Reload never transfers a body or permission. Reusing a result component is not a new delivery. Calling the result renderer again with equal content is a delivery: timing can appear or disappear independently. Recheck its own evidence before coalescing equivalent text.
+5. **Defer only the unresolved choice.** Once the assistant end is observed, the branch must confirm the final reply, including text-only and replaced replies. A timely delivery can nominate a particular saved child and parent result while waiting. Recheck that same candidate, placement window, routes, input, and write restrictions after append; a refresh without a nomination cannot start a replay. A hold or conflict cannot grant permission. A valid receipt on this placement must pass delivery checks again before accompanying the confirmed request. Do not keep the assistant message, copy a result or guess when the event loop will resume.
+6. **Separate the display from the retry.** While the owner is unresolved or the branch is unavailable, a final call-only callback rules out preparation without proving an outcome. Show the input with unknown status and no timer, even on the first open. Keep independently supplied results and normal partial updates.
+   A failed read cannot nominate a child or promote a request. Redrawing the same final callback must leave an existing nomination intact: after recovery, toggling the layout and doing nothing must agree. Retain it only for the same input and timing evidence. A partial update, an execution start, a hold or a dispute interrupts that equivalence. Recovery still checks the original child, pin and receipt.
+
+## Risks / Trade-offs
+
+An extension can open a live card before its start notification reaches Tool Views. Without evidence that rules out the pending invocation, keep the ordinary view. In particular a callback without duration after the assistant end cannot use time to rule out an unobserved execution. A reference or an observed parent edge can still identify a request through normal discovery.
+
+Check the end-before-append interval with a paused listener, both registration orders, a later replacement, pending parent writes, and repeated IDs with identical and distinct inputs. Exercise both Pi SDKs and compare the actual expanded card with an idle mount.

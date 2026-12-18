@@ -227,6 +227,7 @@ export class SourceIndex {
   private readonly results = new Map<string, RawResult>();
   private messages = new WeakMap<ToolResultMessage, Keys>();
   private window: string | undefined;
+  private lastToolPosition = 0;
   private readonly duplicateResults = new Set<string>();
   private prefix: Prefix | undefined;
   private verified: Prefix | undefined;
@@ -339,9 +340,18 @@ export class SourceIndex {
 
   position(id: string): number | undefined { return this.positions.get(id); }
 
+  contains(prefix: Prefix | undefined): prefix is Prefix & { limit: number } {
+    return !!this.reader && !!prefix && prefix.session === this.session && prefix.limit !== undefined
+      && (prefix.tip === null || this.positions.get(prefix.tip) === prefix.limit);
+  }
+
+  replyAfter(limit: number): "pending" | "with-tools" | "without-tools" {
+    if (this.window === undefined || (this.positions.get(this.window) ?? -1) <= limit) return "pending";
+    return this.lastToolPosition > limit ? "with-tools" : "without-tools";
+  }
+
   continuation(anchor: Prefix, slots: readonly (Pick<RowIdentity, "id" | "name"> & { ordinal: number })[], assistantId?: string): string | undefined {
-    if (!this.reader || anchor.session !== this.session || !slots.length || anchor.limit === undefined
-        || (anchor.tip !== null && this.positions.get(anchor.tip) !== anchor.limit)) return undefined;
+    if (!this.contains(anchor) || !slots.length) return undefined;
     let current = this.leaf;
     let match: string | undefined;
     while (current !== anchor.tip) {
@@ -409,8 +419,7 @@ export class SourceIndex {
   }
 
   appended(message: ToolResultMessage, boundary: Prefix): RawResult | undefined {
-    if (!this.reader || boundary.session !== this.session || boundary.limit === undefined
-        || (boundary.tip !== null && this.positions.get(boundary.tip) !== boundary.limit)) return undefined;
+    if (!this.contains(boundary)) return undefined;
     const ids = this.messages.get(message);
     if (typeof ids !== "string") return undefined;
     const raw = this.results.get(ids);
@@ -439,6 +448,7 @@ export class SourceIndex {
     this.results.clear();
     this.messages = new WeakMap();
     this.window = undefined;
+    this.lastToolPosition = 0;
     this.duplicateResults.clear();
     this.calls = new Map();
     this.callsById.clear();
@@ -642,6 +652,7 @@ export class SourceIndex {
             this.references.set(args, addKey(this.references.get(args), source.key));
           }
         }
+        if (this.currentCalls.length) this.lastToolPosition = positions.get(entry.id)!;
       } else if (toolResult(entry)) {
         this.recordResult(entry, this.window, positions.get(entry.id)!);
         const message = entry.message;

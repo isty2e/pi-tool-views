@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { toJson } from "../json.ts";
 import type { EffectiveDeclaration, Json, SuppliedToolResult } from "../presentation.ts";
 import type { ActivityOutcome } from "../projection/code-cell.ts";
-import type { CardEvidence, Invocation, Progress } from "./invocation-continuity.ts";
+import type { CardEvidence, Invocation, Progress, ReplayCandidate } from "./invocation-continuity.ts";
 import { compatibleSample, jsonDigest, type DirectReport, type Sample } from "./result.ts";
 
 export interface Supply {
@@ -42,6 +42,7 @@ interface Receipt { readonly sample: Sample; readonly supply: Supply }
 export interface CardState {
   readonly receipt: Sample | undefined;
   readonly pending: Receipt | undefined;
+  readonly replay?: { readonly candidate: ReplayCandidate; readonly receipt: Sample | undefined } | undefined;
   readonly event: symbol | undefined;
   readonly granted: symbol | undefined;
   readonly discarded: readonly Sample[];
@@ -141,7 +142,9 @@ function accept(state: CardState, receipt: Receipt, evidence: CardEvidence): Car
   const fresh = exact && provesRequest(state, progress);
   if (state.discarded.some(prior => (state.revision !== undefined && prior.identity === sample.identity)
       || (!fresh && compatibleSample(sample, prior)))) return state;
-  if (repeatsDelivery(state, supply.input, sample)) return state;
+  // Compatible text can be redelivered with new evidence before the reply is indexed.
+  const confirming = evidence.check.kind === "ambiguous" && evidence.check.reason === "confirming";
+  if (!confirming && repeatsDelivery(state, supply.input, sample)) return state;
   const competing = !exact && evidence.competing?.(sample);
   if ((progress ? !match(sample, progress) : event !== undefined) || competing
       || (state.revision !== undefined && !fresh)) {
@@ -230,7 +233,10 @@ export function advanceCard(
   // entry leaving the observed branch ends the placement even then.
   if (check.kind === "gone" && check.reason === "departure") return retire(previous);
 
-  let state = previous;
+  // Layout may repeat the final callback between a failed read and its retry.
+  const retry = check.kind === "unavailable" && !disputed && !evidence.held?.size
+    && (observation.kind === "refresh" || check.timing === previous.replay?.candidate.timing);
+  let state = previous.replay && !retry ? { ...previous, replay: undefined } : previous;
   if (evidence.held?.size) {
     let discarded = remember(state.discarded, state.pending?.sample);
     if (observation.kind === "capture") discarded = remember(discarded, observation.sample);
@@ -267,7 +273,13 @@ export function advanceCard(
           ? { ...state, supply: requestOnly(state.supply), receipt: undefined } : revoke(state);
       }
     } else if (state.supply?.result || state.pending) {
-      state = discard(state, false);
+      // A receipt on this placement must pass the confirmed owner’s delivery
+      // checks too. An earlier, unrelated callback cannot travel with it.
+      if (check.replay && previous.replay?.receipt && previous.replay.receipt === state.receipt
+          && state.supply?.result && !state.pending && observation.kind === "refresh") {
+        observation = { kind: "capture", supply: state.supply, sample: state.receipt };
+        state = { ...state, supply: undefined, receipt: undefined };
+      } else state = discard(state, false);
     }
     if (next.kind === "child" && next.omitted && state.revision !== undefined) {
       // Incompleteness preserves an existing permission; it cannot grant one.
@@ -286,6 +298,11 @@ export function advanceCard(
     if (state.supply || state.pending) state = revoke(state);
   } else {
     state = capture(state, observation, evidence);
+    if (check.kind === "ambiguous" && check.reason === "confirming" && !state.tied) {
+      const received = observation.kind === "capture" && observation.sample === state.receipt;
+      const retained = previous.replay?.receipt === state.receipt && isDeepStrictEqual(previous.replay?.candidate, check.candidate);
+      state = { ...state, replay: { candidate: check.candidate, receipt: received || retained ? state.receipt : undefined } };
+    }
     if (!state.binding && state.revision !== undefined && !evidence.hideInput && evidence.revoked
         && observation.kind === "capture" && observation.supply.input !== undefined) {
       state = { ...state, supply: { ...requestOnly(observation.supply), executionStarted: false } };
@@ -296,9 +313,12 @@ export function advanceCard(
   const selected = frame(state, stored, progress, evidence.liveInputDigest, evidence.directReport, prepared);
   // An unbound card cannot claim a terminal event's outcome. It must
   // also stop its timer when that event displaces the last receipt.
+  const awaiting = check.kind === "unavailable"
+    || (check.kind === "ambiguous" && (check.reason === "waiting" || check.reason === "confirming"));
+  const finalCall = awaiting && selected.kind === "ordinary" && !selected.isPartial;
   const unknown = progress
     ? selected.kind === "ordinary" && !progress.partial
-    : disputed || evidence.overlap || state.tied || state.revision !== undefined;
+    : finalCall || disputed || evidence.overlap || state.tied || state.revision !== undefined;
   if (unknown && !saved && selected.kind !== "hidden" && !selected.result
       && (selected.kind === "ordinary" || selected.isPartial)) {
     return { ...state, frame: { ...selected,
