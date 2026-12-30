@@ -1,5 +1,9 @@
 # Design
 
+> Historical design. For the current rules on omitted arguments, clipped traces,
+> and reports of file changes, see [partial cards](../../specs/tool-cards/spec.md#requirement-independent-facts-in-partial-tool-cards)
+> and [reported changes](../../specs/tool-cards/spec.md#requirement-reported-file-changes).
+
 ## Context
 
 A resumed `exec_command` can have a recorded invocation, no command text and a known exit code. The card can say that the run failed and show the code. Hiding a known command in the preview can produce the same pixels, but the command is still available for inspection. Neither case says anything about whether the process produced output.
@@ -87,7 +91,7 @@ The saved result still replaces every provisional field. Never override a suppli
 - **Invocation diagnostics.** A tool can reject an option before it starts or contacts a process. Resolve the requested session number independently of the action. Keep diagnostics without a session ID and those matching the target, even when the action is unknown. Never attach a foreign or disputed session’s fields to the card. An unscoped diagnostic from the other channel still belongs to the call. Use the same scope for producer failure reports and their text. The host error flag belongs to the invocation independently. Inspection retains both originals.
 - **Process reports.** A recorded launch without command text is still a launch. A rejected launch or unknown session action cannot establish process state or a receipt. Cross-check the session IDs on both channels before using process facts. The output value, successful delivery receipt and visible body are separate: an error can supply text without proving delivery, and an empty string can certify delivery without painting a line. Only a successful call can imply continuation from output or chunk metadata. Explicit running, exit code and signal reports stand on their own.
 - **Capture.** Saving the full output is separate from running the command. Keep distinct storage errors from either channel under one meaning, whether or not the producer already printed them. Show each reason once without marking a successful command as failed.
-- **Body selection.** The projection separates invocation controls, echoed input, process reports and capture metadata from producer diagnostics. Preserve other locally attributable fields as labeled data, without inferring severity. Show equal structured values of one field once across channels, preserving distinct values and repetitions within each array. When neither content nor output supplies a body, keep non-record details alongside any independent diagnostics. The renderer may use only an explicitly supplied fallback, never reopen raw details because a projected body happens to be blank.
+- **Body selection.** Keep tool output and relevant diagnostics on the card. An error can explain a failed call even without output. Repeated delivery of the same diagnostic need not add a second copy. Leave unrelated details in [inspection](../../specs/tool-cards/spec.md#requirement-read-only-inspection), including when no body can be shown.
 - **Intent and effect.** Only an absent report permits fallback to request intent. A reported application rules out a preview-only label. Intent alone never proves a write.
 - **Change outcome.** Keep call reports separate from file reports. `partialFailure: true` qualifies the extent of the change. With a failed status it means failure with possible partial effects. Without failure it prevents a clean success. Opposing completion and failure reports remain visible as a conflict with failure evidence, never a green success. A file failure alone stays scoped. Host errors remain errors.
 

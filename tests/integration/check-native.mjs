@@ -10,11 +10,15 @@ const fixture = read("case.json");
 const events = readFileSync(join(root, "events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
 const plain = text => text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
 const paints = replay => events.filter(event => event.event === "paint" && event.replay === replay);
-const latest = (rows, id, phase) => {
+const paintText = row => plain(row.lines.join("\n"));
+const lastPaints = (rows, id, phase) => {
   const views = new Map();
-  for (const row of rows.filter(row => row.id === id && row.phase === phase)) views.set(row.serial, plain(row.lines.join("\n")));
-  return [...views.values()];
+  for (const row of rows) if (row.id === id && row.phase === phase) views.set(row.serial, row);
+  return views;
 };
+const latest = (rows, id, phase) => [...lastPaints(rows, id, phase).values()].map(paintText);
+const body = text => text.replace(/^─+$/gm, "").replace(/\s+/g, "");
+const textOf = message => message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
 
 for (const phase of ["live", "replay"]) {
   const driver = read(`${phase}-driver.json`);
@@ -26,45 +30,74 @@ assert.equal(events.filter(event => event.replay && ["provider", "execute", "exe
 
 if (fixture.scenario === "normal") {
   assert.equal(read("live-driver.json").preapprovalSiblingPreview, true);
-  assert.equal(events.filter(event => !event.replay && event.event === "execution-end" && event.id === "edit-success" && !event.error).length, 2);
-  assert.equal(events.filter(event => !event.replay && event.event === "execution-end" && event.id === "edit-failure" && event.error).length, 2);
   assert.match(readFileSync(join(root, "workspace/source.ts"), "utf8"), /^const value = 3;/);
   assert.ok(!readFileSync(join(root, "workspace/source.ts"), "utf8").includes("UNAPPLIED_REQUEST"));
-  for (const replay of [false, true]) {
-    const rows = paints(replay);
-    for (const id of ["edit-success", "edit-failure", "patch", "echo", "code", "read"]) assert.equal(latest(rows, id, "call").length, 2);
-    for (const value of latest(rows, "edit-success", "call")) {
-      assert.equal(value.split("Reported changes").length - 1, 1);
-      assert.ok(!value.includes("Requested changes"));
-    }
-    const suppliedSuccess = readFileSync(join(root, "sessions/native.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
-      .filter(entry => entry.message?.role === "toolResult" && entry.message.toolCallId === "edit-success")
-      .flatMap(entry => entry.message.content.filter(part => part.type === "text").map(part => part.text));
-    for (const value of latest(rows, "edit-success", "result")) {
-      assert.ok(suppliedSuccess.some(text => value.replace(/\s/g, "").includes(text.replace(/\s/g, ""))));
-    }
-    for (const value of latest(rows, "edit-failure", "call")) {
-      assert.ok(value.includes("Requested changes") && value.includes("UNAPPLIED_REQUEST SAFE_MARKER"));
-    }
-    for (const value of latest(rows, "patch", "call")) {
-      const diff = value.slice(value.indexOf("Reported changes"));
-      assert.ok(diff.includes("456_REPORTED"));
-      assert.ok(!diff.includes("123_SAFE_MARKER"));
-      assert.equal(value.split("Reported changes").length - 1, 1);
-    }
-    for (const value of latest(rows, "echo", "call")) assert.ok(value.includes("SAFE_MARKER") && !value.includes("RAW_MARKER"));
-    for (const value of latest(rows, "echo", "result")) assert.ok(value.includes("FINAL_RESULT") && !value.includes("EARLY_RESULT"));
-    for (const value of latest(rows, "code", "call")) assert.ok(!value.includes("first();") && value.includes("[Show source]"));
-    for (const value of latest(rows, "code", "result")) {
-      assert.ok(value.includes("output 0") && !value.includes("output 20"));
-      assert.equal(value.split("\n").filter(line => !/^─+$/.test(line)).length, 7);
-      assert.equal(value.split("\n").filter(line => /^─+$/.test(line)).length, 1);
-    }
-    for (const value of latest(rows, "read", "result")) assert.match(value, /1 const value = \d;/);
-    if (fixture.theme) {
-      const readViews = new Map();
-      for (const row of rows.filter(row => row.id === "read" && row.phase === "result")) readViews.set(row.serial, row);
-      for (const row of readViews.values()) assert.ok(row.lines.some(line => line.includes(`${row.keyword}const`)));
+  const saved = readFileSync(join(root, "sessions/native.jsonl"), "utf8").trim().split("\n")
+    .map(line => JSON.parse(line).message).filter(message => message?.role === "toolResult");
+  const checks = {
+    "edit-success"(call, result) {
+      assert.match(call, /^✓\s+edit\b.*[ /]source\.ts\b/m);
+      assert.doesNotMatch(call, /RAW_MARKER/);
+      assert.match(call, /\+\s+const value = \d; \/\/ SAFE_MARKER/);
+      assert.equal(body(result), "");
+    },
+    "edit-failure"(call) {
+      assert.match(call, /^×\s+edit\b.*[ /]source\.ts\b/m);
+      assert.match(call, /-\s+missing text/);
+      assert.match(call, /\+\s+UNAPPLIED_REQUEST SAFE_MARKER/);
+      assert.doesNotMatch(call, /RAW_MARKER/);
+    },
+    patch(call, result) {
+      assert.match(call, /reported\.ts/);
+      assert.match(call, /\+\s+456_REPORTED/);
+      assert.equal((call + result).split("456_REPORTED").length - 1, 1);
+      assert.doesNotMatch(call + result, /123_SAFE_MARKER|RAW_MARKER/);
+      assert.match(result, /synthetic reported patch/);
+    },
+    echo(call, result) {
+      assert.match(call, /SAFE_MARKER/);
+      assert.doesNotMatch(call, /RAW_MARKER/);
+      assert.match(result, /FINAL_RESULT SAFE_MARKER/);
+      assert.doesNotMatch(result, /EARLY_RESULT/);
+    },
+    code(call, result) {
+      assert.match(call, /^✓\s+fixture_code\b/m);
+      assert.doesNotMatch(call, /first\(\);|second\(\);|RAW_MARKER/);
+      assert.match(call, /^\[.+\]\s*$/m);
+      assert.deepEqual(result.match(/output \d+/g), ["output 0", "output 1", "output 2", "output 3", "output 4"]);
+      assert.equal(result.split("\n").filter(line => /^─+$/.test(line)).length, 1);
+    },
+    read(call, result, paint) {
+      assert.match(call, /read-source\.ts/);
+      assert.match(result, /1 const value = \d;/);
+      if (fixture.theme) assert.ok(paint.lines.some(line => line.includes(`${paint.keyword}const`)));
+    },
+  };
+  for (const [id, check] of Object.entries(checks)) {
+    const failure = id === "edit-failure";
+    const ends = events.filter(event => event.event === "execution-end" && !event.replay && event.id === id);
+    assert.deepEqual(ends.map(event => event.error), [failure, failure], `${id} execution`);
+    const stored = saved.filter(message => message.toolCallId === id);
+    assert.deepEqual(stored.map(message => message.isError), [failure, failure], `${id} session`);
+    for (const message of stored) assert.ok(textOf(message).trim(), id);
+    for (const replay of [false, true]) {
+      const rows = paints(replay);
+      const calls = lastPaints(rows, id, "call");
+      const results = lastPaints(rows, id, "result");
+      const label = `${replay ? "replay" : "live"} ${id}`;
+      assert.equal(calls.size, 2, `${label} calls`);
+      assert.deepEqual(new Set(results.keys()), new Set(calls.keys()), `${label} result cards`);
+      for (const [serial, call] of calls) {
+        const result = results.get(serial);
+        check(paintText(call), paintText(result), result);
+      }
+      if (id === "edit-success") {
+        const edits = [...calls.values()].map(row => paintText(row).match(/[+-]\s+const value = \d;/g));
+        assert.deepEqual(edits.sort(), [["- const value = 1;", "+ const value = 2;"], ["- const value = 2;", "+ const value = 3;"]], label);
+      } else if (failure) {
+        const displayed = [...results.values()].map(row => body(paintText(row)));
+        assert.deepEqual(displayed.sort(), stored.map(message => body(textOf(message))).sort(), label);
+      }
     }
   }
   const native = events.filter(event => event.event === "native-call");
@@ -155,11 +188,19 @@ if (fixture.scenario === "normal") {
   assert.equal(readFileSync(join(root, "workspace/source.ts"), "utf8"), "const value = 1;\n");
   const sessions = readFileSync(join(root, "sessions/native.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
   const reason = fixture.scenario === "length" ? "length" : "aborted";
-  assert.ok(sessions.some(entry => entry.message?.role === "assistant" && entry.message.stopReason === reason));
+  assert.ok(sessions.some(({ message }) => message?.role === "assistant" && message.stopReason === reason
+    && message.content.some(part => part.type === "toolCall" && part.id === "unfinished" && part.name === "edit")));
+  for (const { message } of sessions) {
+    if (message?.role === "toolResult" && message.toolCallId === "unfinished") assert.equal(message.isError, true);
+  }
   for (const replay of [false, true]) {
-    const calls = latest(paints(replay), "unfinished", "call");
+    const rows = paints(replay);
+    const calls = latest(rows, "unfinished", "call");
     assert.equal(calls.length, 1);
-    assert.ok(calls.every(text => !text.includes("Requested changes") && !text.includes("Diff:")));
+    assert.match(calls[0], /^[•×!]\s+\S/m);
+    for (const row of rows) if (row.id === "unfinished") {
+      assert.doesNotMatch(paintText(row), /^[ \t]*✓|[+-][ \t]+(?:const value = 1;|TRUNCATED_REQUEST)/m);
+    }
   }
 }
 console.log(JSON.stringify({ host: fixture.host, scenario: fixture.scenario, assertions: "passed" }));

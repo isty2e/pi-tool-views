@@ -223,6 +223,7 @@ export class SourceIndex {
   // An entry keeps its arrival stamp only while it remains on the branch.
   // Stamps are ordered, but not depths: a returned suffix gets new stamps.
   private positions = new Map<string, number>();
+  private indexedFrom: string | undefined;
   private sequence = 0;
   private readonly results = new Map<string, RawResult>();
   private messages = new WeakMap<ToolResultMessage, Keys>();
@@ -236,12 +237,17 @@ export class SourceIndex {
   private readonly childReferences = new WeakMap<ChildSource, object>();
   private readonly callsById = new Map<string, Keys>();
 
-  refresh(reader: SessionReader, recheck: boolean | ReadonlySet<string> = false): BranchUpdate {
+  refresh(reader: SessionReader, recheck: boolean | ReadonlySet<string> = false, navigating = false): BranchUpdate {
     const before = this.sequence;
     this.prefix = undefined;
     const priorSession = this.session;
     const calls = this.calls;
     const children = this.storedChildren;
+    // A tree move ends the live index range even if reading the new branch fails.
+    if (navigating) {
+      this.reader = undefined;
+      this.indexedFrom = undefined;
+    }
     try {
       const session = reader.getSessionId();
       const tip = reader.getLeafId();
@@ -277,7 +283,8 @@ export class SourceIndex {
     }
   }
 
-  private refreshBranch(reader: SessionReader, session: string, leaf: string | null, recheck: boolean | ReadonlySet<string>): BranchUpdate {
+  private refreshBranch(reader: SessionReader, session: string, leaf: string | null,
+    recheck: boolean | ReadonlySet<string>): BranchUpdate {
     const affected = new Set<string>();
     const sameSession = session === this.session;
     const indexed = sameSession && this.reader !== undefined;
@@ -296,6 +303,9 @@ export class SourceIndex {
         visited.add(parent);
         const entry = reader.getEntry(parent);
         if (!entry || entry.id !== parent) break;
+        // An imported checkpoint can bring back an earlier, previously summarized interval.
+        if (entry.type === "compaction" && this.indexedFrom !== undefined
+          && (this.positions.get(entry.firstKeptEntryId) ?? Infinity) < this.positions.get(this.indexedFrom)!) break;
         appended.push(entry);
         parent = entry.parentId;
       }
@@ -309,15 +319,22 @@ export class SourceIndex {
       const positions = new Map<string, number>();
       let shared = sameSession;
       let previous: string | null = null;
+      let from = appended[0]?.id;
       for (const entry of appended) {
         if (entry.parentId !== previous || positions.has(entry.id)) throw new Error("Inconsistent session branch.");
         shared = shared && this.positions.has(entry.id);
         positions.set(entry.id, shared ? this.positions.get(entry.id)! : ++this.sequence);
+        // Match Pi’s buildContextEntries without building another branch and ID map.
+        if (entry.type === "compaction") from = positions.has(entry.firstKeptEntryId) ? entry.firstKeptEntryId : entry.id;
         previous = entry.id;
       }
+      // Compaction alone does not end a live placement or its pending result correction.
+      if (sameSession && this.indexedFrom !== undefined && from !== undefined
+        && (positions.get(this.indexedFrom) ?? Infinity) < positions.get(from)!) from = this.indexedFrom;
       this.clearSources();
       this.session = session;
-      this.indexSources(appended, positions);
+      this.indexSources(appended, positions, undefined, from);
+      this.indexedFrom = from;
       this.positions = positions;
       this.leaf = leaf;
       return "all";
@@ -326,6 +343,7 @@ export class SourceIndex {
     appended.reverse();
     for (const entry of appended) this.positions.set(entry.id, ++this.sequence);
     this.indexSources(appended, this.positions, affected);
+    this.indexedFrom ??= appended[0]?.id;
     this.leaf = leaf;
     return affected;
   }
@@ -406,6 +424,7 @@ export class SourceIndex {
   reset(): void {
     this.session = "";
     this.leaf = null;
+    this.indexedFrom = undefined;
     this.reader = undefined;
     this.prefix = this.verified = undefined;
     this.retries.clear();
@@ -622,11 +641,14 @@ export class SourceIndex {
     }
   }
 
-  private indexSources(added: readonly SessionEntry[], positions: ReadonlyMap<string, number>, affected?: Set<string>): void {
+  private indexSources(added: readonly SessionEntry[], positions: ReadonlyMap<string, number>, affected?: Set<string>, from?: string): void {
     const positionOf = (id: string) => positions.get(id);
+    let include = from === undefined;
 
     for (const entry of added) {
       this.declarations.observe(entry, positionOf);
+      include ||= entry.id === from;
+      if (!include) continue;
       if (assistant(entry)) {
         this.window = entry.id;
         this.currentCalls = [];

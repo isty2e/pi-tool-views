@@ -28,8 +28,20 @@ test("anchored replacements and insertions use the existing ordered edit model",
 	assert.deepEqual(projection.request({ path: args.path, edits: JSON.stringify(args.edits) }), projection.request(args));
 });
 
+test("edit annotations do not choose an action or hide a usable sibling", () => {
+	const edit = { op: "replace", pos: "9#KT", lines: ["x"] };
+	const expected = projection.request({ path: "a", edits: [edit] });
+	assert.equal(expected.kind, "change.replacements");
+	assert.deepEqual(projection.request({ path: "a", debug: false, edits: [{ ...edit, extra: true }] }), expected);
+	const edits = [{ op: "replace", pos: "1#AB" }, edit];
+	const request = projection.request({ path: "a", edits });
+	assert.deepEqual(request, { ...expected, incomplete: true });
+	const content = [{ kind: "text" as const, text: "Successfully replaced 1 block(s) in a." }];
+	assert.deepEqual(projection.result({ content, isError: false }, request).parts, [{ kind: "original-content" }]);
+});
+
 test("unsupported or ambiguous edits leave the original request intact", () => {
-	for (const edits of [[{ op: "move", pos: "9#KT" }], [{ op: "replace", pos: "9#KT", lines: ["x"], extra: true }],
+	for (const edits of [[{ op: "move", pos: "9#KT" }],
 		[{ op: "replace", pos: "invalid anchor", lines: ["x"] }], [{ op: "replace", pos: "0#KT", lines: ["x"] }]]) {
 		assert.equal(projection.request({ path: "a", edits }).kind, "uninterpreted");
 	}

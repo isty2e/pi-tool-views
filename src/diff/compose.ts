@@ -4,8 +4,7 @@ import { compareText, createComparisonBudget, decorateSections, resolveCompariso
 import { reportedCoversRequestedEdits } from "./coverage.ts";
 import { locationLabel } from "../location-label.ts";
 import { requestedEditHunk } from "./requested-edit.ts";
-import { parseCodex, parseNumbered, parseUnified } from "./formats.ts";
-import type { ParsedPatch } from "./formats.ts";
+import { sameChanges, selectDiff, type ParsedPatch } from "./formats.ts";
 import type { DiffOrigin, DiffPresentation, DiffScope, DiffSection, DiffViewUnit, ScopedApplicationReport } from "./model.ts";
 import { requestedChangeSource } from "./requested.ts";
 import type { RequestedChangeSource } from "./requested.ts";
@@ -22,13 +21,12 @@ interface BuiltSections {
 interface CandidateEntry {
   readonly scope: DiffScope;
   readonly ambiguousAssociation?: true;
-  readonly build: (budget: ComparisonBudget) => BuiltSections | undefined;
+  readonly build: () => BuiltSections | undefined;
 }
 
 interface Candidate {
   readonly origin: DiffOrigin;
   readonly entries: readonly CandidateEntry[];
-  readonly callBundle?: CandidateEntry;
 }
 
 interface ReportCandidate {
@@ -64,6 +62,7 @@ function staticCandidate(origin: DiffOrigin, sections: readonly DiffSection[], a
       origin,
       entries: [{
         scope: { kind: "call" },
+        ...(ambiguousAssociation && { ambiguousAssociation }),
         build: () => completeSections.length === 0 ? undefined : { sections: completeSections, refine: true },
       }],
     };
@@ -72,7 +71,7 @@ function staticCandidate(origin: DiffOrigin, sections: readonly DiffSection[], a
   const grouped = new Map<string, { scope: DiffScope; sections: DiffSection[] }>();
   for (const section of completeSections) {
     const target = section.target!;
-    const scope = fileScope(target.path);
+    const scope = fileScope(target.path, target.moveTo);
     if (scope === undefined) continue;
     const key = scopeKey(scope);
     const group = grouped.get(key) ?? { scope, sections: [] };
@@ -87,37 +86,15 @@ function staticCandidate(origin: DiffOrigin, sections: readonly DiffSection[], a
       ...(ambiguousAssociation ? { ambiguousAssociation } : {}),
       build: () => ({ sections: group.sections, refine: true }),
     })),
-    callBundle: {
-      scope: { kind: "call" },
-      build: () => ({ sections: completeSections, refine: true }),
-    },
   };
 }
 
-function parseByPreference(text: string, allowed: readonly ("unified" | "numbered" | "codex")[]): ParsedPatch | undefined {
-  for (const format of allowed) {
-    const parsed = format === "unified" ? parseUnified(text) : format === "numbered" ? parseNumbered(text) : parseCodex(text);
-    if (parsed !== undefined) return parsed;
-  }
-  return undefined;
-}
-
-function resultDiffCandidate(part: Extract<ResultPart, { readonly kind: "diff" }>): Candidate {
+function resultDiffCandidate(part: Extract<ResultPart, { readonly kind: "diff" }>, parsed: ParsedPatch | undefined): Candidate {
   const mapNonEmpty = <T, U>(items: readonly [T, ...T[]], map: (item: T) => U): [U, ...U[]] => [map(items[0]), ...items.slice(1).map(map)];
   const origin: DiffOrigin = part.origin === "reported" ? "reported" : "producer-preview";
-  const candidates: { readonly format: "unified" | "numbered" | "codex"; readonly text: string }[] = [];
-  if (part.representations.unified !== undefined) candidates.push({ format: "unified", text: part.representations.unified });
-  if (part.representations.numbered !== undefined) candidates.push({ format: "numbered", text: part.representations.numbered });
-  if (part.representations.codex !== undefined) candidates.push({ format: "codex", text: part.representations.codex });
-
-  let parsed: ParsedPatch | undefined;
-  for (const candidate of candidates) {
-    parsed = parseByPreference(candidate.text, [candidate.format]);
-    if (parsed !== undefined) break;
-  }
-
-  if (parsed === undefined || parsed.scopeConflict === true) {
-    const raw = rawSection(candidates.map(({ text }) => ({ text })));
+  if (!parsed || parsed.scopeConflict) {
+    const { unified, numbered, codex } = part.representations;
+    const raw = rawSection([unified, numbered, codex].flatMap(text => text === undefined ? [] : [{ text }]));
     const canUseOuterPath = parsed?.scopeConflict !== true;
     return staticCandidate(origin, !canUseOuterPath || part.path === undefined
       ? [raw]
@@ -198,10 +175,6 @@ function requestedCandidate(request: RequestView, source: RequestedChangeSource)
       scope: group.scope,
       build: () => build(group.indices),
     })),
-    callBundle: {
-      scope: { kind: "call" },
-      build: () => build(indices),
-    },
   };
 }
 
@@ -269,40 +242,12 @@ function outputUnit(scope: DiffScope, origin: DiffOrigin, built: BuiltSections, 
 }
 
 function chooseUnits(candidates: readonly Candidate[], budget: ComparisonBudget): DiffViewUnit[] {
-  const callWide = candidates.some((candidate) => candidate.entries.some((entry) => entry.scope.kind === "call"));
-  if (callWide) {
-    const origin = ORIGIN_ORDER.find((value) => candidates.some((candidate) => candidate.origin === value));
-    if (origin === undefined) return [];
-    const sections: DiffSection[] = [];
-    let coarse = false;
-
-    for (const candidate of candidates) {
-      if (candidate.origin !== origin) continue;
-      const entries = candidate.entries.some((entry) => entry.scope.kind === "call")
-        ? candidate.entries
-        : candidate.callBundle === undefined ? candidate.entries : [candidate.callBundle];
-      for (const entry of entries) {
-        const built = entry.build(budget);
-        if (built === undefined) continue;
-        sections.push(...built.sections);
-        coarse ||= built.coarse === true;
-        if (built.refine === true) {
-          const sectionsToDecorate = nonEmptySections(built.sections);
-          if (sectionsToDecorate === undefined) continue;
-          const refined = decorateSections(sectionsToDecorate, budget);
-          sections.splice(sections.length - built.sections.length, built.sections.length, ...refined.sections);
-          coarse ||= refined.coarse;
-        }
-      }
-    }
-
-    const completeSections = nonEmptySections(sections);
-    if (completeSections === undefined) return [];
-    return [{ scope: { kind: "call" }, origin, sections: completeSections, ...(coarse ? { coarseComparison: true } : {}) }];
-  }
-
+  // A pathless report cannot be matched to a request. It does not erase named reports.
+  const unscoped = candidates.some(candidate => candidate.entries.some(entry => entry.scope.kind === "call"));
+  const omitRequest = unscoped && candidates.some(candidate => candidate.origin !== "request");
   const byScope = new Map<string, { readonly scope: DiffScope; entries: { readonly origin: DiffOrigin; readonly entry: CandidateEntry }[] }>();
   for (const candidate of candidates) {
+    if (omitRequest && candidate.origin === "request") continue;
     for (const entry of candidate.entries) {
       const key = scopeKey(entry.scope);
       const group = byScope.get(key) ?? { scope: entry.scope, entries: [] };
@@ -315,7 +260,7 @@ function chooseUnits(candidates: readonly Candidate[], budget: ComparisonBudget)
   for (const group of byScope.values()) {
     if (group.entries.some(item => item.origin !== "request" && item.entry.ambiguousAssociation)) {
       for (const item of group.entries.filter(entry => entry.origin !== "request")) {
-        const built = item.entry.build(budget);
+        const built = item.entry.build();
         if (built === undefined) continue;
         const unit = outputUnit(group.scope, item.origin, built, budget);
         if (unit) units.push({ ...unit, ambiguousAssociation: true });
@@ -326,12 +271,17 @@ function chooseUnits(candidates: readonly Candidate[], budget: ComparisonBudget)
     const origin = ORIGIN_ORDER.find((value) => group.entries.some((item) => item.origin === value));
     if (origin === undefined) continue;
     const sections: DiffSection[] = [];
+    const admitted: (readonly DiffSection[])[] = [];
     let coarse = false;
 
     for (const item of group.entries) {
       if (item.origin !== origin) continue;
-      const built = item.entry.build(budget);
+      const built = item.entry.build();
       if (built === undefined) continue;
+      if (origin !== "request") {
+        if (admitted.some(copy => sameChanges(copy, built.sections))) continue;
+        admitted.push(built.sections);
+      }
       const unit = outputUnit(group.scope, origin, built, budget);
       if (unit === undefined) continue;
       sections.push(...unit.sections);
@@ -346,7 +296,34 @@ function chooseUnits(candidates: readonly Candidate[], budget: ComparisonBudget)
 
 function resultCandidates(result: ResultView | undefined): Candidate[] {
   if (result === undefined) return [];
-  return result.parts.flatMap((part) => part.kind === "diff" && part.placement !== "inline" ? [resultDiffCandidate(part)] : []);
+  const reports = result.parts.flatMap(part => part.kind === "diff" && part.placement !== "inline"
+    ? [{ part, selected: selectDiff(part.representations) }] : []);
+  const named = reports.filter(({ part, selected }) => selected && !selected.parsed.scopeConflict
+    && (part.path || selected.parsed.sections.every(section => section.target)));
+  return reports.filter(({ part, selected }) => {
+    if (part.ambiguousAssociation || part.path || !selected || selected.parsed.scopeConflict || !named.length) return true;
+    const { sections } = selected.parsed;
+    if (sections.some(section => section.target)) return true;
+    const files = named.flatMap(report => report.part.origin === part.origin && report.selected ? [report.selected] : []);
+    return !files.some(file => sameChanges(sections, file.parsed.sections))
+      && !(files.length > 1 && sameChanges(sections, files.flatMap(file => file.parsed.sections)));
+  }).map(({ part, selected }) => resultDiffCandidate(part, selected?.parsed));
+}
+
+/** Child titles need the reported paths, never a comparison or syntax decoration. */
+export function reportedDiffScopes(result: ResultView, plan?: DiffPresentation): DiffScope[] {
+  const scopes: DiffScope[] = [];
+  const add = (scope: DiffScope, sections: readonly DiffSection[] | undefined) => {
+    if (sections?.some(section => section.kind !== "raw" && (scope.kind === "file" || !section.target))) scopes.push(scope);
+  };
+  if (plan) {
+    for (const unit of plan.units) if (unit.origin === "reported") add(unit.scope, unit.sections);
+  } else {
+    for (const candidate of resultCandidates(result)) if (candidate.origin === "reported") {
+      for (const entry of candidate.entries) add(entry.scope, entry.build()?.sections);
+    }
+  }
+  return scopes;
 }
 
 function retainedContext(result: ResultView | undefined, consumedReports: ReadonlySet<number>): DiffPresentation["context"] {
@@ -387,12 +364,12 @@ export function buildDiffPresentation(
   const { reports, consumedParts } = collectApplicationReports(result);
   const units = chooseUnits(candidates, budget);
   const inline = result?.parts.filter((part): part is Extract<ResultPart, { kind: "diff" }> => part.kind === "diff" && part.placement === "inline") ?? [];
-  const inlineUnits = inline.length === 1 && result?.completeEditReceipt ? chooseUnits([resultDiffCandidate(inline[0]!)], budget) : [];
+  const inlineUnits = inline.length === 1 && result?.completeEditReceipt ? chooseUnits([resultDiffCandidate(inline[0]!, selectDiff(inline[0]!.representations)?.parsed)], budget) : [];
   const requestNotes = unreportedTransferNotes(request, units, budget);
   const compoundUnits = requested && requested.targets.length > 1 ? requested.targets.map((_target, index) => requested.unit(index)) : [];
   return {
     units,
-    ...(requested ? { compoundRequest: { request, comparison: { maxComparisonTokens: budget.maxComparisonTokens,
+    ...(requested ? { compoundRequest: { request, targets: requested.targets, comparison: { maxComparisonTokens: budget.maxComparisonTokens,
       maxEditLength: budget.maxEditLength, timeoutMs: budget.timeoutMs }, units: compoundUnits } } : {}),
     ...(requestNotes.length ? { requestNotes } : {}),
 

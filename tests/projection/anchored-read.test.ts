@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { compileProjection } from "../../src/projection/index.ts";
-import { titleFacts } from "../../src/display/title.ts";
+import { titleFacts } from "../title.ts";
 import type { EffectiveDeclaration, SuppliedToolResult } from "../../src/presentation.ts";
 
 const declaration: EffectiveDeclaration = { description: "Read a text file as `anchor│content` rows: a 5-character lowercase anchor (letters only), `│`, then the line.",

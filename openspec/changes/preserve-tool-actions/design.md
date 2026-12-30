@@ -1,3 +1,6 @@
+> Historical design. See the current rules for [shell actions](../../specs/tool-cards/spec.md#requirement-distinguish-session-actions-from-process-outcomes)
+> and [web operations](../../specs/tool-cards/spec.md#requirement-preserve-individual-web-requests). Unrelated options no longer suppress actions or add rows.
+
 ## Context
 
 The original declaration and the current callback or composition snapshot already reach the same card projection. A missing role, a malformed value and an omitted optional input can all look like an absent string to the existing session matcher. The web matcher filters by substrings, then drops the whole batch on a single decoding error. The operation layout also suppresses singletons.

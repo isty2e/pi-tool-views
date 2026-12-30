@@ -8,7 +8,13 @@ model {
       description 'src/host/runtime.ts pairs renderer callbacks by shared state. Placements share runtime services and keep visibility choices by invocation. It attaches early mounts to the first session, retires them on later transitions and transfers delivery conflicts on reload. It rechecks pending cards and affected saved calls before redraw.'
     }
     source = component 'Session sources' {
-      description 'src/host/source.ts indexes direct slots, parent and child occurrences, result entries and the declarations available at each request. It applies checkpoints and context edits in branch order.'
+      description '''
+        src/host/source.ts tracks branch positions and declaration changes in order. On open or a move in the session tree,
+        SourceIndex indexes calls, results and recorded children from the latest checkpoint’s first kept entry onward.
+        If that entry is missing, it starts at the checkpoint. Without a checkpoint it starts at the first entry.
+        The runtime compares Pi’s old and new leaf IDs. A move ends the live range even if the first read fails.
+        Appending a checkpoint preserves mounted calls. A failed read alone cannot retire a card.
+      '''
     }
     continuity = component 'Invocation continuity' {
       description 'src/host/invocation-continuity.ts tracks parent edges separately from senders on each route. A pinned delivery can confirm a live request when Pi keeps only its byte count. A live direct route can also identify a final channel omitted by Pi. src/host/result.ts checks the recorded delivery against the event fingerprint and completion time. src/host/parent-writes.ts reconciles notices with stored records and keeps corrections in force even when no card is mounted.'
@@ -20,16 +26,34 @@ model {
       description 'src/host/file-observations.ts captures local files for eligible live changes. src/host/observed-material.ts keeps matched locations and excerpts for the same request and literal hunks. The runtime checks the source revision and bounds retention even before a card mounts.'
     }
     row = component 'Card and inspector' {
-      description 'src/display/row.ts owns each placement’s joins, clipping and controls and allocates paint caches on demand. The inspector reads the supplied result independently of clipping.'
+      description 'src/display/row.ts builds the view for each published frame on demand. The card and inspector list format the same header. Inspection reads the original arguments and result independently of clipping. Paint caches and controls belong to the placement.'
     }
     sourceLayout = component 'Result source layout' {
-      description 'src/display/text.ts measures a highlighted block. Previews keep the styled ends and the hidden count and maximum width, with compressed syntax paint for disclosure. A missed preview becomes a full layout until invalidation.'
+      description 'src/display/text.ts reflows the retained prefix (previewHead) of a long read. Tail views and expansion prepare the whole source. A short preview needs no row total.'
     }
     preparations = component 'Call preparation' {
       description 'src/host/prepared.ts reuses projections by indexed declaration and tool name. Direct placements with the same report evidence share a presentation on demand. Linked child titles can read their recorded outcomes without adopting the parent’s result.'
     }
     presentation = component 'Presentation and diffs' {
-      description 'src/projection, src/operations.ts and src/diff/compose.ts interpret supplied facts and plan change views without host I/O.'
+      description '''
+        src/projection/index.ts turns eligible input and output into RequestView and ResultView. The name and saved payload
+        can fill a missing declaration’s display role without authorizing local file reads. For edits,
+        src/projection/changes.ts collects reported changes and previews across channels. Diagnostics and application
+        outcomes remain available when src/projection/edit-receipt.ts folds a redundant success message.
+        src/diff/compose.ts selects reports by file and merges matching copies. src/operations.ts pairs file reports
+        and web results with individual operations.
+        src/projection/code-cell.ts maps the parent’s recorded children to ToolViews in order. A matching trace can supply
+        an exit code even when its command is clipped. It cannot add a child or deliver a body to another card.
+      '''
+    }
+    invocation = component 'Tool view' {
+      description '''
+        src/tool-view.ts builds one ToolView value per interpretation. The family is generic, read, search, code, web,
+        image, edit, shell or cell. Each combines the request, optional report, execution phase and operations into
+        one header with a state, label and optional target and detail. Settings affect presentation only.
+        An edit keeps the overall effect separate from the outcomes by file. A shell keeps its command or session
+        action separate from the process state. A cell can have one ordered activity list of child views.
+      '''
     }
     comparison = component 'Line matching and emphasis' {
       description 'src/diff/compare.ts aligns changed lines and refines graphemes under one comparison budget. Equivalent line pairs can share emphasis spans within a block.'
@@ -51,9 +75,12 @@ model {
     runtime -> row 'Publishes the selected frame before requesting redraw'
     preparations -> source 'Reads the indexed result only during capture'
     preparations -> presentation 'Projects and compares once per shared snapshot'
+    presentation -> invocation 'Builds a view for each recorded child'
+    invocation -> presentation 'Reads reported file scopes and requested web operations'
     presentation -> comparison 'Refines selected changes under the plan budget'
     row -> preparations 'Requests a direct presentation or a projection for an indexed child'
     row -> presentation 'Projects live, nested and consumer-supplied facts and plans diffs'
+    row -> invocation 'Derives one header, source and operation labels for this frame'
     parts -> row 'Exposes slots, controls and per-card snapshot admission'
     row -> sourceLayout 'Lays out a published source part at the requested width and preview window'
     row -> runtime 'Detaches the placement from Pi on first admission or withdrawal'

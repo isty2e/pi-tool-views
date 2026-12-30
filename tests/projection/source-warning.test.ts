@@ -32,6 +32,13 @@ test("reported source warnings remain visible before the returned code", () => {
 	assert.equal(result.content[0]?.kind === "text" && result.content[0].text.endsWith(code), true);
 });
 
+test("a missing found flag cannot suppress a warning or a matching source header", () => {
+	const view = projection.result({ content: [{ kind: "text", text: "function add  math.ts:3-3\n\nreturn a+b;" }],
+		details: { name: "add", kind: "function", startLine: 3, endLine: 3, warnings: [warning] }, isError: false }, request);
+	assert.ok(view.parts.some(p => p.kind === "notice" && p.text.includes(warning)));
+	assert.ok(view.parts.some(p => p.kind === "source" && p.source.text === "return a+b;"));
+});
+
 test("warning metadata also survives when the body cannot be safely normalized", () => {
 	const result = readResult("Unrecognized source output", [warning, "Other parser warning"]);
 	assert.deepEqual(projection.result(result, request).parts, [
@@ -39,6 +46,8 @@ test("warning metadata also survives when the body cannot be safely normalized",
 		{ kind: "notice", severity: "warning", origin: "producer", text: "Warning: Other parser warning" },
 		{ kind: "original-content" },
 	]);
+	assert.deepEqual(projection.result({ ...result, details: { found: true, path: "another.ts", warnings: [warning] } }, request).parts,
+		[{ kind: "original-content" }]);
 });
 
 test("failed reads retain already displayed producer warnings without duplication", () => {

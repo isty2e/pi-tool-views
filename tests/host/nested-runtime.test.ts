@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { keybindings } from "./render-context.ts";
+import { compareUnrefined, keybindings } from "./render-context.ts";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, Theme, ToolRendererResolver } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { stripTerminalSequences, type Component } from "@earendil-works/pi-tui";
@@ -25,7 +25,7 @@ function assistant(call: ToolCall): AssistantMessage {
 const readDeclaration = { role: "system" as const, content: "", timestamp: 1, toolsAdded: [{ name: "read", description: "Read the contents of a file.",
   parameters: { type: "object", required: ["path"], properties: { path: { type: "string", description: "Path to the file to read" } } } }] };
 
-async function nestedSession(compile = compileProjection) {
+async function nestedSession(compile = compileProjection, compare = buildDiffPresentation) {
   const root = await mkdtemp(join(tmpdir(), "tool-views-nested-"));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = join(root, "agent");
@@ -37,7 +37,7 @@ async function nestedSession(compile = compileProjection) {
     registerToolRenderer(value: ToolRendererResolver) { resolver = value; },
     registerCommand(_name: string, value: typeof command) { command = value; } } as unknown as ExtensionAPI;
   const ctx = { cwd: root, hasUI: false, ui: {}, sessionManager: manager } as unknown as ExtensionContext;
-  const runtime = new ToolViewsRuntime(api, { compile, compare: buildDiffPresentation, renderDiff: renderToolDiff });
+  const runtime = new ToolViewsRuntime(api, { compile, compare, renderDiff: renderToolDiff });
   runtime.install();
   const emit = (name: string, event: unknown, context = ctx) => handlers.get(name)?.(event, context);
   const close = async () => {
@@ -518,7 +518,7 @@ test("standalone cells show each round's recorded calls and keep cumulative trac
     { ...launch, id: "disagree", status: "error" }, { ...launch, id: "zero", status: "error" },
     { ...launch, id: "signal", status: "error" },
   ] }, { traces: [
-    { ...commandTrace, nativeCallIds: ["failed"], result: { ...commandTrace.result, isError: true } },
+    { ...commandTrace, nativeCallIds: ["failed"], error: "build failed", result: { ...commandTrace.result, isError: true } },
     { ...trace(poll), result: { isError: true, details: { exitCode: 3, output: "", termination: "requested" } } },
     { ...commandTrace, nativeCallIds: ["disagree"], result: { isError: false, details: { exitCode: 11 } } },
     { ...commandTrace, nativeCallIds: ["zero"], result: { isError: true, details: { exitCode: 0 } } },
@@ -550,7 +550,8 @@ test("standalone cells show each round's recorded calls and keep cumulative trac
     return paint(card) + " " + paint(body);
   }
 
-  assert.match(render(initial), /Ran code.*Search earlier.*Search images earlier.*Received output.*FIRST_OUTPUT/);
+  assert.match(render(initial), /Ran code.*Search earlier.*Search images earlier.*FIRST_OUTPUT/);
+  assert.doesNotMatch(render(initial), /Script · Received output/);
   const current = render(followUp, true);
   assert.equal(current.match(/Search current/g)?.length, 2);
   assert.match(current, /Received output.*Search images current.*Received output.*session 5.*Search images current/);
@@ -572,25 +573,25 @@ test("standalone cells show each round's recorded calls and keep cumulative trac
     assert.match(unrelated, /UNRELATED_OUTPUT/);
   }
   assert.match(render(conflict), /Checked output.*session 5/);
-  assert.match(render(differentInput), /Checked output session 5.*BODY/);
+  assert.match(render(differentInput), /Received output session 5.*BODY/);
   assert.match(render(retainedPoll), /No new output session 5.*BODY/);
-  assert.match(render(contradicted), /\bRan\b.*BODY/);
-  assert.doesNotMatch(render(contradicted), /exit 7|PRIVATE_BODY/);
+  assert.match(render(contradicted), /Run failed · exit 7.*BODY/);
+  assert.doesNotMatch(render(contradicted), /PRIVATE_BODY/);
   const failedCalls = render(failures);
   assert.match(failedCalls, /Run failed build · exit 7.*Output check failed session 5 · exit 3/);
   assert.match(failedCalls, /Run failed build · signal SIGTERM/);
   assert.doesNotMatch(failedCalls, /exit (?:0|11)\b|No new output|PRIVATE_BODY|Stop requested/);
   const checks = render(receipts);
-  assert.match(checks, /Checked output session 5.*No new output.*session 6.*Checked output session 7.*Shell session.*BODY/);
+  assert.match(checks, /Checked output session 5.*No new output.*session 6.*Checked output session 7.*No new output · still running session 5.*BODY/);
 
   const actions = render(choices);
-  assert.equal(actions.match(/Called run_or_inspect/g)?.length, 3, actions);
-  assert.equal(actions.match(/Run failed make · exit 7/g)?.length, 1, actions);
+  assert.equal(actions.match(/Called run_or_inspect/g)?.length, 2, actions);
+  assert.equal(actions.match(/Run failed make · exit 7/g)?.length, 2, actions);
   assert.doesNotMatch(actions, /\bRan\b|Run failed check|PRIVATE_BODY/);
 
   const commands = render(launches);
-  assert.equal(commands.match(/\bRan\b/g)?.length, 2);
-  assert.match(commands, /Run failed build · exit 7/);
+  assert.equal(commands.match(/\bRan\b/g)?.length, 1);
+  assert.equal(commands.match(/Run failed build · exit 7/g)?.length, 2);
   assert.match(commands, /Run failed · exit 2/);
   assert.match(commands, /Started job/);
   assert.doesNotMatch(commands, /PRIVATE_BODY|Called exec_command/);
@@ -735,10 +736,10 @@ test("standalone replay shows session outcomes and each web request once", async
   assert.match(cards[0]!, /Already exited/);
   assert.match(cards[1]!, /Search images example/);
   const mixed = cards[2]!;
-  for (const action of ["Search example", "Search images example", "Open page", "Open link page · 0", "Find text · page", "Other input video_query"]) {
+  for (const action of ["Search example", "Search images example", "Open page", "Open link page · 0", "Find text · page"]) {
     assert.ok(mixed.includes(action), mixed);
   }
-  assert.doesNotMatch(mixed, /\d+ operations|not a supported operation/);
+  assert.doesNotMatch(mixed, /Other input|video_query|not a supported operation/);
 });
 
 test("early Pi calls use the selected project's source visibility on the first frame", async t => {
@@ -855,6 +856,84 @@ test("an announced ID cannot override a snapshot or permanently disable an unbou
   assert.match(owned.paint(), /owned\.ts/);
   direct.deliver("fresh standalone");
   assert.match(direct.paint(), /fresh standalone/);
+});
+
+test("tree navigation returns to Pi’s kept history without reopening summarized child results", async t => {
+  const { manager, add, emit, mount } = await recordedSession(t);
+  const earlier = add("old", "old-child", "earlier.ts");
+  const hidden = add("hidden", "hidden-child", "hidden.ts");
+  const nested = hidden.message.role === "toolResult" && hidden.message.nestedCalls;
+  let reads = 0;
+  Object.defineProperty(hidden.message, "nestedCalls", { get() { reads++; return nested; } });
+  const kept = manager.appendMessage({ role: "user", content: "still active", timestamp: 3 });
+  const edited = add("rev", "revision", "old.ts");
+  add("now", "current-child", "current.ts");
+  emit("session_start", {});
+  const before = mount("current-child", "current.ts", "current body");
+  assert.match(before.paint(), /Read current\.ts/);
+  assert.ok(reads > 0);
+  const tip = manager.appendCompaction("summary", kept, 1);
+  emit("session_compact", { compactionEntry: manager.getEntry(tip) });
+  emit("message_start", { message: edited.message });
+  edited.message = parentResult("rev", "revision", "edited.ts");
+  emit("message_end", { message: edited.message });
+  emit("turn_end", {});
+  const live = mount("hidden-child", "hidden.ts", "visited");
+  emit("session_tree", { oldLeafId: tip, newLeafId: tip });
+  assert.match(live.paint(), /Read hidden\.ts[\s\S]*visited/);
+
+  manager.branch(earlier.id);
+  emit("session_tree", { oldLeafId: tip, newLeafId: earlier.id });
+  assert.match(mount("old-child", "earlier.ts", "past").paint(), /Read earlier\.ts[\s\S]*past/);
+  assert.equal(before.paint(), "");
+  reads = 0;
+  manager.branch(tip);
+  emit("session_tree", { oldLeafId: earlier.id, newLeafId: tip });
+  assert.equal(reads, 0);
+  assert.equal(before.paint(), "");
+  const revised = mount("revision", "old.ts", "stale").paint();
+  assert.match(revised, /edited\.ts/);
+  assert.doesNotMatch(revised, /old\.ts|stale/);
+  assert.match(mount("current-child", "current.ts", "restored").paint(), /Read current\.ts[\s\S]*restored/);
+});
+
+test("a tree move retires summarized children even if the lookup fails before or during the move", async t => {
+  for (const failure of ["before", "during", "return"]) {
+    const { manager, add, emit, mount } = await recordedSession(t);
+    const hidden = add("old", "same", "a.ts");
+    const nested = hidden.message.role === "toolResult" && hidden.message.nestedCalls;
+    let reads = 0;
+    Object.defineProperty(hidden.message, "nestedCalls", { get() { reads++; return nested; } });
+    const kept = manager.appendMessage({ role: "user", content: "active", timestamp: 3 });
+    add("current", "same", "a.ts");
+    emit("session_start", {});
+    const tip = manager.appendCompaction("summary", kept, 1);
+    emit("session_compact", { compactionEntry: manager.getEntry(tip) });
+    const move = (oldLeafId: string, newLeafId: string) => {
+      manager.branch(newLeafId);
+      emit("session_tree", { oldLeafId, newLeafId });
+    };
+    if (failure !== "return") move(tip, hidden.id);
+    reads = 0;
+    t.mock.method(manager, "getLeafId", () => { throw Error("offline"); }, { times: 1 });
+    if (failure === "before") emit("agent_end", {});
+    if (failure === "return") move(tip, hidden.id);
+    move(hidden.id, tip);
+    if (failure === "during") emit("agent_end", {});
+    assert.equal(reads, 0, failure);
+    assert.match(mount("same", "a.ts", "current body").paint(), /Read a\.ts[\s\S]*1 current body/, failure);
+  }
+});
+
+test("a same-leaf event after an unobserved append keeps mounted children through compaction", async t => {
+  const { manager, add, emit, mount } = await recordedSession(t);
+  add("old", "child", "old.ts");
+  emit("session_start", {});
+  const card = mount("child", "old.ts", "live");
+  const kept = manager.appendMessage({ role: "user", content: "active", timestamp: 3 });
+  const tip = manager.appendCompaction("summary", kept, 1);
+  emit("session_tree", { oldLeafId: tip, newLeafId: tip });
+  assert.match(card.paint(), /Read old\.ts[\s\S]*live/);
 });
 
 test("a checkpoint preserves pending isolation but a different branch can reuse both IDs", async t => {
@@ -1143,7 +1222,7 @@ test("a late child alias can displace a saved direct card before its first paint
 });
 
 test("a byte-only recording preserves only the matching live patch, including late group mounts", async t => {
-  const { manager, emit, resolver, root, close } = await nestedSession();
+  const { manager, emit, resolver, root, close } = await nestedSession(compileProjection, compareUnrefined);
   t.after(close);
   const args = { input: "*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch" };
   const child = { parentToolCallId: "parent", toolCallId: "child", toolName: "apply_patch" };
@@ -1176,29 +1255,44 @@ test("a byte-only recording preserves only the matching live patch, including la
   emit("message_end", { message: saved });
   emit("turn_end", {});
 
+  function checkPatch(frame: string, after?: "new" | "bad") {
+    assert.deepEqual(frame.match(/[+-] (?:old|new|bad)\b/g) ?? [], after ? ["- old", `+ ${after}`] : [], frame);
+    assert.doesNotMatch(frame, /✓|Begin Patch/);
+    if (after) assert.match(frame, /^• .*a\.ts/);
+  }
+  function checkReplay(durationMs?: number) {
+    const matched = mount(args.input, false, durationMs)();
+    checkPatch(matched, "new");
+    const unmatched = mount(args.input.replace("new", "bad"), false, durationMs)();
+    checkPatch(unmatched, "bad");
+    assert.ok(unmatched.includes(child.toolName));
+    assert.ok(!matched.includes(child.toolName));
+    return matched;
+  }
+
   emit("message_start", { message: { ...msg, content: [] } });
-  assert.match(mount(args.input, false)(), /Requested changes/);
-  assert.doesNotMatch(mount(args.input.replace("new", "bad"), false)(), /Requested changes/);
-  assert.doesNotMatch(mount()(), /Requested changes/);
+  const savedFrame = checkReplay();
+  const during = mount()();
+  checkPatch(during, "new");
+  assert.ok(during.includes(child.toolName));
   const next = assistant({ type: "toolCall", id: "next", name: "codemode", arguments: {} });
   emit("message_end", { message: next });
   manager.appendMessage(next);
   emit("tool_execution_start", { toolCallId: "next", toolName: "codemode", args: {} });
-  assert.match(mount(args.input, false, 7)(), /Requested changes/);
-  assert.doesNotMatch(mount(args.input.replace("new", "bad"), false, 7)(), /Requested changes/);
+  assert.equal(checkReplay(7), savedFrame);
   emit("agent_end", {});
 
-  assert.match(mount()(), /Requested changes/);
-  assert.match(early(), /Requested changes/);
-  assert.doesNotMatch(mount(args.input.replace("new", "bad"))(), /Requested changes/);
+  assert.equal(mount()(), savedFrame);
+  assert.equal(early(), savedFrame);
+  checkPatch(mount(args.input.replace("new", "bad"))());
 
   assert.ok(entry?.type === "message");
   entry.message = { ...saved, timestamp: 3 };
   emit("message_end", { message: entry.message });
   emit("turn_end", {});
-  assert.doesNotMatch(mount()(), /Requested changes/);
+  checkPatch(mount()());
   emit("session_start", {});
-  assert.doesNotMatch(mount()(), /Requested changes/);
+  checkPatch(mount()());
 });
 
 test("placements of one stored slot share preparation and paint without reading the branch", async t => {

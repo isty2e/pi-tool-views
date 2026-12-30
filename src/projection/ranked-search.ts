@@ -1,58 +1,82 @@
 import type { Json, JsonObject, ResultPart, SearchRequest, SuppliedToolResult } from "../presentation.ts";
-import { object } from "./schema.ts";
+import { leadingObject, object } from "./schema.ts";
+import { reportNotices } from "./result-metadata.ts";
 
 type RankedPart = Extract<ResultPart, { kind: "ranked-files" }>;
-
-function extras(value: JsonObject, known: readonly string[]): JsonObject | undefined {
-	const entries = Object.entries(value).filter(([key]) => !known.includes(key));
-	return entries.length ? Object.fromEntries(entries) : undefined;
-}
 
 function nonnegative(value: Json | undefined): value is number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-export function rankedSearchParts(result: SuppliedToolResult, request: SearchRequest): readonly ResultPart[] | undefined {
-	if (request.kind !== "search.symbols" || result.isError || result.structuredContent !== undefined || result.content.length !== 1) return undefined;
-	const content = result.content[0], details = object(result.details);
-	if (content?.kind !== "text" || !details || Object.keys(details).some(key => !["available", "query", "count", "coverage"].includes(key))) return undefined;
-	const marker = content.text.lastIndexOf("\n\n{");
-	if (marker < 0) return undefined;
-	const jsonStart = marker + 2, jsonEnd = content.text.indexOf("\n", jsonStart);
-	let payload: JsonObject | undefined;
-	try {
-		payload = object(JSON.parse(content.text.slice(jsonStart, jsonEnd < 0 ? undefined : jsonEnd)));
-	} catch {
-		return undefined;
+function rankedBlock(input: string | JsonObject, query: string, failed: boolean): ResultPart[] | undefined {
+	const text = typeof input === "string" ? input : "";
+	const start = text.search(/^[ \t]*\{/m);
+	const document = start < 0 ? undefined : leadingObject(text.slice(start));
+	const payload = typeof input === "string" ? document?.value : input;
+	if (!payload || !Array.isArray(payload.results) && payload.available !== false) return undefined;
+	const results = Array.isArray(payload.results) ? payload.results : [];
+	const coverage = object(payload.coverage);
+	const summary = start > 0 ? text.slice(0, start).trimEnd().split(/\r?\n/) : [];
+	const count = /^Top (\d+) file\(s\) for /.exec(summary[0] ?? "")?.[1];
+	if (count) summary.shift();
+	const footer = /^Index covers (\d+) files( \(capped — results may be incomplete\))?\.$/.exec(summary.at(-1) ?? "");
+	if (footer) summary.pop();
+	const files = coverage?.files ?? (footer && Number(footer[1]));
+	const truncated = coverage?.truncated ?? (footer && !!footer[2]);
+	const rest: ResultPart[] = [];
+	const fallback = new Map<number, RegExpExecArray>();
+	for (const line of summary) {
+		const match = /^  (\d+)\. (.+) \(score ([-+\d.e]+), (\d+) hit\(s\), line (\d+)\)$/.exec(line);
+		if (match) fallback.set(Number(match[1]), match);
+		else rest.push({ kind: "text", text: line });
 	}
-	if (!payload || payload.available !== true || payload.query !== request.query || details.available !== true
-		|| details.query !== payload.query || !Array.isArray(payload.results) || !payload.results.length
-		|| details.count !== payload.results.length) return undefined;
-	const coverage = object(payload.coverage), detailCoverage = object(details.coverage);
-	if (!coverage || !detailCoverage || !nonnegative(coverage.files) || typeof coverage.truncated !== "boolean"
-		|| detailCoverage.files !== coverage.files || detailCoverage.truncated !== coverage.truncated
-		|| Object.keys(detailCoverage).some(key => !["files", "truncated"].includes(key))) return undefined;
-
 	const items: RankedPart["items"][number][] = [];
-	for (const value of payload.results) {
+	for (const [index, value] of results.entries()) {
 		const hit = object(value);
-		if (!hit || typeof hit.file !== "string" || !hit.file || typeof hit.score !== "number" || !Number.isFinite(hit.score)
-			|| !nonnegative(hit.hits) || !nonnegative(hit.startLine) || hit.startLine < 1
-			|| !nonnegative(hit.endLine) || hit.endLine < hit.startLine) return undefined;
-		const extra = extras(hit, ["file", "score", "hits", "startLine", "endLine"]);
-		items.push({ path: hit.file, score: hit.score, hits: hit.hits, firstLine1: hit.startLine, lastLine1: hit.endLine,
-			...(extra ? { extra } : {}) });
+		const rank = index + 1, row = fallback.get(rank);
+		const path = typeof hit?.file === "string" && hit.file.trim() ? hit.file : row?.[2];
+		if (typeof path !== "string" || !path.trim()) continue;
+		const same = row && row[2] === path;
+		if (same) fallback.delete(rank);
+		const first = hit?.startLine ?? (same && Number(row[5]));
+		const last = hit?.endLine;
+		const hits = hit?.hits ?? (same && Number(row[4]));
+		const score = hit?.score ?? (same && Number(row[3]));
+		items.push({ path, rank,
+			...(typeof score === "number" && Number.isFinite(score) && { score }),
+			...(nonnegative(hits) && { hits }),
+			...(nonnegative(first) && first > 0 && { firstLine1: first,
+				...(nonnegative(last) && last >= first && { lastLine1: last }) }),
+		});
 	}
+	const label = typeof payload.query === "string" && payload.query.trim() ? payload.query : query;
+	const part: RankedPart = { kind: "ranked-files", query: label, items, ...(count && { total: Number(count) }),
+		coverage: { ...(nonnegative(files) && { files }), ...(typeof truncated === "boolean" && { truncated }) } };
+	for (const row of fallback.values()) rest.push({ kind: "text", text: row[0] });
+	const errors = reportNotices(payload, false);
+	if (payload.available === false && !errors.length) {
+		const reason = typeof payload.reason === "string" && payload.reason.trim();
+		errors.push({ kind: "notice", origin: "producer", severity: "warning", text: reason || "Search unavailable." });
+	}
+	if (!failed && !payload.error && !errors.length && !results.length && !fallback.size) rest.unshift({ kind: "text", text: "No matches" });
+	const suffix = document ? text.slice(start + document.end) : "";
+	return [...errors, part, ...rest, ...(suffix ? [{ kind: "text" as const, text: suffix }] : [])];
+}
 
-	const header = `Top ${items.length} file(s) for "${payload.query}":`;
-	const lines = items.map((hit, index) => `  ${index + 1}. ${hit.path} (score ${hit.score.toFixed(2)}, ${hit.hits} hit(s), line ${hit.firstLine1})`);
-	const coverageText = `Index covers ${coverage.files} files${coverage.truncated ? " (capped — results may be incomplete)" : ""}.`;
-	if (content.text.slice(0, marker) !== [header, ...lines, coverageText].join("\n")) return undefined;
-	const extra = extras(payload, ["available", "query", "coverage", "results"]);
-	const coverageExtra = extras(coverage, ["files", "truncated"]);
-	const part: RankedPart = { kind: "ranked-files", query: request.query, items,
-		coverage: { files: coverage.files, truncated: coverage.truncated, ...(coverageExtra ? { extra: coverageExtra } : {}) },
-		...(extra ? { extra } : {}) };
-	const suffix = jsonEnd < 0 ? "" : content.text.slice(jsonEnd);
-	return [part, ...(suffix ? [{ kind: "text" as const, text: suffix }] : [])];
+export function rankedSearchParts(result: SuppliedToolResult, request: SearchRequest): readonly ResultPart[] | undefined {
+	if (request.kind !== "search.symbols") return undefined;
+	let found = false;
+	const parts = result.content.flatMap((content, index): ResultPart[] => {
+		const block = content.kind === "text" ? rankedBlock(content.text, request.query, result.isError) : undefined;
+		if (!block) return [{ kind: "original-content", indexes: [index] }];
+		found = true;
+		return block;
+	});
+	if (found) return parts;
+	for (const value of [result.structuredContent, result.details]) {
+		const fields = object(value);
+		const reported = fields && rankedBlock(fields, request.query, result.isError);
+		if (reported) return parts.concat(reported);
+	}
+	return undefined;
 }

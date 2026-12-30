@@ -7,6 +7,10 @@ export type SuppliedContent =
   | { readonly kind: "unavailable" }
   | { readonly kind: "other"; readonly value: Json };
 
+export function hasResultContent(content: readonly SuppliedContent[]): boolean {
+  return content.some(item => item.kind === "image" || item.kind === "other" || (item.kind === "text" && item.text.length > 0));
+}
+
 export interface SuppliedToolResult {
   readonly content: readonly SuppliedContent[];
   readonly details?: Json;
@@ -95,9 +99,9 @@ export type AstSelector =
   | { readonly kind: "rule"; readonly rule: string }
   | { readonly kind: "structural"; readonly constraints: AstConstraints; readonly pattern?: string };
 export type FileChangeRequest = (
-  | { readonly kind: "change.write"; readonly path: string; readonly content: string }
-  | { readonly kind: "change.replacements"; readonly requestedEdits: readonly RequestedEdit[] }
-  | { readonly kind: "change.patch"; readonly text: string; readonly format: "codex" | "unified" | "unconfirmed" }
+  | { readonly kind: "change.write"; readonly intent?: "preview"; readonly path: string; readonly content: string }
+  | { readonly kind: "change.replacements"; readonly intent?: "preview"; readonly requestedEdits: readonly RequestedEdit[]; readonly incomplete?: true }
+  | { readonly kind: "change.patch"; readonly intent?: "preview"; readonly text: string; readonly format: "codex" | "unified" | "unconfirmed" }
   | { readonly kind: "change.structural"; readonly language: string; readonly pattern: string; readonly rewrite: string; readonly paths?: readonly string[]; readonly constraints: AstConstraints; readonly intent: ApplyIntent }
   | { readonly kind: "change.rename-symbol"; readonly target: PositionRequest; readonly newName: string; readonly intent: ApplyIntent }
   | { readonly kind: "change.rename-file"; readonly path: string; readonly newPath: string; readonly intent: ApplyIntent }) & { readonly fileContext?: FileContext };
@@ -109,7 +113,7 @@ export function isBashCompatible(shell: string): boolean {
   return /(?:^|[/\\])(?:bash|zsh|sh)(?:\.exe)?$/i.test(shell);
 }
 
-export type RecordedLaunch = { readonly kind: "shell.launch"; readonly command: null; readonly shellScope?: "call" };
+export type RecordedLaunch = { readonly kind: "shell.launch"; readonly command: null; readonly commandPreview?: string };
 export type ShellRequest =
   | RecordedLaunch
   // An omitted shell allows the usual syntax fallback. Null means the interpreter is unresolved.
@@ -162,7 +166,7 @@ export type WebRequest =
   | { readonly kind: "web.fetch"; readonly targets: UrlInput; readonly mode?: "readable" | "raw" | "answer"; readonly prompt?: string }
   | { readonly kind: "web.stored-slice"; readonly responseId: string; readonly selectors: StoredSelectors; readonly offsetUtf16?: number; readonly limitUtf16?: number }
   | { readonly kind: "web.stored-find"; readonly responseId: string; readonly selectors: StoredSelectors; readonly needles: readonly string[]; readonly mode: "exact" | "case-insensitive" | "fuzzy" }
-  | { readonly kind: "web.compound"; readonly actions: readonly WebAction[]; readonly additionalInputs?: readonly string[] };
+  | { readonly kind: "web.compound"; readonly actions: readonly WebAction[] };
 export type NavigationOperation = "definition" | "typeDefinition" | "declaration" | "references" | "hover" | "signatureHelp" | "implementation";
 export type CodeRequest =
   | { readonly kind: "code.navigation"; readonly operation: NavigationOperation; readonly target: PositionRequest }
@@ -188,23 +192,24 @@ export type RecordedAction = "read" | "write" | "edit" | "patch" | "program" | "
   | "outline" | "diagnostics" | "inspect" | "project" | "rewrite";
 
 export type RequestView = SourceRequest | FileChangeRequest | ShellRequest | ProgramRequest | SearchRequest | WebRequest | CodeRequest | ImageRequest
-  | { readonly kind: "recorded"; readonly action: RecordedAction }
-  | { readonly kind: "uninterpreted"; readonly shellScope?: "call" };
-
-export function shellCallOnly(request: RequestView): boolean {
-  return "shellScope" in request && request.shellScope === "call";
-}
+  | { readonly kind: "recorded"; readonly action: RecordedAction; readonly intent?: "preview"; readonly target?: { readonly path: string; readonly partial: boolean } }
+  | { readonly kind: "uninterpreted" };
 
 export type ResourceReference = { readonly kind: "file"; readonly path: string } | { readonly kind: "uri"; readonly uri: string };
 export interface ReportedLocation { readonly target: ResourceReference; readonly line: number; readonly indexBase: 0 | 1; readonly character?: number; readonly characterUnit: "utf16" | "unreported"; readonly endExclusive?: { readonly line: number; readonly character?: number } }
 export type OutlineEntry =
-  | { readonly kind: "symbol"; readonly name?: string; readonly symbolKind?: string; readonly signature?: string; readonly detail?: string; readonly containerName?: string; readonly range?: { readonly firstLine1: number; readonly lastLine1?: number }; readonly children: readonly OutlineEntry[]; readonly exported?: boolean; readonly imported?: boolean; readonly public?: boolean; readonly extra?: JsonObject }
-  | { readonly kind: "uninterpreted"; readonly value: Json };
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "symbol"; readonly name?: string; readonly symbolKind?: string; readonly signature?: string;
+      readonly detail?: string; readonly containerName?: string; readonly range?: { readonly firstLine1: number; readonly lastLine1?: number };
+      readonly children: readonly OutlineEntry[]; readonly notes?: readonly string[]; readonly exported?: boolean;
+      readonly imported?: boolean; readonly public?: boolean };
 export type FileMatchRow = { readonly kind: "line"; readonly text: string; readonly line1?: number; readonly identifier?: string; readonly role: "match" | "context" | "unreported" } | { readonly kind: "gap"; readonly text: string };
 export interface FileMatchGroup { readonly path: string; readonly annotation?: string; readonly rows: readonly [FileMatchRow, ...FileMatchRow[]] }
 export type ProcessObservation = { readonly state: "active"; readonly sessionId?: number } | { readonly state: "exited"; readonly exitCode?: number; readonly signal?: string };
 export type OutputReceipt = "received" | "empty";
-export interface ReportedChange { readonly path: string; readonly activity: "added" | "updated" | "deleted" | "moved"; readonly moveTo?: string }
+export type FileOutcome = "applied" | "not-applied" | "partial" | "failed";
+export type FileOperation = "added" | "updated" | "deleted" | "moved";
+export interface ReportedChange { readonly path: string; readonly activity: FileOperation | "changed"; readonly moveTo?: string }
 export type ApplicationOutcome = "reported-complete" | "reported-partial" | "reported-failure";
 export type ChangeScope = { readonly kind: "call" } | { readonly kind: "file"; readonly path: string; readonly moveTo?: string };
 export interface ScopedApplicationReport {
@@ -213,27 +218,26 @@ export interface ScopedApplicationReport {
   readonly partialEffects?: true;
 }
 export interface QueryObservation {
-  readonly query: string;
+  readonly query?: string;
   readonly answer?: string;
   readonly error?: string;
-  readonly sources?: readonly { readonly title?: string; readonly url: string; readonly snippet?: string }[];
+  readonly sources?: readonly { readonly title?: string; readonly url?: string; readonly snippet?: string }[];
 }
 export type DiffRepresentations = { readonly numbered?: string; readonly unified?: string; readonly codex?: string } & ({ readonly numbered: string } | { readonly unified: string } | { readonly codex: string });
 export interface DiffLineIdentifier { readonly path: string; readonly side: "before" | "after"; readonly line1: number; readonly identifier: string }
 export type ResultPart =
-  | { readonly kind: "original-content"; readonly indexes?: readonly [number, ...number[]] }
+  | { readonly kind: "original-content"; readonly indexes?: readonly number[] }
   | { readonly kind: "text"; readonly text: string; readonly role?: "continuation" | "receipt" | "usage" }
   | { readonly kind: "coverage"; readonly reason: "limit" | "truncated" | "continuation"; readonly producerText?: string }
   | { readonly kind: "edit-receipt"; readonly path: string; readonly prefix: string; readonly separator: string; readonly summary: string; readonly suffix: string }
   | { readonly kind: "markup"; readonly format: "plaintext" | "markdown"; readonly text: string }
   | { readonly kind: "source"; readonly source: SourceText; readonly path?: string }
   | { readonly kind: "diff"; readonly representations: DiffRepresentations; readonly origin: "preview" | "reported"; readonly path?: string; readonly moveTo?: string; readonly ambiguousAssociation?: true; readonly placement?: "inline"; readonly lineIdentifiers?: readonly DiffLineIdentifier[] }
-  | { readonly kind: "changes"; readonly changes: readonly ReportedChange[]; readonly application?: ScopedApplicationReport }
+  | { readonly kind: "changes"; readonly changes: readonly ReportedChange[]; readonly origin?: "preview"; readonly application?: ScopedApplicationReport }
   | { readonly kind: "locations"; readonly items: readonly ReportedLocation[] }
   | { readonly kind: "file-list"; readonly entries: readonly { readonly path: string; readonly directory?: true; readonly annotation?: string }[] }
-  | { readonly kind: "ranked-files"; readonly query: string; readonly items: readonly { readonly path: string; readonly score: number; readonly hits: number; readonly firstLine1: number; readonly lastLine1: number; readonly extra?: JsonObject }[]; readonly coverage: { readonly files: number; readonly truncated: boolean; readonly extra?: JsonObject }; readonly extra?: JsonObject }
-  | { readonly kind: "code-outline"; readonly path: string; readonly language?: string; readonly section?: string; readonly items: readonly OutlineEntry[]; readonly extra?: JsonObject }
-  | { readonly kind: "structured-data"; readonly value: Json }
+  | { readonly kind: "ranked-files"; readonly query: string; readonly total?: number; readonly items: readonly { readonly rank?: number; readonly path: string; readonly score?: number; readonly hits?: number; readonly firstLine1?: number; readonly lastLine1?: number }[]; readonly coverage: { readonly files?: number; readonly truncated?: boolean } }
+  | { readonly kind: "code-outline"; readonly path?: string; readonly language?: string; readonly section?: string; readonly items: readonly OutlineEntry[] }
   | { readonly kind: "file-matches"; readonly groups: readonly [FileMatchGroup, ...FileMatchGroup[]] }
   | { readonly kind: "query-results"; readonly items: readonly QueryObservation[]; readonly responseId?: string; readonly fetchId?: string }
   | { readonly kind: "notice"; readonly severity: "error" | "warning" | "info"; readonly text: string; readonly origin: "producer" | "host" };
@@ -247,18 +251,25 @@ export interface ContentCaptureObservation {
 export interface TargetCoverageObservation { readonly kind: "fetch" | "search" | "diagnostics"; readonly completedTargets: number; readonly attemptedTargets: number }
 export interface ResultView {
   readonly parts: readonly [ResultPart, ...ResultPart[]];
-  readonly process?: ProcessObservation;
+  /** Absent when nothing was reported; null if process fields do not establish a consistent outcome. */
+  readonly process?: ProcessObservation | null;
   /** Undefined: no output field. Null: no attributable value. Text alone does not certify success. */
   readonly output?: string | null;
   readonly outputReceipt?: OutputReceipt;
-  readonly fallbackDetails?: Json;
   readonly termination?: "requested" | "already-exited";
   readonly reportedFailure?: true;
-  readonly reportedApply?: boolean | null;
+  readonly effect?: "applied" | "not-applied" | "no-changes" | "preview" | "unknown";
+  readonly fileOutcomes?: ReadonlyMap<string, FileOutcome>;
+  readonly editAction?: "write" | "edit" | "patch";
   readonly contentCapture?: ContentCaptureObservation;
   readonly targetCoverage?: TargetCoverageObservation;
   readonly sourceSelection?: SourceSelection;
   readonly completeEditReceipt?: true;
+}
+
+export function hasCompletionReceipt(report: ResultView): boolean {
+  return report.completeEditReceipt || report.parts.some(part => part.kind === "edit-receipt"
+    || part.kind === "text" && part.role === "receipt");
 }
 
 export function applicationFacts(parts: readonly ResultPart[] = []) {
@@ -275,10 +286,7 @@ export function applicationFacts(parts: readonly ResultPart[] = []) {
   return { callOutcome, fileWarning, canFold };
 }
 
-export type RequestOrigin = "recorded" | "trace";
-
 export interface FamilyProjection {
-  readonly allowsTraceInput?: boolean;
-  request(args: Json | undefined, origin?: RequestOrigin): RequestView;
+  request(args: Json | undefined, origin?: "recorded" | "incomplete"): RequestView;
   result(result: SuppliedToolResult, request?: RequestView): ResultView;
 }

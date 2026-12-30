@@ -1,8 +1,9 @@
-import { isDeepStrictEqual } from "node:util";
-import { shellCallOnly } from "../presentation.ts";
+import { hasResultContent } from "../presentation.ts";
 import type { EffectiveDeclaration, FamilyProjection, Json, JsonObject, OutputReceipt, RequestView, ResultView, SuppliedToolResult } from "../presentation.ts";
 import { activeControls, scalar, type Control } from "./control-options.ts";
 import { scopedShellFailure } from "./result.ts";
+import { firstPatchPath, parseRequestedPatch } from "../diff/formats.ts";
+import { toolView, type ToolView } from "../tool-view.ts";
 import { actionArguments, hasType, object, schemaProperty, type Schema } from "./schema.ts";
 
 interface RecordedCall {
@@ -15,19 +16,12 @@ interface RecordedCall {
   readonly isError?: boolean;
 }
 
-export type ActivityOutcome = Pick<ResultView, "process" | "reportedFailure" | "outputReceipt" | "termination">;
-
-interface Activity {
-  readonly request: RequestView;
-  readonly outcome: ActivityOutcome | undefined;
-}
-
 export interface CellView {
   readonly continuation: boolean;
-  readonly fallbackDetails: Json | undefined;
+  readonly notice?: string;
   readonly outcome: OutputReceipt | "stop-requested" | "terminated" | "failed" | undefined;
   readonly yielded: boolean;
-  readonly activity: ReadonlyMap<RecordedCall, Activity>;
+  readonly activity: ReadonlyMap<RecordedCall, ToolView>;
   readonly incomplete: boolean;
 }
 
@@ -61,55 +55,89 @@ function activityTraces(value: Json | undefined): Map<string, JsonObject | undef
   return traces;
 }
 
-interface MatchedTrace {
-  readonly input: Json | undefined;
-  readonly partial: boolean;
-  readonly result: SuppliedToolResult | undefined;
+// The parent and native ID identify a call. Defaults and wire wrappers are not its identity.
+function conflictingInput(saved: RequestView, other: RequestView, preview: boolean): boolean {
+  if ("sessionId" in saved && "sessionId" in other) return saved.sessionId !== null && other.sessionId !== null && saved.sessionId !== other.sessionId;
+  if (preview) return false;
+  if (saved.kind === "shell.launch" && other.kind === saved.kind) return saved.command !== null && other.command !== null && saved.command !== other.command;
+  if (saved.kind === "change.patch" && other.kind === saved.kind) return saved.text.trim() !== other.text.trim();
+  return "path" in saved && "path" in other && !!saved.path && !!other.path && saved.path !== other.path;
 }
 
-function matchedTrace(child: RecordedCall, trace: JsonObject | undefined): MatchedTrace | undefined {
-  if (!child.settled || trace?.status !== "done" || trace.name !== child.name
-      || (trace.preview !== undefined && typeof trace.preview !== "boolean") || trace.error !== undefined) return undefined;
-  const input = trace.input;
-  if (input !== undefined && (child.arguments !== undefined ? !isDeepStrictEqual(input, child.arguments)
-      : child.omittedBytes !== Buffer.byteLength(JSON.stringify(input)))) return undefined;
+function recoveredRequest(saved: RequestView, bytes: number, input: Json, candidate: RequestView, preview: boolean): RequestView {
+  if (candidate.kind === "uninterpreted") return saved;
+  const size = Buffer.byteLength(JSON.stringify(input));
+  if (size === bytes) return candidate;
+  const intent = "intent" in candidate && candidate.intent === "preview" ? { intent: "preview" as const } : {};
+  if (candidate.kind === "recorded") return preview && candidate.target
+    ? { ...candidate, target: { ...candidate.target, partial: true } } : candidate;
+  if (candidate.kind === "change.patch") {
+    // Pi counts the JSON envelope; the recorder may store only its input string.
+    const wrapped = object(input);
+    const alternate = typeof input === "string" ? { input }
+      : wrapped && Object.keys(wrapped).length === 1 && typeof wrapped.input === "string" ? wrapped.input : undefined;
+    if (alternate !== undefined && Buffer.byteLength(JSON.stringify(alternate)) === bytes) return candidate;
+    if (!preview && parseRequestedPatch(candidate)?.sections.length) return candidate;
+    const path = firstPatchPath(candidate.text);
+    return { kind: "recorded", action: "patch", ...intent, ...(path && { target: { path, partial: true } }) };
+  }
+  if (candidate.kind === "change.write") return { kind: "recorded", action: "write", ...intent, target: { path: candidate.path, partial: preview } };
+  if (candidate.kind === "change.replacements") {
+    const path = candidate.requestedEdits[0]?.path;
+    const partial = preview || !!candidate.incomplete || candidate.requestedEdits.some(edit => edit.path !== path);
+    return { kind: "recorded", action: "edit", ...intent, ...(path && { target: { path, partial } }) };
+  }
+  if (candidate.kind === "shell.launch" && candidate.command && saved.kind === "shell.launch") {
+    return { kind: "shell.launch", command: null, commandPreview: candidate.command };
+  }
+  if ("sessionId" in candidate) return { kind: "session.unknown", sessionId: candidate.sessionId };
+  return saved;
+}
 
-  // A truncated object can lose a trailing session ID. Even its surviving diagnostics may be foreign.
+function recordedView(child: RecordedCall, trace: JsonObject | undefined, projection: FamilyProjection): ToolView {
+  let request = projection.request(child.arguments, "recorded");
+  let report: ResultView | undefined;
+  const matched = child.settled && trace?.name === child.name && (trace.status === "done" || trace.status === "error");
+  if (matched) {
+    const input = trace.input;
+    const other = input !== undefined && input !== child.arguments ? projection.request(input) : undefined;
+    if (input !== undefined && other && child.omittedBytes !== undefined) {
+      request = recoveredRequest(request, child.omittedBytes, input, other, trace.preview === true);
+    }
+    if (!other || child.arguments === undefined || !conflictingInput(request, other, trace.preview === true)) {
+      report = traceReport(projection, request, trace, child.isError === true);
+    }
+  }
+  const phase = child.isError ? "failed" : child.settled ? "returned" : "unfinished";
+  return toolView({ name: child.name, phase, request, report });
+}
+
+function traceReport(projection: FamilyProjection, request: RequestView, trace: JsonObject, failed: boolean): ResultView | undefined {
   const delivery = object(trace.result);
-  const detailsLost = object(delivery?.details)?.trace_truncated === true;
-  const structuredLost = object(delivery?.structuredContent)?.trace_truncated === true;
-  const partial = trace.preview === true || detailsLost || structuredLost;
-  const details = detailsLost ? undefined : delivery?.details;
-  const structuredContent = structuredLost ? undefined : delivery?.structuredContent;
-  const failed = child.isError === true;
-  const agrees = failed ? delivery?.isError === true : delivery?.isError === undefined || delivery.isError === false;
-  const result = agrees && (details !== undefined || structuredContent !== undefined) ? {
-    content: [], isError: failed,
-    ...(details !== undefined ? { details } : {}),
-    ...(structuredContent !== undefined ? { structuredContent } : {}),
-  } : undefined;
-  return { input, partial, result };
-}
-
-function childOutcome(request: RequestView, projection: FamilyProjection, trace: MatchedTrace): ActivityOutcome | undefined {
-  const { result } = trace;
-  if (!result) return undefined;
-  if (!shellCallOnly(request) && request.kind !== "shell.launch" && request.kind !== "session.poll" && request.kind !== "session.send"
-      && request.kind !== "session.terminate" && request.kind !== "session.unknown") return undefined;
-  if (trace.partial || request.kind === "session.unknown") {
-    const target = "sessionId" in request ? request.sessionId : undefined;
-    return !result.isError && target !== null && scopedShellFailure(result, target) ? { reportedFailure: true } : undefined;
-  }
-
-  const { process, reportedFailure, outputReceipt, termination } = projection.result(result, request);
-  if (result.isError) {
-    if (process?.state !== "exited" || process.exitCode === 0 || (process.exitCode === undefined && !process.signal)) return undefined;
-    return { process };
-  }
-
-  if (!process && !reportedFailure && !outputReceipt && !termination) return undefined;
-  return { ...(process && { process }), ...(reportedFailure && { reportedFailure }),
-    ...(outputReceipt && { outputReceipt }), ...(termination && { termination }) };
+  if (!delivery || delivery.isError !== undefined && delivery.isError !== failed) return undefined;
+  const session = "sessionId" in request;
+  const detailsLost = object(delivery.details)?.trace_truncated === true;
+  const structuredLost = object(delivery.structuredContent)?.trace_truncated === true;
+  const lostChannel = detailsLost || structuredLost;
+  const preview = trace.preview != null && trace.preview !== false || lostChannel;
+  const details = session && detailsLost ? undefined : delivery.details;
+  const structuredContent = session && structuredLost ? undefined : delivery.structuredContent;
+  const keepText = !preview || request.kind.startsWith("change.") || request.kind === "recorded"
+    && (request.action === "patch" || request.action === "edit" || request.action === "write");
+  const content = keepText && Array.isArray(delivery.content) ? delivery.content.flatMap(item => {
+    const block = object(item);
+    return block?.type === "text" && typeof block.text === "string" ? [{ kind: "text" as const, text: block.text }] : [];
+  }) : [];
+  if (details === undefined && structuredContent === undefined && (!keepText || !Array.isArray(delivery.content))) return undefined;
+  const result = { content, isError: failed, ...(details !== undefined && { details }),
+    ...(structuredContent !== undefined && { structuredContent }) };
+  const report = projection.result(result, request);
+  if (!preview || !session && request.kind !== "shell.launch") return report;
+  // A shortened body says nothing about process state. A truncated channel may have lost the session identity.
+  const target = session ? request.sessionId : undefined;
+  const failure = target !== null && scopedShellFailure(result, target);
+  const process = !lostChannel || !session && report.process?.state === "exited" ? report.process : undefined;
+  return process || failure ? { parts: [{ kind: "original-content" }], ...(process && { process }), ...(failure && { reportedFailure: true }) } : undefined;
 }
 
 interface CellCall {
@@ -146,7 +174,7 @@ function cellRole(call: CellCall, marked: boolean, recorded: boolean): CellRole 
 
   // A marked delivery can stand in for a missing declaration, never override one.
   if (!declaration) {
-    if (!marked) return undefined;
+    if (!marked && !recorded) return undefined;
     if (typeof args.code === "string" && args.cell_id === undefined) return { kind: "program" };
   }
   const id = args.cell_id;
@@ -158,32 +186,6 @@ function cellRole(call: CellCall, marked: boolean, recorded: boolean): CellRole 
   return { kind: active.terminate === true ? "stop" : "continuation", id };
 }
 
-const progressFields = new Set(["cellId", "cell_id", "status", "traces", "droppedTraceCount", "codeMode"]);
-const resultFields = new Set([...progressFields, "statusPrefix", "nestedFailureSummary"]);
-
-const previewFields = new Set(["id", "name", "args", "status", "durationMs", "error", "cost"]);
-
-function callPreview(value: Json): boolean {
-  const call = object(value);
-  return !!call && typeof call.id === "string" && !!call.id && typeof call.name === "string" && !!call.name
-    && typeof call.args === "string"
-    && (call.status === "running" || call.status === "ok" || call.status === "error" || call.status === "cancelled")
-    && (call.durationMs === undefined || typeof call.durationMs === "number")
-    && (call.cost === undefined || typeof call.cost === "number")
-    && (call.error === undefined || typeof call.error === "string")
-    && Object.keys(call).every(key => previewFields.has(key));
-}
-
-// Remove only the progress channel. Other details still belong in the ordinary body fallback.
-function progressRemainder(details: JsonObject): JsonObject | undefined {
-  const previews = Array.isArray(details.calls) && details.calls.every(callPreview);
-  const traces = typeof details.cellId === "string" && !!details.cellId && details.status === "running"
-    && Array.isArray(details.traces) && (details.codeMode === undefined || details.codeMode === true);
-  if (!previews && !traces) return details;
-  const rest = Object.entries(details).filter(([key]) => !(previews && key === "calls") && !(traces && progressFields.has(key)));
-  return rest.length ? Object.fromEntries(rest) : undefined;
-}
-
 export function projectCell(call: CellCall, result: SuppliedToolResult,
   recorded: { readonly calls: readonly RecordedCall[]; readonly complete: boolean } | undefined,
   compile: (declaration: EffectiveDeclaration | undefined, name?: string) => FamilyProjection): CellView | undefined {
@@ -192,29 +194,28 @@ export function projectCell(call: CellCall, result: SuppliedToolResult,
   if (!role) return undefined;
   const continuation = role.kind !== "program";
   const target = continuation ? role.id : details?.cellId;
-  if (target !== undefined && [details?.cellId, details?.cell_id].some(id => id !== undefined && id !== target)) return undefined;
-
+  if (target !== undefined && [details?.cellId, details?.cell_id].some(id => id != null && id !== target)) return undefined;
   const identified = typeof details?.cellId === "string" && !!details.cellId;
   if (call.partial) {
-    if (role.kind === "uncertain" || !details || result.isError || (!call.declaration && !identified)) return undefined;
-    const fallbackDetails = progressRemainder(details);
-    if (fallbackDetails === details) return undefined;
-    return { continuation, outcome: undefined, yielded: false, activity: new Map(), incomplete: false, fallbackDetails };
+    if (role.kind === "uncertain" || result.isError || (!call.declaration && !identified)
+      || hasResultContent(result.content) || typeof details?.progress !== "string" || !details.progress.trim()) return undefined;
+    return { continuation, outcome: undefined, yielded: false, activity: new Map(), incomplete: false, notice: details.progress };
   }
 
-  // Recorded children belong to the invocation even when the runner has no cell protocol.
+  const scriptError = details?.scriptError;
+  const message = typeof scriptError === "string" ? scriptError : object(scriptError)?.message;
   const protocol = role.kind !== "uncertain" && identified && details.codeMode === true
     && (details.status === "result" || details.status === "yielded" || details.status === "terminated") ? details : undefined;
-  if (!protocol && (!recorded || !call.declaration)) return undefined;
+  if (!protocol && !scriptError && !recorded?.calls.length) return undefined;
 
-  const outcome = !protocol ? undefined : result.isError || protocol.scriptError ? "failed"
+  const outcome = scriptError ? "failed" : !protocol ? undefined : result.isError ? "failed"
     : protocol.status === "terminated" ? "terminated"
     : role.kind === "stop" ? "stop-requested"
     : cellOutput(protocol, result);
-  const activity = new Map<RecordedCall, Activity>();
+  const activity = new Map<RecordedCall, ToolView>();
   let incomplete = recorded?.complete === false;
   if (recorded?.calls.length) {
-    const traces = activityTraces(protocol?.traces);
+    const traces = activityTraces(details?.traces);
     const seen = new Set<string>(), duplicates = new Set<string>();
     for (const { id } of recorded.calls) {
       if (seen.has(id)) duplicates.add(id);
@@ -225,21 +226,9 @@ export function projectCell(call: CellCall, result: SuppliedToolResult,
         incomplete = true;
         continue;
       }
-      const projection = compile(child.declaration, child.name);
-      const omission = child.omittedBytes === undefined ? undefined : "recorded";
-      const retained = projection.request(child.arguments, omission);
-      // A family label can survive omission even when the choice of operation cannot.
-      const trace = !omission || projection.allowsTraceInput
-        ? matchedTrace(child, traces.get(child.id)) : undefined;
-      const candidate = omission && trace?.input !== undefined ? projection.request(trace.input, "trace") : undefined;
-      const recognized = candidate && candidate.kind !== "uninterpreted" && candidate.kind !== "session.unknown"
-        ? candidate : undefined;
-      // A partial trace can restrict a known launch to the call alone, but cannot add command or control values.
-      const request = recognized && (!trace?.partial || shellCallOnly(recognized)) ? recognized : retained;
-      const outcome = trace ? childOutcome(candidate ?? retained, projection, trace) : undefined;
-      activity.set(child, { request, outcome });
+      activity.set(child, recordedView(child, traces.get(child.id), compile(child.declaration, child.name)));
     }
   }
   return { continuation, outcome, yielded: protocol?.status === "yielded", activity, incomplete,
-    fallbackDetails: protocol && !result.isError && Object.keys(protocol).every(key => resultFields.has(key)) ? undefined : result.details };
+    ...(!hasResultContent(result.content) && typeof message === "string" && message.trim() && { notice: message }) };
 }

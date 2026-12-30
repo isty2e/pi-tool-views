@@ -62,6 +62,29 @@ SHALL retain independently usable facts without substituting a current schema.
 - **THEN** each call uses the declaration from Pi’s projection of its own branch prefix
 - **AND** the original visible entries still supply the requests and results
 
+### Requirement: Restoring a compacted session
+
+On open or a move in the session tree, Tool Views SHALL resolve saved calls and
+results from the history Pi keeps for the selected view. A summarized call
+MUST NOT compete with a restored call solely because they share an ID.
+Compaction during a live session SHALL NOT by itself invalidate a mounted card.
+
+#### Scenario: A kept turn begins before the checkpoint
+
+- **WHEN** Pi retains a tool call and its result from the turn before compaction
+- **THEN** the restored card can use both, including the declaration in force at the call
+
+#### Scenario: A tree visit crosses a checkpoint
+
+- **WHEN** the user visits a turn before compaction and then returns to the latest turn
+- **THEN** Pi’s retained calls can use their own results just as on a fresh open
+- **AND** the visit does not carry a summarized call’s result over to a namesake
+
+#### Scenario: Compaction follows a live call
+
+- **WHEN** a mounted call is outside the newly retained history but Pi has not rebuilt the transcript
+- **THEN** compaction alone neither clears the card nor prevents a correction to its result
+
 ### Requirement: Stable ownership
 
 A Pi-owned card SHALL stay with its confirmed invocation and any pinned
@@ -112,7 +135,7 @@ removing a rival or appending an unrelated call SHALL NOT establish a link.
 
 - **GIVEN** a direct read of `a.ts` and a retained child read of `b.ts` with the same ID
 - **WHEN** the renderer receives a copy of the direct input and a reliable result for that placement, without a link to a stored call
-- **THEN** the card and keyboard inspector show the supplied input and result in the general view
+- **THEN** the card can format its own request and result, and both remain available for inspection
 - **AND** neither adopts `b.ts`, the child’s status or a declaration from either candidate
 
 ### Requirement: Delivery isolation
@@ -333,6 +356,15 @@ choices or authorizing more request interpretation.
 - **THEN** the inspector lists them once and follows the selected placement while open
 - **AND** separate invocations and distinct local results remain separately inspectable
 
+### Requirement: Result preview and expansion
+
+A bounded text result preview SHALL offer expansion when it omits output. It MAY stop before counting all rows and omit the row count. Expanding SHALL show the full formatted result from the same card.
+
+#### Scenario: A long source preview is resized
+
+- **WHEN** a user narrows a head preview and then expands the result
+- **THEN** the preview fits the requested number of rows and the expanded view includes the previously hidden source
+
 ### Requirement: Inspection list summaries
 
 Each numbered entry in `/tool-views inspect` SHALL show the current Tool Views
@@ -365,7 +397,23 @@ include a result excerpt.
 
 ### Requirement: Preserve unambiguous roles across optional additions
 
-Tool Views SHALL select views from the declaration, request and result. A tool name MAY disambiguate compatible inputs but MUST NOT suffice alone or override conflicts. Extension identity and prose MUST NOT determine shell or code cell actions or encoding. Unused optional fields SHALL preserve session, compound web and patch views unless they compete for a role or a default could change the action. Field names alone MUST NOT resolve conflicting payloads.
+Tool Views SHALL use the declaration available at the call and the supplied
+request and result. When the declaration is missing or uninformative, a known
+tool name can identify a family or fixed action. The name alone MUST NOT establish
+a target, resolve conflicting inputs or prove execution. Extension identity and
+help text MUST NOT determine shell or code cell actions or encoding. An unrelated
+option SHALL NOT suppress a recognizable action.
+
+#### Scenario: A familiar call has no declaration
+
+- **WHEN** Pi restores an `apply_patch` invocation with a recognizable patch but no declaration
+- **THEN** the card can show the requested diff without showing the argument envelope
+- **AND** this interpretation alone does not authorize reading local files
+
+#### Scenario: The tool is unknown but the result contains a diff
+
+- **WHEN** an unfamiliar tool supplies a readable structured diff
+- **THEN** the card can show the change without claiming that the tool applied it
 
 #### Scenario: An optional annotation accompanies a patch declaration
 
@@ -389,9 +437,9 @@ Tool Views SHALL select views from the declaration, request and result. A tool n
 
 #### Scenario: An omitted option refers to another declaration
 
-- **WHEN** a reference or conditional rule can hide a non-neutral default for that option
-- **THEN** the card withholds the action that depends on the omission, but preserves independent web operations
-- **AND** a shared reference to a known default-free declaration does not by itself prevent an action
+- **WHEN** an omitted session control could select a different action through a non-neutral default
+- **THEN** the card withholds the action that depends on it
+- **AND** an unrelated option or a reference to a known default-free declaration does not by itself prevent an action
 
 #### Scenario: Equivalent control declarations
 
@@ -406,12 +454,12 @@ Tool Views SHALL select views from the declaration, request and result. A tool n
 #### Scenario: A launch has time controls
 
 - **WHEN** a shell launch supplies a timeout or attachment wait
-- **THEN** the request projection keeps them separate, converts only known units and declines to identify a launch with an invalid duration or an ambiguous declared timeout
+- **THEN** the card keeps them separate, converts only known units and omits unusable durations without losing the command
 
 #### Scenario: A control could change the action
 
-- **WHEN** a control violates its declared constraints, a required field is missing, or an inactive option could implicitly select a different action
-- **THEN** the card does not attribute an action or a delivery receipt to that request
+- **WHEN** an invalid or missing control leaves the choice between actions unresolved
+- **THEN** the card withholds that action and any receipt that depends on it
 
 #### Scenario: Command and interpreter evidence differ
 
@@ -423,14 +471,85 @@ Tool Views SHALL select views from the declaration, request and result. A tool n
 - **WHEN** a recognized launch omits its interpreter and a default selects another syntax or the declared choices exclude Bash-compatible shells
 - **THEN** the command remains visible without assuming Bash syntax
 
+### Requirement: Formatted tool results and inspection
+
+The formatted result SHALL use independently readable fields and items even when siblings are incomplete or unfamiliar. It SHALL NOT substitute or append a dump of unrecognized metadata. Text returned as output remains distinct from metadata.
+The inspector SHALL show the text and metadata supplied to the selected card independently of preview limits.
+
+#### Scenario: Two files have different reports
+
+- **WHEN** an aggregate diff identifies one file and a separate file report describes another
+- **THEN** both changes are available and a repeated report for the first file need not appear twice
+- **AND** a failure reported for another path remains visible even without a list of successful files
+
+#### Scenario: A search omits optional fields
+
+- **WHEN** one search hit lacks a score and another supplies an extra internal field
+- **THEN** the card keeps the usable hits without inventing a score or printing the internal field
+- **AND** missing results alone do not establish that the search returned no matches
+
+#### Scenario: Inspect a formatted result
+
+- **WHEN** the user opens the result view for a card with supplied text and metadata
+- **THEN** the inspector includes the original text and available details and structured content independently of the preview limit
+
+#### Scenario: Inspect a card without a result
+
+- **WHEN** the selected card has received no result
+- **THEN** the inspector describes what the card received without making a claim about the tool’s execution
+
+### Requirement: Reported file changes
+
+Tool Views SHALL distinguish requested changes, previews, reported effects and
+failures. A successful tool return alone MUST NOT turn a request into an applied
+change. The title MAY report application when the tool confirms it for the call
+or reports changes covering the requested files. Conflicting, partial or negative
+reports SHALL prevent an unqualified success. The same rules apply to a recorded
+activity and a card with the same information.
+
+#### Scenario: A result confirms only one of two changes
+
+- **WHEN** a two-file patch returns a structured diff for one file and no overall confirmation
+- **THEN** the card shows the reported change for that file without calling the whole patch applied
+- **AND** if the tool also confirms success for the whole patch, the short file list does not negate that confirmation
+
+#### Scenario: A report names the destination of a move
+
+- **WHEN** the tool reports a change to the destination of the only requested move
+- **THEN** the report can confirm that change without also naming the old path
+
+#### Scenario: A preview contains a diff
+
+- **WHEN** a dry run returns a diff and no explicit report of application
+- **THEN** the card describes a preview, even if the tool finished successfully
+
+#### Scenario: The request body is missing
+
+- **WHEN** a recorded patch has no saved input and the only change its result reports is the creation of one file
+- **THEN** the activity names the created file without inventing the patch body
+
+#### Scenario: The result names files but does not confirm the whole patch
+
+- **WHEN** a recorded patch has no saved input and reports one new file and another changed file without confirming the whole patch
+- **THEN** the activity reports two changed files without describing both as new or the whole patch as applied
+
+#### Scenario: Two encodings describe the same change
+
+- **WHEN** a tool repeats the same edit in a numbered report and a unified diff
+- **THEN** the formatted card need not repeat the raw diff
+- **AND** a separate diagnostic or a different change remains available
+
 ### Requirement: Independent facts in partial tool cards
 
-Tool Views SHALL preserve an action established by a recorded invocation and its declaration when arguments were omitted. It SHALL determine targets, outcomes and displayable content independently. A missing or unusable value MUST NOT imply zero, false, empty output, a successful change or a match. A trace MAY supply compatible facts for a uniquely matched activity but MUST NOT be required for recognition.
+Tool Views SHALL preserve each known action, target and outcome independently
+of missing arguments or output. Missing data MUST NOT imply zero, false, empty
+output, a successful change or a match. A trace MAY supplement a uniquely matched
+recorded activity. It MUST NOT be required to recognize that activity.
 
 #### Scenario: Resume without command text
 
 - **WHEN** a completed shell launch has a recorded argument size but no command or trace
-- **THEN** the activity reports the run without inventing a command or exit code
+- **THEN** the activity identifies the launch without inventing a command, exit code or success mark
 
 #### Scenario: A trace complements a recording
 
@@ -439,41 +558,37 @@ Tool Views SHALL preserve an action established by a recorded invocation and its
 
 #### Scenario: A clipped trace still identifies a failed call
 
-- **WHEN** a uniquely matched final trace is marked as a preview but retains a nonblank shell failure for the recorded invocation
-- **THEN** the activity reports the failure without borrowing input, process state, receipts or a body from the preview
-- **AND** a session-specific failure needs a matching session in the recorded request, not a session inferred from the preview
+- **WHEN** a uniquely matched launch has a shortened preview and a reported exit code of 1
+- **THEN** the activity reports the failure and exit code even if the command is missing
+- **AND** any shortened command is marked as a preview and cannot supply full source
+
+#### Scenario: A trace and a recording use different input formats
+
+- **WHEN** the recorded patch wraps the input string and the matching trace supplies it directly
+- **THEN** the wrapper difference does not hide the patch or its outcome
+- **AND** a byte count alone establishes neither identity nor content
 
 #### Scenario: A launch carries additional data
 
-- **WHEN** an open declaration permits the supplied command and controls and the remaining input is unrelated data
-- **THEN** the extra data does not erase an established launch, an attributable failure or a confirmed exit
-- **AND** the trace does not reconstruct the command from a partially understood input
-- **AND** an undeclared key does not select a mode or establish a session just because another declaration uses that spelling
-- **AND** an empty command string counts as supplied when the declaration permits it
+- **WHEN** a command includes an unrelated option or an unusable wait
+- **THEN** the command and its reported exit remain available without displaying an invalid duration
+- **AND** a permitted empty command counts as supplied
 
-#### Scenario: A compatible option cannot be displayed as a control
+#### Scenario: A supplemental input contradicts the recording
 
-- **WHEN** the declared shell input permits an explicit option or a default that Tool Views cannot use as a duration or interpreter
-- **THEN** an attributable call failure survives without converting that value to a time or assuming command syntax
-- **AND** unchecked restrictions may leave several alternatives possible without proving that more than one matches
-- **AND** a different array or object reference after replay is not evidence of different content
-
-#### Scenario: A recorded run has unresolved controls
-
-- **WHEN** a fixed launch permits a negative control default and neither the recording nor a compatible trace confirms a usable override
-- **THEN** the card retains the run and any attributable call failure, without displaying a process outcome or a success mark
-- **AND** a valid override allows process reporting even when extra input hides the command
-
-#### Scenario: A supplemental input contradicts the launch
-
-- **WHEN** a matching byte count hides a missing required value, a violated control constraint, a competing action or an extra field on a closed declaration
-- **THEN** neither the input nor the report that depends on it supplements the recording
+- **WHEN** a trace supplies a different session ID or a different complete command from the recorded request
+- **THEN** its report does not supplement that request
 
 #### Scenario: A trace report lost fields
 
-- **WHEN** a trace marks a result channel itself as truncated and may have dropped the session identifier
-- **THEN** that channel provides no facts and neither channel establishes process state or a receipt
-- **AND** an intact channel can still establish a failure attributable to the recorded call
+- **WHEN** a session report is truncated and could have lost a conflicting session ID
+- **THEN** the card does not infer a session receipt or process state from it
+- **AND** a separately attributable failure remains visible
+
+#### Scenario: A saved read preview is shorter than the returned text
+
+- **WHEN** only the first two lines of a recorded read survive in the preview
+- **THEN** the activity does not use those two lines to infer the last line of the read
 
 #### Scenario: A saved child has only a call renderer
 
@@ -486,10 +601,10 @@ Tool Views SHALL preserve an action established by a recorded invocation and its
 - **WHEN** the declaration permits both sending input and checking output and the arguments were not retained
 - **THEN** the activity identifies the session family without choosing either action
 
-#### Scenario: A trace cannot choose a mode
+#### Scenario: A shortened session input cannot choose a mode
 
-- **WHEN** the missing arguments could have selected different operations or modes and a trace matches the recorded byte count
-- **THEN** the card preserves only the action or family already established without those arguments
+- **WHEN** a recording omits the input and the trace retains only a shortened session request
+- **THEN** the card can show the session number without guessing whether the call sent input or checked output
 
 #### Scenario: A live final report has an additional channel
 
@@ -542,19 +657,33 @@ For an attributed shell session, Tool Views SHALL distinguish checking output, s
 - **WHEN** the request specifies only the session and the active stop switch, and the final result reports an earlier exit
 - **THEN** the card distinguishes that outcome from a newly requested stop
 
-#### Scenario: Additional input makes the action uncertain
+#### Scenario: A launch has no reliable process state
 
-- **WHEN** a stop request also supplies an empty input or a wait, or a session request supplies an unknown option
-- **THEN** the card identifies the session without claiming a specific action
+- **WHEN** a recording retains only a launch and a session number, or reports both running and exited
+- **THEN** the title does not mark the process as running or successfully completed
+- **AND** a complete successful command result with no process fields can still show that the call returned
 
-#### Scenario: Inactive options on an explicit stop
+#### Scenario: A stop reports a nonzero exit
 
-- **WHEN** only known nullable options accompany an explicit stop as null, regardless of wording about accepted combinations
-- **THEN** the card identifies the stop request without assuming the tool accepted it
+- **WHEN** a successful stop request reports that the process had already exited with a nonzero code
+- **THEN** the exit code does not make the stop request a failure
+
+#### Scenario: Stop and input conflict
+
+- **WHEN** a stop request also supplies a text input, even an empty one
+- **THEN** the card identifies the session without choosing an action
+
+#### Scenario: A stop includes a wait or an unrelated option
+
+- **WHEN** an explicit stop includes a valid wait or a display option without supplying input
+- **THEN** the card identifies the stop request without assuming the process stopped
 
 ### Requirement: Preserve individual web requests
 
-Tool Views SHALL show each recognized operation in a compound web call, including a single operation and repeated targets. It SHALL flag unrecognized or incomplete input separately without claiming an exact operation count or attributing ambiguous results to individual operations. Empty sections and known presentation options MUST NOT create actions.
+Tool Views SHALL show each recognized operation in a compound web call,
+including a single operation and repeated targets. It MUST NOT attribute
+ambiguous results to individual operations. Empty sections, unknown fields
+and display options MUST NOT create actions or extra input rows.
 
 #### Scenario: Search and image search share a query
 
@@ -564,19 +693,13 @@ Tool Views SHALL show each recognized operation in a compound web call, includin
 #### Scenario: A request is only partly understood
 
 - **WHEN** a supported operation accompanies an unknown section or an incomplete sibling
-- **THEN** the card keeps the supported operation and indicates the other input while retaining the result for the call
+- **THEN** the card shows the supported operation without adding a placeholder for the other input
+- **AND** the inspector retains the supplied arguments
 
-#### Scenario: A web option has a restricted set of values
+#### Scenario: A web option has an unusable value
 
-- **WHEN** a search accompanies an option outside its declared choices or an unresolved implicit option
-- **THEN** the search remains visible and the option is marked as additional input
-- **AND** equivalent choices in a nullable wrapper retain their meaning
-
-#### Scenario: A strict wrapper retains an empty settings default
-
-- **WHEN** a web declaration adds a required nullable setting to an otherwise empty default object
-- **THEN** the default can remain inactive without supplying the setting
-- **AND** an explicitly supplied object missing that required key is still incomplete
+- **WHEN** a search has an invalid domain filter or an open request has an invalid line number
+- **THEN** the query or page remains visible without the unusable modifier
 
 ### Requirement: Output delivery on continuation cards
 
@@ -624,12 +747,12 @@ A standalone code cell result SHALL show the nested activity recorded for that i
 #### Scenario: An unrelated tool reuses a program name
 
 - **WHEN** the declaration is incompatible with program execution despite a familiar name
-- **THEN** its details remain available even if they resemble a running cell update
+- **THEN** its details remain available in the inspector even if they resemble a running cell update
 
 #### Scenario: Progress is not output
 
-- **WHEN** a running program reports call previews or running traces alongside other details
-- **THEN** the card keeps the other details without listing progress as output or inventing child activity
+- **WHEN** a running program reports a progress message alongside call previews or running traces, without a result body
+- **THEN** the card can show the message without treating it as returned output or inventing child activity
 
 #### Scenario: The runner does not report a cell identifier
 
@@ -638,7 +761,7 @@ A standalone code cell result SHALL show the nested activity recorded for that i
 
 #### Scenario: The continuation target is known but its action is uncertain
 
-- **WHEN** a declared continuation has a target outside the declared constraints, conflicting controls, missing required values, an unknown active option or a possible implicit stop
+- **WHEN** a declared continuation has a target outside the declared constraints, conflicting action controls, a missing required control or a possible implicit stop
 - **THEN** the card keeps the original result and independently recorded activity without inferring a stop or delivery receipt
 
 #### Scenario: Historical continuation without a declaration

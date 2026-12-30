@@ -111,6 +111,16 @@ test("declaration-bound query results keep optional and malformed neighbors part
     results: { type: "array", items: { type: "object", properties: { url: { type: "string" }, title: { type: "string" } } } },
   } } } } } };
   const projection = compileProjection(declaration);
+  const empty = projection.result({ content: [{ kind: "text", text: JSON.stringify({ queries: [] }) }], isError: false });
+  assert.ok(empty.parts.some(p => p.kind === "text" && p.text === "No results"));
+  const failed = projection.result({ content: [{ kind: "text", text: JSON.stringify({ queries: [], error: true }) }], isError: false });
+  assert.equal(failed.reportedFailure, true);
+  assert.ok(!failed.parts.some(p => p.kind === "text" && p.text === "No results"));
+  const outage = projection.result({ content: [], structuredContent: { queries: [], error: { message: "offline" } }, isError: false });
+  assert.ok(outage.parts.some(p => p.kind === "notice" && p.text === "offline"));
+  assert.ok(!outage.parts.some(p => p.kind === "text" && p.text === "No results"));
+  const unknown = projection.result({ content: [{ kind: "text", text: JSON.stringify({ queries: [{ debug: true }] }) }], isError: false });
+  assert.ok(!unknown.parts.some(p => p.kind === "text" && p.text === "No results"));
   const output = { responseId: "stored-id", queries: [
     { query: "one", answer: "first answer", results: [{ url: "https://example.com/", title: "Source" }] },
     { query: "two", error: "original producer error" }, { query: "three" }, { query: 7, answer: "uninterpretable neighbor" },
@@ -121,16 +131,18 @@ test("declaration-bound query results keep optional and malformed neighbors part
   const queries = view.parts.find(part => part.kind === "query-results");
   assert.ok(queries?.kind === "query-results");
   if (queries?.kind === "query-results") {
-    assert.deepEqual(queries.items.map(item => item.query), ["one", "two", "three"]);
+    assert.deepEqual(queries.items.map(item => item.query), ["one", "two", "three", undefined]);
     assert.equal(queries.items[1]?.error, "original producer error");
     assert.equal(queries.items[2]?.answer, undefined);
   }
   assert.ok(view.parts.some(part => part.kind === "original-content" && (!part.indexes || part.indexes.includes(1))));
-  assert.ok(view.parts.some(part => part.kind === "original-content" && (!part.indexes || part.indexes.includes(0))));
+  assert.ok(!view.parts.some(part => part.kind === "original-content" && (!part.indexes || part.indexes.includes(0))));
   const request = projection.request({ queries: ["one", "two", "three"] });
   const allocated = present(request, view);
   assert.equal(allocated.items.length, 3);
   assert.ok(allocated.items[1]?.kind === "web" && allocated.items[1].observation?.error === "original producer error");
+  const unassigned = allocated.remainder.context.find(part => part.kind === "query-results");
+  assert.deepEqual(unassigned?.items, [{ answer: "uninterpretable neighbor" }]);
   const undeclared = compileProjection({ description: declaration.description, input: declaration.input }).result(result);
   assert.ok(!undeclared.parts.some(part => part.kind === "query-results"));
 
@@ -142,10 +154,25 @@ test("declaration-bound query results keep optional and malformed neighbors part
   assert.deepEqual(items.map(item => item.kind === "web" ? item.observation : undefined),
     [{ query: "one", sources: [] }, { query: "two" }, undefined]);
 
-  const annotated = { queries: [{ query: "one", answer: "available answer" }], producerNote: "unclassified material" };
-  const retained = projection.result({ isError: false, content: [{ kind: "text", text: JSON.stringify(annotated) }], structuredContent: annotated });
-  assert.ok(retained.parts.some(part => part.kind === "query-results"));
-  assert.ok(retained.parts.some(part => part.kind === "original-content" && (!part.indexes || part.indexes.includes(0))));
+  const one = { query: "one", answer: "available answer", results: [{ url: "https://example.com/" }] };
+  const annotated = { queries: [{ ...one, score: 0, results: [{ ...one.results[0], debug: true }] }], internalId: 382 };
+  const expected = { kind: "query-results", items: [{ query: one.query, answer: one.answer, sources: one.results }] };
+  const content = [{ kind: "text" as const, text: JSON.stringify(annotated) }];
+  const single = { queries: [one] };
+  for (const structuredContent of [single, annotated]) {
+    const view = projection.result({ isError: false, content, structuredContent });
+    assert.deepEqual(view.parts, [expected]);
+  }
+  const other = { queries: [{ ...one, answer: "another answer" }] };
+  const competing = projection.result({ isError: false, content, structuredContent: other });
+  assert.deepEqual(competing.parts.flatMap(part => part.kind === "query-results" ? part.items.map(item => item.answer) : []),
+    ["another answer", "available answer"]);
+  const partial = { queries: [{ answer: "answer only", results: [{ title: "no URL", debug: true }, { snippet: "snippet" }] },
+    { query: "two", results: [{ debug: true }] }], error: "partial outage" };
+  const kept = projection.result({ isError: false, content: [{ kind: "text", text: JSON.stringify(partial) }] }, request);
+  assert.deepEqual(kept.parts, [{ kind: "query-results", items: [
+    { answer: "answer only", sources: [{ title: "no URL" }, { snippet: "snippet" }] }, { query: "two" },
+  ] }, { kind: "notice", severity: "error", text: "partial outage", origin: "producer" }]);
 });
 
 test("move destinations and image-query aliases are not treated as uniquely attributable", () => {
@@ -164,10 +191,9 @@ test("move destinations and image-query aliases are not treated as uniquely attr
   assert.ok(web.items.every(item => item.kind === "web" && item.observation === undefined));
   assert.equal(web.remainder.context.length, 1);
 
-  const partial = present({ kind: "web.compound", actions: [{ kind: "search", query: "single" }], additionalInputs: ["video_query"] },
-    { parts: [{ kind: "query-results", items: [{ query: "single", answer: "could belong to either" }] }] });
-  assert.deepEqual(partial.items, [{ kind: "web", action: { kind: "search", query: "single" } },
-    { kind: "additional-input", field: "video_query" }]);
+  const partial = present({ kind: "web.compound", actions: [{ kind: "search", query: "single" }] },
+    { parts: [{ kind: "query-results", items: [{ query: "single", answer: "separate observation" }] }] });
+  assert.deepEqual(partial.items, [{ kind: "web", action: { kind: "search", query: "single" } }]);
   assert.equal(partial.remainder.context[0]?.kind, "query-results");
 });
 

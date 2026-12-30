@@ -9,7 +9,6 @@ export function operationTitle(operation: OperationView): { readonly label: stri
     return { label, ...(operation.path ? { target: operation.path + (operation.moveTo ? ` → ${operation.moveTo}` : "") } : {}) };
   }
   if (operation.kind === "fetch") return { label: "Fetch", target: operation.url };
-  if (operation.kind === "additional-input") return { label: "Other input", target: operation.field };
   const action = operation.action;
   switch (action.kind) {
     case "search": return { label: "Search", target: action.query };
@@ -30,7 +29,7 @@ export function queryObservationLines(observation: QueryObservation, width: numb
     ...(!answer && !error && observation.sources?.length === 0
       ? wrap("No sources returned", width).map(line => theme.fg("dim", line)) : []),
     ...(observation.sources?.flatMap(source => [
-      ...wrap(source.title?.trim() ? `${source.title} · ${source.url}` : source.url, width),
+      ...(source.title || source.url ? wrap([source.title, source.url].filter(Boolean).join(" · "), width) : []),
       ...(source.snippet?.trim() ? wrap(source.snippet, width) : []),
     ]) ?? []),
   ];

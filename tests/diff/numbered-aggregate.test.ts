@@ -31,6 +31,30 @@ test("reported numbered regions with restarting positions render without invente
   }
 });
 
+test("plain context uses old positions and advances new positions only within a known region", () => {
+  const input = " 9 head\n-10 gone\n 11 middle\n-12 before\n+11 after\n 13 tail\n 14 next\n+14 more\n   ...\n 27 distant";
+  const plan = buildDiffPresentation({ kind: "uninterpreted" }, reported(input));
+  const sections = plan.units[0]?.sections;
+  assert.equal(sections?.length, 1);
+  const section = sections[0]!;
+  assert.ok(section.kind === "hunks");
+  const blocks = section.hunks.flatMap(hunk => hunk.blocks);
+  const context = blocks.filter(block => block.kind === "context");
+  assert.equal(blocks.filter(block => block.kind === "gap").length, 1);
+  assert.deepEqual(context.map(row => [row.oldLine1, row.newLine1]), [[9, 9], [11, 10], [13, 12], [14, 13], [27, undefined]]);
+});
+
+test("leading context distinguishes a restart from an omitted region and a deletion", () => {
+  const hunks = (input: string) => buildDiffPresentation({ kind: "uninterpreted" }, reported(input)).units[0]!.sections
+    .flatMap(section => section.kind === "hunks" ? section.hunks : []);
+  const restarted = hunks(" 5 keep\n-6 gone\n+1 first\n 1 next");
+  assert.deepEqual(restarted.map(h => h.blocks.map(b => b.kind)), [["context", "change"], ["change", "context"]]);
+  const skipped = hunks(" 1 head\n+10 new\n 10 tail")[0]!.blocks;
+  assert.deepEqual(skipped.map(b => b.kind), ["context", "gap", "change", "context"]);
+  const removed = hunks(" 9 head\n-10 gone\n 11 tail")[0]!.blocks;
+  assert.deepEqual(removed.filter(b => b.kind === "context").map(b => b.newLine1), [9, 10]);
+});
+
 test("invalid numbered data remains available as supplied raw text", () => {
   const input = "-1 old\n+1 new\n-1 another\nunknown row";
   const plan = buildDiffPresentation({ kind: "uninterpreted" }, reported(input));

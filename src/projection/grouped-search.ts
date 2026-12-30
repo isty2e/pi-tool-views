@@ -1,43 +1,28 @@
 import type { Json, ReportedLocation, ResultPart, SuppliedToolResult } from "../presentation.ts";
-import { object, stringAt } from "./schema.ts";
+import { object } from "./schema.ts";
 
 function positive(value: Json | undefined): number | undefined {
 	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 export function groupedSearchParts(result: SuppliedToolResult): readonly ResultPart[] | undefined {
-	const details = object(result.details);
-	if (details?.groupByFile !== true || !Array.isArray(details.matchLocations)
-		|| details.matchLocations.length === 0 || details.matchCount !== details.matchLocations.length) return undefined;
-	const expected = new Map<string, number[]>();
-	for (const value of details.matchLocations) {
-		const entry = object(value), path = entry && stringAt(entry, "file"), line = entry && positive(entry.line);
-		if (!path || line === undefined) return undefined;
-		const lines = expected.get(path) ?? [];
-		lines.push(line);
-		expected.set(path, lines);
-	}
+	const details = object(result.details) ?? {};
+	if (details.groupByFile === false) return undefined;
 
-	const decoded = new Map<string, readonly ReportedLocation[]>();
-	for (const content of result.content) {
-		if (content.kind !== "text") continue;
-		for (const supplied of content.text.matchAll(/[^\r\n]*(?:\r\n|\n|\r|$)/g)) {
-			const text = supplied[0].replace(/\r\n$|[\r\n]$/, "");
-			const match = /^(.+) \((\d+)\): (L\d+:\d+(?:, L\d+:\d+)*)$/.exec(text);
-			if (!match || !expected.has(match[1]!)) continue;
-			const path = match[1]!, expectedLines = expected.get(path)!;
-			const positions = match[3]!.split(", ").map(position => /^L(\d+):(\d+)$/.exec(position)!);
-			if (decoded.has(path) || Number(match[2]) !== expectedLines.length || positions.length !== expectedLines.length) return undefined;
-			const locations: ReportedLocation[] = [];
-			for (const [index, position] of positions.entries()) {
-				const line = positive(Number(position[1])), character = positive(Number(position[2]));
-				if (line === undefined || character === undefined || line !== expectedLines[index]) return undefined;
-				locations.push({ target: { kind: "file", path }, line, indexBase: 1, character, characterUnit: "unreported" });
-			}
-			decoded.set(path, locations);
+	const decode = (text: string): ReportedLocation[] | undefined => {
+		const match = /^(.+) \((\d+)\): (L\d+:\d+(?:, L\d+:\d+)*)$/.exec(text);
+		if (!match) return undefined;
+		const path = match[1]!;
+		const positions = match[3]!.split(", ");
+		if (Number(match[2]) !== positions.length) return undefined;
+		const locations: ReportedLocation[] = [];
+		for (const position of positions) {
+			const [line, character] = position.slice(1).split(":").map(value => positive(Number(value)));
+			if (line === undefined || character === undefined) return undefined;
+			locations.push({ target: { kind: "file", path }, line, indexBase: 1, character, characterUnit: "unreported" });
 		}
-	}
-	if (decoded.size !== expected.size) return undefined;
+		return locations;
+	};
 
 	const parts: ResultPart[] = [];
 	const skip = typeof details.skip === "number" && Number.isSafeInteger(details.skip) && details.skip >= 0 ? details.skip : undefined;
@@ -66,14 +51,14 @@ export function groupedSearchParts(result: SuppliedToolResult): readonly ResultP
 			const line = supplied[0];
 			if (!line) continue;
 			const text = line.replace(/\r\n$|[\r\n]$/, "");
-			const match = /^(.+) \((\d+)\): (L\d+:\d+(?:, L\d+:\d+)*)$/.exec(text);
-			const locations = match && decoded.get(match[1]!);
+			const locations = decode(text);
 			if (!locations) { raw += line; continue; }
 			if (raw) { pushRaw(raw); raw = ""; }
 			parts.push({ kind: "locations", items: locations });
 		}
 		if (raw) pushRaw(raw);
 	}
+	if (!parts.some(part => part.kind === "locations")) return undefined;
 	if (details.hasMore === true) {
 		parts.push({ kind: "coverage", reason: "continuation" });
 	} else if (details.truncated === true) {

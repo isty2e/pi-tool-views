@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { getCurrentTools } from "@earendil-works/pi-ai";
 import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
-import { buildSessionProjection } from "@earendil-works/pi-coding-agent";
+import { buildContextEntries, buildSessionProjection } from "@earendil-works/pi-coding-agent";
 import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { effectiveDeclaration } from "../../src/host/result.ts";
 import { InvocationContinuity } from "../../src/host/invocation-continuity.ts";
@@ -174,6 +174,146 @@ test("declaration changes do not project unrelated history or fetch the branch a
   assert.equal(schemaReads, reads, "unrelated tool changes do not recopy the existing schema");
 });
 
+test("reopening indexes only Pi’s kept calls while retaining their original declarations", () => {
+  const reader = new MemorySession();
+  const index = new SourceIndex();
+  reader.append(declareTool("renamed", "before"));
+  const old = call("same");
+  const earlier = reader.append(message([old]));
+  let touches = 0;
+  const stale = reader.append({ role: "toolResult", toolCallId: old.id, toolName: old.name, timestamp: 0,
+    content: [], isError: false, get nestedCalls() {
+      touches++;
+      return { complete: true, calls: [{ id: "old-child", name: "read", status: "ok" as const, arguments: {} }] };
+    } });
+  const kept = call("same");
+  const first = reader.append(message([kept]));
+  const result = reader.append({ role: "toolResult", toolCallId: kept.id, toolName: kept.name, timestamp: 1,
+    content: [], isError: false, nestedCalls: { complete: true, calls: [
+      { id: "current-child", name: "read", status: "ok", arguments: {} },
+    ] } });
+  const compact = (id: string, from: string) => {
+    reader.entries.push({ type: "compaction", id, parentId: reader.leaf, timestamp: "now",
+      firstKeptEntryId: from, summary: "summary", tokensBefore: 100, systemMessage: declareTool("renamed", id) });
+    reader.leaf = id;
+  };
+  compact("checkpoint", first.id);
+  const recent = call("recent");
+  reader.append(message([recent]));
+  index.refresh(reader);
+  assert.equal(touches, 0);
+  assert.equal(index.rawResult(stale.id), undefined);
+  assert.equal(index.associateChild("old-child", "read"), undefined);
+  const [source] = index.namedCalls("same");
+  assert.equal(index.namedCalls("same").length, 1);
+  assert.equal(source?.declaration?.description, "before");
+  assert.equal(source?.resultEntryId, result.id);
+  assert.equal(index.associateChild("current-child", "read")?.parentKey, source?.key);
+  assert.equal(index.namedCalls("recent")[0]?.declaration?.description, "checkpoint");
+
+  const prefix = index.boundary();
+  const reads = reader.branchReads;
+  compact("next", "next");
+  index.refresh(reader);
+  assert.equal(reader.branchReads, reads);
+  assert.equal(index.source(source!.key), source);
+  const branch = reader.getBranch;
+  reader.getBranch = () => { throw new Error("unavailable"); };
+  assert.throws(() => index.refresh(reader, true), /unavailable/);
+  reader.getBranch = branch;
+  index.refresh(reader);
+  assert.ok(index.contains(prefix));
+  assert.equal(index.associateChild("current-child", "read")?.parentKey, source?.key);
+  assert.equal(touches, 0);
+
+  reader.leaf = earlier.id;
+  index.refresh(reader);
+  assert.equal(index.associateChild("current-child", "read"), undefined);
+  assert.equal(index.namedCalls("same")[0]?.call, old);
+  assert.ok(!index.contains(prefix));
+});
+
+test("a rebuild preserves visited calls only on the branch that contains them", () => {
+  const reader = new MemorySession();
+  const index = new SourceIndex();
+  index.refresh(reader);
+  const root = reader.append({ role: "user", timestamp: 0, content: "start" });
+  const observed = reader.append(message([call("visited")]));
+  index.refresh(reader);
+  const compact = (id: string) => {
+    reader.entries.push({ type: "compaction", id, parentId: reader.leaf, timestamp: "now",
+      firstKeptEntryId: id, summary: "summary", tokensBefore: 100 });
+    reader.leaf = id;
+  };
+  compact("after-visit");
+  index.refresh(reader);
+  index.refresh(reader, true);
+  assert.equal(index.namedCalls("visited")[0]?.entryId, observed.id);
+
+  index.reset();
+  const tip = reader.append(message([call("initial")]));
+  index.refresh(reader);
+  assert.equal(index.namedCalls("visited").length, 0);
+  assert.equal(index.namedCalls("initial")[0]?.entryId, tip.id);
+  reader.leaf = root.id;
+  for (let i = 0; i < 5; i++) reader.append(message([call("hidden")]));
+  const old = reader.append({ role: "toolResult", toolCallId: "hidden", toolName: "renamed", timestamp: 1,
+    content: [], isError: false, get nestedCalls(): never { throw new Error("summarized"); } });
+  compact("sibling");
+  reader.append(message([call("shown")]));
+  index.refresh(reader);
+  assert.equal(index.rawResult(old.id), undefined);
+  assert.equal(index.namedCalls("initial").length, 0);
+  assert.equal(index.namedCalls("shown").length, 1);
+});
+
+test("a missing first-kept ID or an orphan result does not revive a summarized request", () => {
+  for (const cut of ["missing", "result", "hide"]) {
+    const reader = new MemorySession();
+    const old = call("same");
+    reader.append(message([old]));
+    const result = reader.append({ role: "toolResult", toolCallId: old.id, toolName: old.name, timestamp: 0,
+      isError: false, content: [], nestedCalls: { complete: true, calls: [{ id: "stale", name: "read", status: "ok", arguments: {} }] } });
+    reader.entries.push({ type: "compaction", id: "checkpoint", parentId: reader.leaf, timestamp: "now",
+      firstKeptEntryId: cut === "result" ? result.id : cut, summary: "summary", tokensBefore: 100 });
+    reader.entries.push({ type: "context_edit", id: "hide", parentId: "checkpoint", timestamp: "now", targetId: "checkpoint", replacement: null });
+    reader.leaf = "hide";
+    reader.append(message([call("new")]));
+    const index = new SourceIndex();
+    index.refresh(reader);
+    assert.equal(index.namedCalls("same").length, 0);
+    assert.equal(index.associateChild("stale", "read"), undefined);
+    assert.equal(index.namedCalls("new").length, 1);
+  }
+});
+
+test("moving behind a checkpoint widens the context without breaking the shared prefix", () => {
+  const reader = new MemorySession();
+  const index = new SourceIndex();
+  const first = reader.append(message([call("first")]));
+  const kept = reader.append(message([call("kept")]));
+  reader.entries.push({ type: "compaction", id: "checkpoint", parentId: reader.leaf, timestamp: "now",
+    firstKeptEntryId: kept.id, summary: "summary", tokensBefore: 100 });
+  reader.leaf = "checkpoint";
+  index.refresh(reader);
+  const stamp = index.position(kept.id);
+  assert.equal(index.namedCalls("first").length, 0);
+  reader.leaf = kept.id;
+  index.refresh(reader);
+  assert.equal(index.position(kept.id), stamp);
+  assert.equal(index.namedCalls("first")[0]?.entryId, first.id);
+
+  reader.leaf = "checkpoint";
+  reader.getSessionId = () => "copy";
+  index.refresh(reader);
+  assert.equal(index.namedCalls("first").length, 0);
+  reader.entries.push({ type: "compaction", id: "expanded", parentId: reader.leaf, timestamp: "now",
+    firstKeptEntryId: first.id, summary: "summary", tokensBefore: 100 });
+  reader.leaf = "expanded";
+  index.refresh(reader);
+  assert.equal(index.namedCalls("first")[0]?.entryId, first.id);
+});
+
 test("checkpoint schemas are only traversed for calls that need them", () => {
   const reader = new MemorySession();
   const index = new SourceIndex();
@@ -195,10 +335,15 @@ test("checkpoint schemas are only traversed for calls that need them", () => {
   }
   index.refresh(reader);
   assert.equal(unusedReads, 0);
-  assertMatchesProjection(index, reader);
+  assertMatchesProjection(index, reader, visibleCalls(reader));
 });
 
-function assertMatchesProjection(index: SourceIndex, reader: MemorySession) {
+function visibleCalls(reader: MemorySession) {
+  return new Set(buildContextEntries(reader.getBranch(), reader.leaf).flatMap(entry =>
+    entry.type === "message" && entry.message.role === "assistant" ? entry.message.content.filter(part => part.type === "toolCall") : []));
+}
+
+function assertMatchesProjection(index: SourceIndex, reader: MemorySession, restored?: Set<ToolCall>) {
   const branch = reader.getBranch();
   for (const [position, entry] of branch.entries()) {
     if (entry.type !== "message" || entry.message.role !== "assistant") continue;
@@ -207,6 +352,7 @@ function assertMatchesProjection(index: SourceIndex, reader: MemorySession) {
     for (const block of entry.message.content) {
       if (block.type !== "toolCall") continue;
       const source = index.associate({ ...block, args: block.arguments });
+      if (restored && !restored.has(block)) { assert.equal(source, undefined); continue; }
       assert.ok(source);
       assert.deepEqual(source.declaration, expected.get(block.name), block.id);
     }
@@ -278,6 +424,8 @@ function checkGeneratedHistory(seed: number) {
   }
 
   const turns = Array.from({ length: 16 }, (_, i) => turn(i));
+  reader.leaf = null;
+  index.refresh(reader);
   for (const entry of reader.entries) {
     reader.leaf = entry.id;
     if (random(4) === 0) index.refresh(reader);
@@ -307,8 +455,21 @@ function checkGeneratedHistory(seed: number) {
 
     const fresh = new SourceIndex();
     fresh.refresh(reader);
+    const restored = visibleCalls(reader);
     for (const entry of active) {
-      const key = fresh.associate({ ...entry.parent, args: entry.parent.arguments })!.key;
+      const current = index.associate({ ...entry.parent, args: entry.parent.arguments })!;
+      const reopened = fresh.associate({ ...entry.parent, args: entry.parent.arguments });
+      if (!restored.has(entry.parent)) {
+        assert.equal(reopened, undefined);
+        for (const child of entry.calls) assert.equal(fresh.associateChild(child.id, child.name), undefined);
+        assert.equal(current.resultEntryId, entry.result.id);
+        assert.ok(entry.result.message.role === "toolResult");
+        assert.deepEqual(index.readResult(current)?.recorded?.calls.map(child => child.id),
+          entry.result.message.nestedCalls?.calls.map(child => child.id));
+        continue;
+      }
+      assert.ok(reopened);
+      const key = reopened.key;
       assert.equal(index.parentIncomplete(key), fresh.parentIncomplete(key));
       for (const { id, name } of entry.calls) {
         assert.deepEqual(index.associateChild(id, name), fresh.associateChild(id, name), id);
@@ -457,7 +618,7 @@ test("omitted checkpoints agree with SDK prefixes independently of branch length
     const rebuilt = new SourceIndex();
     rebuilt.refresh(reader);
     assertMatchesProjection(index, reader);
-    assertMatchesProjection(rebuilt, reader);
+    assertMatchesProjection(rebuilt, reader, visibleCalls(reader));
   }
 });
 
@@ -521,9 +682,14 @@ test("long checkpoint histories and their context-edit conversions agree with Pi
       const expected = (name: string) => effectiveDeclaration(tools.find(tool => tool.name === name));
       return [{ parent, pin: reader.entries[i + 1]!.id, direct: expected(parent.name), nested: expected("nested") }];
     });
-    const verify = (candidate: SourceIndex, count = turns.length) => {
+    const verify = (candidate: SourceIndex, count = turns.length, restored?: Set<ToolCall>) => {
       for (const [n, { parent, direct, nested }] of turns.slice(0, count).entries()) {
         const source = candidate.associate({ ...parent, args: parent.arguments });
+        if (restored && !restored.has(parent)) {
+          assert.equal(source, undefined);
+          assert.equal(candidate.associateChild("child-" + n, "nested"), undefined);
+          continue;
+        }
         assert.ok(source);
         assert.deepEqual(source.declaration, direct, mode + " direct " + n);
         assert.deepEqual(candidate.readResult(source)?.content, [{ kind: "text", text: String(n) }]);
@@ -533,7 +699,7 @@ test("long checkpoint histories and their context-edit conversions agree with Pi
       }
     };
     verify(index);
-    verify(replay);
+    verify(replay, turns.length, visibleCalls(reader));
     const tip = reader.leaf;
     reader.leaf = turns[63]!.pin;
     index.refresh(reader);

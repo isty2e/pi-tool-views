@@ -3,6 +3,7 @@ import test from "node:test";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { AgentSession, ExtensionRunner, ToolExecutionComponent, initTheme, InteractiveMode, SessionManager, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, ToolRendererResolver } from "@earendil-works/pi-coding-agent";
+import { compareUnrefined } from "./render-context.ts";
 import { ToolViewsRuntime } from "../../src/host/runtime.ts";
 import { compileProjection } from "../../src/projection/index.ts";
 import { buildDiffPresentation } from "../../src/diff/index.ts";
@@ -38,10 +39,12 @@ function interactive(manager: SessionManager, renderers: ToolRenderers) {
     maybeShowThinkingDropNotice() {}, maybeShowCacheMissNotice() {},
   }, InteractiveMode.prototype) as { handleEvent(event: { type: string }): Promise<void>; rebuildChatFromMessages(): void };
 
+  const rows = () => cards.map(card => card.render(100).map(stripTerminalSequences));
   return {
     dispatch: <T extends { type: string }>(event: T) => mode.handleEvent(event),
     restore: () => mode.rebuildChatFromMessages(),
-    paint: () => cards.map(card => card.render(100).map(stripTerminalSequences).join(" ").trim()),
+    rows,
+    paint: () => rows().map(lines => lines.join(" ").trim()),
   };
 }
 
@@ -136,7 +139,7 @@ test("a rebuild during a run reopens a route that agent_start would have cleared
   }
 });
 
-function unstarted(manager: SessionManager, name = "read") {
+function unstarted(manager: SessionManager, name = "read", compare = buildDiffPresentation) {
   const handlers = new Map<string, (event: unknown, context: ExtensionContext) => unknown>();
   let resolver: ToolRendererResolver | undefined;
   const api = {
@@ -146,7 +149,7 @@ function unstarted(manager: SessionManager, name = "read") {
     },
     registerToolRenderer(value: ToolRendererResolver) { resolver = value; }, registerCommand() {},
   } as unknown as ExtensionAPI;
-  const runtime = new ToolViewsRuntime(api, { compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff });
+  const runtime = new ToolViewsRuntime(api, { compile: compileProjection, compare, renderDiff: renderToolDiff });
   runtime.install();
   const ctx = { cwd: "/fixture", sessionManager: manager } as unknown as ExtensionContext;
   const emit = <T extends { type: string }>(event: T) => handlers.get(event.type)?.(event, ctx);
@@ -177,14 +180,15 @@ test("saved activity follows the declared program and recorded calls, not names 
   const run = { code: "example()" };
   const plain = { calls: [{ name: "unrecorded", status: "ok" }] };
   for (const [name, declaration, args, details, expected] of [
-    ["run_cell", program, run, marked, "receipt"], ["resume_cell", continuation, resume, marked, "receipt"],
+    ["run_cell", program, run, marked, "activity"], ["resume_cell", continuation, resume, marked, "receipt"],
     ["continue_script", strict, resume, marked, "receipt"], ["compute", program, run, plain, "activity"],
     ["compute", optional, { ...run, cell_id: null }, plain, "activity"],
     ["resume_cell", continuation, resume, plain, "activity"],
-    ["again", continuation, { cell_id: "cell", future: false }, marked, "activity"],
-    ["again", continuation, { cell_id: "cell", terminate: true, future: true }, marked, "activity"],
+    ["again", continuation, { cell_id: "cell", future: false }, marked, "receipt"],
+    ["again", continuation, { cell_id: "cell", terminate: true, future: true }, marked, "stop"],
     ["again", { ...continuation, description: "Look up a parcel." }, resume, plain, "activity"],
     ["again", continuation, resume, { codeMode: true, status: "result", statusPrefix: false }, "activity"],
+    ["again", continuation, resume, { ...marked, cell_id: null }, "receipt"],
     ["again", continuation, resume, { cellId: "another" }, "ordinary"],
     ["again", continuation, resume, { ...marked, cell_id: "another" }, "ordinary"],
     ["wait", { ...continuation, parameters: { type: "object", required: ["cell_id"],
@@ -206,12 +210,61 @@ test("saved activity follows the declared program and recorded calls, not names 
       ui.restore();
       const card = ui.paint().join(" ");
       assert.equal(card.match(/BODY/g)?.length, 1);
-      assert.doesNotMatch(card, /unrecorded|Requested stop/);
+      assert.doesNotMatch(card, /unrecorded/);
+      assert.equal(/Requested stop/.test(card), expected === "stop");
       if (expected === "ordinary") assert.doesNotMatch(card, /session 42/);
       else assert.match(card, /Checked output.*session 42/);
       assert.equal(/Received output/.test(card), expected === "receipt", declaration.description);
     } finally { dispose(); }
   }
+});
+
+test("Pi replay preserves child reports without declarations, without making trace previews into dry runs", () => {
+  const { manager, emit, delegate, dispose } = unstarted(SessionManager.inMemory("/fixture"), "exec");
+  const patch = "*** Begin Patch\n*** Update File: file.ts\n@@\n-a\n+b\n*** End Patch";
+  const trace = (id: string, name: string, details: Record<string, string | number | Record<string, string[]>>, input?: string) => ({
+    nativeCallIds: [id], name, status: "done", preview: true, ...(input && { input }),
+    result: { content: [{ type: "text", text: "TRACE_BODY" }], details },
+  });
+  try {
+    manager.appendMessage(assistant({ type: "toolCall", id: "p", name: "exec", arguments: { code: "example()" } }));
+    manager.appendMessage({ role: "toolResult", toolCallId: "p", toolName: "exec", ...result("CELL_BODY"),
+      details: { codeMode: true, cellId: "cell", traces: [
+        trace("missing", "exec_command", { exit_code: 7 }), trace("unrelated", "exec_command", { exit_code: 9 }),
+        trace("ok", "exec_command", { exit_code: 0 }), trace("run", "exec_command", { exit_code: 1 }),
+        trace("failed", "apply_patch", { status: "failed" }, patch),
+        trace("created", "apply_patch", { status: "success", result: { createdFiles: ["saved.ts"], changedFiles: ["saved.ts"] } }),
+      ] }, isError: false, timestamp: 1, nestedCalls: { complete: true, calls: [
+        { id: "run", name: "exec_command", arguments: { cmd: "build" }, status: "ok" },
+        { id: "missing", name: "exec_command", argumentsBytes: 2100, status: "ok" },
+        { id: "ok", name: "exec_command", arguments: { cmd: "verify" }, status: "ok" },
+        { id: "failed", name: "apply_patch", arguments: { input: patch }, status: "ok" },
+        { id: "created", name: "apply_patch", argumentsBytes: 2450, status: "ok" },
+        { id: "unknown", name: "apply_patch", arguments: { input: patch }, status: "ok" },
+        { id: "web", name: "web_run", arguments: { open: [{ ref_id: "page" }], find: [{ ref_id: "page", pattern: "item" }] }, status: "ok" },
+        { id: "stop", name: "write_stdin", arguments: { session_id: 14, terminate: true }, status: "ok" },
+      ] } });
+    emit({ type: "session_start", reason: "resume" });
+    const ui = interactive(manager, delegate);
+    ui.restore();
+    const [rows] = ui.rows();
+    assert.ok(rows);
+    const activity = rows.filter(line => /^[✓×•!]/.test(line)).slice(1);
+    const card = rows.join("\n");
+    assert.equal(activity.length, 8);
+    assert.match(activity[0]!, /^× .*\bbuild\b.*\b1\b/);
+    assert.match(activity[1]!, /^× .*\b7\b/);
+    assert.doesNotMatch(activity[1]!, /build|verify/);
+    assert.match(activity[2]!, /^✓ .*\bverify\b/);
+    assert.match(activity[3]!, /^× .*file\.ts/);
+    assert.match(activity[4]!, /^✓ .*saved\.ts/);
+    assert.match(activity[5]!, /^• .*file\.ts/);
+    assert.match(activity[7]!, /\b14\b/);
+    assert.match(card, /page[\s\S]*item.*page/);
+    assert.equal(card.match(/saved\.ts/g)?.length, 1);
+    assert.equal(card.match(/CELL_BODY/g)?.length, 1);
+    assert.doesNotMatch(card, /TRACE_BODY|\b9\b|exec_command|apply_patch|web_run|write_stdin/);
+  } finally { dispose(); }
 });
 
 test("expanded Pi cards keep running cell traces out of output without hiding other deliveries", async t => {
@@ -239,30 +292,28 @@ test("expanded Pi cards keep running cell traces out of output without hiding ot
     await send({ ...edge, type: "tool_execution_update", partialResult: { content: [], details } });
     const progress = ui.paint().join(" ");
     assert.ok(progress.trim(), "the parent card remains visible");
-    if (declaration === parcel) assert.match(progress, /traces/);
-    else assert.doesNotMatch(progress, /cellId|traces|nativeCallIds/);
+    assert.doesNotMatch(progress, /cellId|traces|nativeCallIds/);
 
     await send({ ...edge, type: "tool_execution_update", partialResult: { content: [], details: { progress: "NOTICE", ...details } } });
-    assert.match(ui.paint().join(" "), /NOTICE/);
-    if (declaration !== parcel) assert.doesNotMatch(ui.paint().join(" "), /traces|nativeCallIds/);
+    assert.equal(ui.paint().join(" ").includes("NOTICE"), declaration !== parcel);
+    assert.doesNotMatch(ui.paint().join(" "), /traces|nativeCallIds/);
 
     const preview = { id: "child", name: "channel", args: "PREVIEW", status: "running" };
     for (const calls of [[], [preview], [{ ...preview, status: "ok", durationMs: 4 }, preview]]) {
       await send({ ...edge, type: "tool_execution_update", partialResult: { content: [], details: { calls } } });
       const card = ui.paint().join(" ");
-      if (declaration === parcel) assert.match(card, /"calls"/);
-      else assert.doesNotMatch(card, /"calls"|PREVIEW/);
+      assert.doesNotMatch(card, /"calls"|PREVIEW|NOTICE/);
     }
     await send({ ...edge, type: "tool_execution_update", partialResult: {
       content: [], details: { calls: [preview], progress: "LIVE_NOTICE" },
     } });
     const mixed = ui.paint().join(" ");
-    assert.match(mixed, /LIVE_NOTICE/);
-    if (declaration !== parcel) assert.doesNotMatch(mixed, /PREVIEW/);
+    assert.equal(mixed.includes("LIVE_NOTICE"), declaration !== parcel);
+    assert.doesNotMatch(mixed, /PREVIEW/);
     await send({ ...edge, type: "tool_execution_update", partialResult: {
       content: [], details: { calls: [{ ...preview, args: { value: "BUSINESS_DATA" } }] },
     } });
-    assert.match(ui.paint().join(" "), /BUSINESS_DATA/);
+    assert.doesNotMatch(ui.paint().join(" "), /BUSINESS_DATA|LIVE_NOTICE/);
     await send({ ...edge, type: "tool_execution_update", partialResult: { ...result("LIVE_TEXT"), details } });
     assert.match(ui.paint().join(" "), /LIVE_TEXT/);
     const failed = declaration === continuation;
@@ -270,7 +321,8 @@ test("expanded Pi cards keep running cell traces out of output without hiding ot
       : { content: [], details: { calls: [preview], ...(failed ? { error: "FINAL_ERROR" } : {}) } };
     await send({ ...edge, type: "tool_execution_end", result: final, isError: failed });
     const completed = ui.paint().join(" ");
-    assert.match(completed, declaration === parcel ? /FINAL_OUTPUT/ : /PREVIEW/);
+    assert.doesNotMatch(completed, /PREVIEW|LIVE_TEXT/);
+    if (declaration === parcel) assert.match(completed, /FINAL_OUTPUT/);
     if (failed) assert.match(completed, /FINAL_ERROR/);
   }
 });
@@ -317,7 +369,7 @@ test("Pi can rebuild and paint a saved result before session_start on resume and
 
 function savedPatchHost(other?: "different" | "read" | "same") {
   const name = "apply_patch", id = "child";
-  const { manager, delegate, emit, dispose } = unstarted(SessionManager.inMemory("/fixture"), name);
+  const { manager, delegate, emit, dispose } = unstarted(SessionManager.inMemory("/fixture"), name, compareUnrefined);
   const args = { input: "*** Begin Patch\n*** Update File: saved.md\n@@\n-old\n+replacement\n*** End Patch" };
   manager.appendMessage({ role: "system", content: "", timestamp: 0, toolsAdded: [{ name, description: "Patch files",
     parameters: { type: "object", properties: { input: { type: "string", description: "Codex apply_patch text" } }, required: ["input"] } }] });
@@ -350,50 +402,69 @@ function savedPatchHost(other?: "different" | "read" | "same") {
   return { manager, delegate, emit, dispose, args, id, name, mount, paint, replay };
 }
 
+function assertSavedPatch(frame: string, visible: boolean) {
+  const edits = frame.match(/[+-] (?:old|replacement)\b/g) ?? [];
+  assert.deepEqual(edits, visible ? ["- old", "+ replacement"] : [], frame);
+  assert.doesNotMatch(frame, /✓|Begin Patch/);
+  if (visible) assert.match(frame, /saved\.md/);
+}
+
+function assertUnresolved(frame: string) {
+  assertSavedPatch(frame, false);
+  if (frame.trim()) assert.match(frame, /^• apply_patch\b/m);
+  assert.doesNotMatch(frame, /7ms/);
+}
+
 test("opening a saved child before or during independent execution gives the same patch", t => {
   const { manager, emit, dispose, args, id, name, mount, paint, replay } = savedPatchHost();
   t.after(dispose);
   const idle = replay(mount(), 7);
-  assert.match(idle, /Requested changes[\s\S]*-\s+old[\s\S]*\+\s+replacement/);
-  assert.doesNotMatch(idle, /Preparing|PARENT_ONLY|Begin Patch/);
+  assertSavedPatch(idle, true);
+  assert.doesNotMatch(idle, /PARENT_ONLY/);
 
   emit({ type: "message_start", message: assistant() });
   const saved = mount();
-  assert.doesNotMatch(paint(saved), /Requested changes/);
+  assertSavedPatch(paint(saved), false);
   assert.equal(replay(saved), idle);
-  assert.doesNotMatch(replay(mount(args.input.replace("saved.md", "other.md"))), /Requested changes|saved\.md/);
+  const other = replay(mount(args.input.replace("saved.md", "other.md")));
+  assertSavedPatch(other, false);
+  assert.doesNotMatch(other, /saved\.md/);
 
   const next = assistant({ type: "toolCall", id: "next", name: "exec", arguments: {} });
   emit({ type: "message_end", message: next });
   const beforeAppend = mount();
   const unresolved = replay(beforeAppend, 7);
   assert.match(unresolved, /saved\.md/);
-  assert.doesNotMatch(unresolved, /Requested changes|Preparing|✓|×|7ms/);
+  assertUnresolved(unresolved);
   const pending = mount();
-  assert.doesNotMatch(replay(pending), /Requested changes/);
+  assertSavedPatch(replay(pending), false);
   manager.appendMessage(next);
   emit({ type: "tool_execution_start", toolCallId: "next", toolName: "exec", args: {} });
   assert.equal(paint(beforeAppend), idle);
-  assert.doesNotMatch(paint(pending), /Requested changes/);
+  assertSavedPatch(paint(pending), false);
 
   const during = mount();
   assert.equal(replay(during, 0), idle);
-  assert.doesNotMatch(replay(mount()), /Requested changes/);
+  assertSavedPatch(replay(mount()), false);
   const live = mount();
   live.markExecutionStarted();
-  assert.doesNotMatch(replay(live, 7), /Requested changes/);
+  assertSavedPatch(replay(live, 7), false);
 
   emit({ type: "tool_execution_start", parentToolCallId: "next", toolCallId: id, toolName: name,
     args: { input: args.input.replace("saved.md", "later.md") } });
-  assert.doesNotMatch(paint(pending), /Requested changes|later\.md/);
+  const held = paint(pending);
+  assertSavedPatch(held, false);
+  assert.doesNotMatch(held, /later\.md/);
   assert.equal(paint(saved), idle);
   assert.equal(paint(during), idle);
-  assert.doesNotMatch(replay(mount(), 7), /Requested changes|later\.md/);
+  const reopened = replay(mount(), 7);
+  assertSavedPatch(reopened, false);
+  assert.doesNotMatch(reopened, /later\.md/);
 
   emit({ type: "agent_end" });
   emit({ type: "agent_start" });
   emit({ type: "message_start", message: assistant() });
-  assert.doesNotMatch(replay(mount(), 7), /Requested changes/);
+  assertSavedPatch(replay(mount(), 7), false);
 });
 
 test("a saved patch opened while the final text is being recorded survives turn end", t => {
@@ -404,7 +475,7 @@ test("a saved patch opened while the final text is being recorded survives turn 
   const card = mount();
   const reply: AssistantMessage = { ...assistant(), stopReason: "stop", content: [{ type: "text", text: "done" }] };
   emit({ type: "message_end", message: reply });
-  assert.doesNotMatch(replay(card, 7), /Requested changes|Preparing|✓|×|7ms/);
+  assertUnresolved(replay(card, 7));
 
   const ui = { requestRender() {} } as ConstructorParameters<typeof ToolExecutionComponent>[5];
   const full = new ToolExecutionComponent(name, id, { ...args }, { showImages: false }, delegate, ui, "/fixture");
@@ -412,12 +483,15 @@ test("a saved patch opened while the final text is being recorded survives turn 
   full.setExpanded(true);
   const interim = paint(full);
   assert.match(interim, /OWN_RECEIPT/);
-  assert.doesNotMatch(interim, /Requested changes|Applied patch|PARENT_ONLY/);
+  assertSavedPatch(interim, false);
+  assert.doesNotMatch(interim, /PARENT_ONLY/);
 
   const messageEntryId = manager.appendMessage(reply);
   emit({ type: "turn_end", messageEntryId, toolResultEntryIds: [] });
   assert.equal(paint(card), idle);
-  assert.match(paint(full), /Requested changes[\s\S]*OWN_RECEIPT/);
+  const restored = paint(full);
+  assertSavedPatch(restored, true);
+  assert.match(restored, /OWN_RECEIPT/);
   assert.doesNotMatch(paint(card), /OWN_RECEIPT|PARENT_ONLY/);
   emit({ type: "agent_end" });
   card.setExpanded(false);
@@ -435,7 +509,7 @@ test("an untimed replay follows the committed reply, not the intermediate messag
     const tools = assistant({ type: "toolCall", id: "next", name: "exec", arguments: {} });
     emit({ type: "message_end", message: withTool ? plain : tools });
     const untimed = mount();
-    assert.doesNotMatch(replay(untimed), /Requested changes|Preparing|✓/);
+    assertUnresolved(replay(untimed));
 
     const ui = { requestRender() {} } as ConstructorParameters<typeof ToolExecutionComponent>[5];
     const full = new ToolExecutionComponent(name, id, { ...args }, { showImages: false }, { ...delegate,
@@ -459,11 +533,14 @@ test("an untimed replay follows the committed reply, not the intermediate messag
     const messageEntryId = manager.appendMessage(withTool ? tools : plain);
     if (withTool) emit({ type: "tool_execution_start", toolCallId: "next", toolName: "exec", args: {} });
     emit({ type: "turn_end", messageEntryId, toolResultEntryIds: [] });
-    if (withTool) assert.doesNotMatch(paint(untimed), /Requested changes|Preparing|✓/);
+    if (withTool) assertUnresolved(paint(untimed));
     else assert.equal(paint(untimed), idle);
-    assert.match(paint(full), /Requested changes/);
-    assert.equal(paint(full).includes("EARLIER_BODY"), !withTool);
-    assert.match(paint(redelivered), /Requested changes[\s\S]*REPEATED_BODY/);
+    const settled = paint(full);
+    assertSavedPatch(settled, true);
+    assert.equal(settled.includes("EARLIER_BODY"), !withTool);
+    const repeated = paint(redelivered);
+    assertSavedPatch(repeated, true);
+    assert.match(repeated, /REPEATED_BODY/);
   }
 });
 
@@ -471,6 +548,7 @@ test("a saved patch survives a redraw during a failed branch read, but not a new
   const { manager, emit, dispose, mount, replay, paint } = savedPatchHost();
   t.after(dispose);
   const idle = replay(mount());
+  assertSavedPatch(idle, true);
   emit({ type: "message_start", message: assistant() });
   const reply: AssistantMessage = { ...assistant(), stopReason: "stop", content: [{ type: "text", text: "done" }] };
   emit({ type: "message_end", message: reply });
@@ -487,12 +565,12 @@ test("a saved patch survives a redraw during a failed branch read, but not a new
   const late = mount();
   const unresolved = replay(late, 7);
   assert.match(unresolved, /saved\.md/);
-  assert.doesNotMatch(unresolved, /Requested changes|Preparing|✓|×|7ms/);
+  assertUnresolved(unresolved);
   assert.equal(paint(saved), unresolved);
 
   emit({ type: "agent_end" });
   assert.equal(paint(saved), idle);
-  assert.doesNotMatch(paint(live), /Requested changes|✓/);
+  assertSavedPatch(paint(live), false);
   assert.equal(paint(late), unresolved);
 });
 
@@ -513,14 +591,14 @@ test("a later text entry cannot hide an intervening tool from an untimed replay"
   const firstId = manager.appendMessage(tools);
   manager.appendMessage(structuredClone(text));
   emit({ type: "turn_end", messageEntryId: firstId, toolResultEntryIds: [] });
-  assert.doesNotMatch(paint(first), /Requested changes|Preparing|✓/);
-  assert.match(replay(mount(), 0), /Requested changes/);
+  assertUnresolved(paint(first));
+  assertSavedPatch(replay(mount(), 0), true);
 
   const second = open();
   const messageEntryId = manager.appendMessage(text);
   emit({ type: "turn_end", messageEntryId, toolResultEntryIds: [] });
-  assert.match(paint(second), /Requested changes/);
-  assert.doesNotMatch(paint(first), /Requested changes|Preparing|✓/);
+  assertSavedPatch(paint(second), true);
+  assertUnresolved(paint(first));
 });
 
 test("reload preserves a saved patch during generation without granting an old delivery", t => {
@@ -547,7 +625,7 @@ test("reload preserves a saved patch during generation without granting an old d
     card.setExpanded(true);
     const frame = paint(card);
     assert.doesNotMatch(frame, /OLD_BODY/);
-    assert.equal(frame.includes("Requested changes"), !outstanding);
+    assertSavedPatch(frame, !outstanding);
   }
 });
 
@@ -561,7 +639,7 @@ test("a started placement cannot use an earlier success for a live error", t => 
   live.setExpanded(true);
   const frame = paint(live);
   assert.match(frame, /LIVE_ERROR/);
-  assert.doesNotMatch(frame, /Requested changes|✓|7ms/);
+  assertUnresolved(frame);
 });
 
 test("replay counts plausible children, not bare IDs, in either order of opening", t => {
@@ -569,7 +647,7 @@ test("replay counts plausible children, not bare IDs, in either order of opening
     const { manager, emit, dispose, mount, replay } = savedPatchHost(other);
     t.after(dispose);
     const idle = replay(mount(), 7);
-    assert.equal(idle.includes("Requested changes"), other !== "same");
+    assertSavedPatch(idle, other !== "same");
     emit({ type: "message_start", message: assistant() });
     const streaming = replay(mount(), 7);
     const next = assistant({ type: "toolCall", id: "next", name: "exec", arguments: {} });
@@ -577,7 +655,7 @@ test("replay counts plausible children, not bare IDs, in either order of opening
     manager.appendMessage(next);
     emit({ type: "tool_execution_start", toolCallId: "next", toolName: "exec", args: {} });
     for (const frame of [streaming, replay(mount(), 7)]) {
-      if (other === "same") assert.doesNotMatch(frame, /Requested changes|✓/);
+      if (other === "same") assertSavedPatch(frame, false);
       else assert.equal(frame, idle);
     }
   }
@@ -605,23 +683,26 @@ test("a final-only renderer observes the same direct competitors and parent hold
       next.content.push({ type: "toolCall", id, name, arguments: { input: "different" } });
     }
     const before = mount();
-    assert.doesNotMatch(replay(before, 7), /Requested changes|Preparing|✓|×|7ms/);
+    assertUnresolved(replay(before, 7));
     const messageEntryId = manager.appendMessage(next);
     const appended = mount(args.input, true);
-    assert.doesNotMatch(replay(appended, 7), /Requested changes|Preparing|✓|×|7ms/);
+    assertUnresolved(replay(appended, 7));
     emit({ type: "tool_execution_start", toolCallId: "next", toolName: "exec", args: {} });
     const once = mount(args.input, true);
     const normal = mount();
     const frame = replay(once, 7);
     assert.equal(frame, replay(normal, 7), variant);
     for (const early of [before, appended]) assert.equal(paint(early), frame, variant);
-    if (variant === "independent") assert.match(frame, /Requested changes/);
-    else assert.doesNotMatch(frame, /Requested changes|✓/);
+    assertSavedPatch(frame, variant === "independent");
     if (variant === "removal") {
       assert.equal(frame, "");
       const pin = manager.appendMessage(notice);
       emit({ type: "turn_end", messageEntryId, toolResultEntryIds: [pin] });
-      for (const card of [once, normal]) assert.doesNotMatch(paint(card), /saved\.md|Requested changes|✓/);
+      for (const card of [once, normal]) {
+        const withdrawn = paint(card);
+        assertSavedPatch(withdrawn, false);
+        assert.doesNotMatch(withdrawn, /saved\.md/);
+      }
     }
   }
 });
@@ -631,7 +712,7 @@ test("a competing direct route or a missed assistant start prevents a replay sho
   t.after(dispose);
   emit({ type: "message_start", message: assistant() });
   emit({ type: "message_update", message: assistant({ type: "toolCall", id, name, arguments: { ...args } }) });
-  assert.doesNotMatch(replay(mount(), 7), /Requested changes/);
+  assertSavedPatch(replay(mount(), 7), false);
 
   emit({ type: "agent_end" });
   emit({ type: "agent_start" });
@@ -639,7 +720,7 @@ test("a competing direct route or a missed assistant start prevents a replay sho
   emit({ type: "message_end", message: missed });
   manager.appendMessage(missed);
   emit({ type: "tool_execution_start", toolCallId: "missed", toolName: "exec", args: {} });
-  assert.doesNotMatch(replay(mount(), 7), /Requested changes/);
+  assertSavedPatch(replay(mount(), 7), false);
 });
 
 test("Pi's own renderer keeps one confirmed direct request through a collision and stored settlement", async () => {

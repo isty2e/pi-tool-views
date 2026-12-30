@@ -87,3 +87,32 @@ test("small-screen inspection scrolls to the final supplied row and handles an e
   assert.equal(empty.render(40).length, 1);
   assert.ok(empty.render(80)[0]?.includes("No tool cards"));
 });
+
+test("pages and jumps use current bounds without reading skipped cards or views", () => {
+  let height = 24, reads = 0;
+  const shown: number[] = [];
+  const body = Array.from({ length: 1000 }, (_, i) => String(i));
+  const menu = new InspectionMenu(body.map((name, i) => ({
+    name,
+    inspectionSummary() { shown.push(i); return name; },
+    inspectionLines(view: InspectionView) { reads++; return view === "result" ? body : ["other"]; },
+  })), theme, () => {}, () => {}, () => height);
+  const home = "\x1b[H", end = "\x1b[F", left = "\x1b[D";
+  function press(...keys: string[]) { for (const key of keys) menu.handleInput(key); }
+  press(" ", "\x1b[6~");
+  assert.ok(menu.render(80).includes("› 35. 34"));
+  assert.equal(shown.length, 17);
+  press(end, " ", "\x1b[5~");
+  height = 10;
+  assert.ok(menu.render(80).includes("› 997. 996"));
+  press(home, "b", " ", "\r", left, end, " ", "b");
+  height = 24;
+  const detail = menu.render(80);
+  assert.match(detail[0]!, /Inspect 4\./);
+  assert.deepEqual(detail.slice(1, -1), body.slice(966, 983));
+  assert.equal(reads, 1);
+  press(home, "b", " ");
+  assert.equal(menu.render(80)[1], "17");
+  press(end, left, left, left);
+  assert.equal(menu.render(80)[1], "0");
+});

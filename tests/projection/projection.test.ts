@@ -3,6 +3,7 @@ import test from "node:test";
 import type { EffectiveDeclaration, Json, JsonObject, SuppliedToolResult } from "../../src/presentation.ts";
 import { compileProjection } from "../../src/projection/index.ts";
 import { projectCell } from "../../src/projection/code-cell.ts";
+import { titleFacts } from "../title.ts";
 
 type Schema = Record<string, unknown>;
 
@@ -286,6 +287,16 @@ test("source and file-write requests preserve declared units and source data", (
 	assert.deepEqual(write.request({ path: "new.txt", content: "exact\ntext" }), {
 		kind: "change.write", path: "new.txt", content: "exact\ntext",
 	});
+	assert.deepEqual(read.request({ sourceFile: "src/a", path: "unrelated" }, "incomplete"), {
+		kind: "recorded", action: "read", target: { path: "src/a", partial: false },
+	});
+	const other = compileProjection(declaration({ type: "object", required: ["destination", "body"], properties: {
+		destination: { type: "string", description: "Path to the file to write." },
+		body: { type: "string", description: "Content to write to the file." },
+	} }));
+	assert.deepEqual(other.request({ destination: "new.txt", path: "unrelated" }), {
+		kind: "recorded", action: "write", target: { path: "new.txt", partial: false },
+	});
 });
 
 test("declared edit arrays accept direct, singleton, and one JSON encoding without mutation", () => {
@@ -319,6 +330,10 @@ test("declared edit arrays accept direct, singleton, and one JSON encoding witho
 	}
 	assert.deepEqual(original, before);
 	assert.deepEqual(projection.request({ path: "src/a.ts", edits: [{ oldText: "x" }] }), { kind: "uninterpreted" });
+	for (const edits of [[{ oldText: "x" }, edit], JSON.stringify([edit, { newText: "x" }])]) {
+		assert.deepEqual(projection.request({ path: original.path, edits }), { kind: "change.replacements", incomplete: true,
+			requestedEdits: [{ ...edit, path: original.path }] });
+	}
 	assert.deepEqual(projection.request({ path: "src/a.ts", edits: "not-json" }), { kind: "uninterpreted" });
 	assert.deepEqual(projection.request({ path: "src/a.ts", oldText: "legacy", newText: "alias" }), { kind: "change.replacements",
 		requestedEdits: [{ path: "src/a.ts", oldText: "legacy", newText: "alias" }] });
@@ -349,6 +364,9 @@ test("declared edit arrays accept direct, singleton, and one JSON encoding witho
 	assert.deepEqual(groupedEdit.request({ path: "src/c.ts", oldText: "old", newText: "new" }), {
 		kind: "change.replacements", requestedEdits: [{ path: "src/c.ts", oldText: "old", newText: "new" }],
 	});
+	assert.deepEqual(groupedEdit.request({ path: original.path, multi: [edit, { oldText: "x" }] }), {
+		kind: "change.replacements", incomplete: true, requestedEdits: [{ ...edit, path: original.path }],
+	});
 	assert.deepEqual(groupedEdit.request({ path: "src/c.ts", multi: [{ path: "src/d.ts", oldText: "before", newText: "after" }] }), {
 		kind: "change.replacements", requestedEdits: [{ path: "src/d.ts", oldText: "before", newText: "after" }],
 	});
@@ -374,11 +392,11 @@ test("an unused extension does not obscure a lone patch or select between compet
 	assert.deepEqual(optional.request({ ...raw, cwd: null }), {
 		kind: "change.patch", text: args.patch, format: "unconfirmed", fileContext: { kind: "unresolved" },
 	});
-	assert.equal(optional.request({ ...raw, unknown: null }).kind, "uninterpreted");
-	assert.equal(extended.request({ ...args, tag: null }).kind, "uninterpreted");
-	assert.equal(extended.request({ ...args, tag: "another input" }).kind, "uninterpreted");
-	assert.equal(compile({ patch, tag }, ["patch", "tag"]).request(args).kind, "uninterpreted");
-	assert.equal(compile({ patch, mode: { anyOf: [{ type: "string", default: "preview" }, { type: "null" }] } }).request(args).kind, "uninterpreted");
+	for (const input of [{ ...raw, unknown: null }, { ...args, tag: null }, { ...args, tag: "another input" }]) {
+		assert.deepEqual(extended.request(input), extended.request(args));
+	}
+	assert.equal(compile({ patch, tag }, ["patch", "tag"]).request(args).kind, "change.patch");
+	assert.equal(extended.request({ ...args, input: "*** Begin Patch\n*** Delete File: other.txt\n*** End Patch" }).kind, "uninterpreted");
 	const other = { type: "string", description: "Codex-style patch text" };
 	assert.equal(compile({ patch, other }).request(args).kind, "uninterpreted");
 });
@@ -406,6 +424,7 @@ test("patch grammar and result diff representations retain one material and prov
 	assert.deepEqual(patch.result(result([{ kind: "text", text: "saved" }], {
 		details: { diff: " 1 -old\n 1 +new", patch: unified, preview: true },
 	})), {
+		effect: "preview",
 		parts: [
 			{ kind: "diff", representations: { numbered: " 1 -old\n 1 +new", unified }, origin: "preview" },
 			{ kind: "original-content" },
@@ -419,8 +438,8 @@ test("patch grammar and result diff representations retain one material and prov
 		{ kind: "original-content", indexes: [1] },
 	]);
 	assert.deepEqual(patch.result(result([{ kind: "text", text: "tool output" }], {
-		details: { diff: "numbered lines", patch: "an unrecognized patch representation" },
-	})), { parts: [{ kind: "original-content" }] });
+		details: { diff: "-1 old\n+1 new", patch: "an unrecognized patch representation" },
+	})), { parts: [{ kind: "diff", origin: "reported", representations: { numbered: "-1 old\n+1 new" } }, { kind: "original-content" }] });
 	assert.deepEqual(patch.result(result([], {
 		details: { updatedFiles: ["a.txt"], updated: ["a.txt"] },
 	})).parts, [
@@ -454,14 +473,14 @@ test("shell declarations keep deadlines, waits, process reports, and content cap
 	assert.deepEqual(seconds.result(result([{ kind: "text", text: "running output" }], { details: { running: true, session_id: 41 } })).process, {
 		state: "active", sessionId: 41,
 	});
-	assert.equal(seconds.result(result([{ kind: "text", text: "still running" }], { details: { running: false } })).process, undefined);
+	assert.equal(seconds.result(result([{ kind: "text", text: "still running" }], { details: { running: false } })).process, null);
 	assert.deepEqual(seconds.result(result([{ kind: "text", text: "failed output" }], { details: { exit_code: 7 } })).process, {
 		state: "exited", exitCode: 7,
 	});
 	assert.equal(seconds.result(result([{ kind: "text", text: "ambiguous state" }], {
 		structuredContent: { running: true, session_id: 41 },
 		details: { exit_code: 7 },
-	})).process, undefined);
+	})).process, null);
 
 	const captured = compileProjection(declaration({
 		type: "object", required: ["command"], properties: { command: { type: "string", description: "Shell command to execute." } },
@@ -471,6 +490,9 @@ test("shell declarations keep deadlines, waits, process reports, and content cap
 	assert.deepEqual(captured.result(result([{ kind: "text", text: "tail" }], {
 		details: { output: "tail", truncated: true, full_output_path: "/tmp/captured-output" },
 	})).contentCapture, { producerTruncated: true, fullOutputPath: "/tmp/captured-output" });
+	assert.deepEqual(captured.result(result([{ kind: "text", text: "tail" }], {
+		details: { content_truncated: true, truncation: { truncated: true }, omittedBytes: 12, log_path: "run.log" },
+	})).contentCapture, { producerTruncated: true, omittedBytes: 12, logPath: "run.log" });
 	assert.equal(captured.result(result([{ kind: "text", text: "other channel" }], {
 		structuredContent: { output: "tail", truncated: true, full_output_path: "/tmp/structured-only" },
 	})).contentCapture, undefined);
@@ -492,12 +514,12 @@ test("session output with an omitted exit code retains process continuation with
 		assert.deepEqual(projection.result(result([{ kind: "text", text: output }], { details })).process,
 			{ state: "active", sessionId: 41 });
 	}
-	assert.equal(projection.result(result([], { details: { session_id: 41 } })).process, undefined,
+	assert.equal(projection.result(result([], { details: { session_id: 41 } })).process, null,
 		"a bare identifier is not evidence of a running process");
 	for (const extra of [{ running: false }, { status: "finished" }, { exit_code: "unknown" }]) {
 		assert.equal(projection.result(result([{ kind: "text", text: output }], {
 			details: { output, session_id: 41, ...extra },
-		})).process, undefined, "missing information does not erase explicit contrary or invalid metadata");
+		})).process, null, "missing information does not erase explicit contrary or invalid metadata");
 	}
 	assert.deepEqual(projection.result(result([{ kind: "text", text: "done" }], {
 		details: { output: "done", session_id: 41, exit_code: 7 },
@@ -510,7 +532,7 @@ test("session output with an omitted exit code retains process continuation with
 		assert.deepEqual(projection.result(result([], { details, structuredContent })).process, { state: "exited", exitCode: 7 });
 	}
 	for (const structuredContent of [{ running: false }, { running: true, exit_code: 7 }, { status: "finished" }]) {
-		assert.equal(projection.result(result([], { details: { output, session_id: 41 }, structuredContent })).process, undefined);
+		assert.equal(projection.result(result([], { details: { output, session_id: 41 }, structuredContent })).process, null);
 	}
 });
 
@@ -532,24 +554,24 @@ test("launch controls need known units, compatible declarations and nonnegative 
 	const command = "pwd";
 	const native = launch({ timeout: number }, "bash");
 	assert.deepEqual(native.request({ command, timeout: 0 }), { kind: "shell.launch", command, processTimeoutMs: 0 });
-	assert.equal(native.request({ command, timeout: -1 }).kind, "uninterpreted");
+	assert.deepEqual(native.request({ command, timeout: -1 }), { kind: "shell.launch", command });
 	const implicit = launch({ timeout: { ...number, minimum: 0, default: -1 } }, "bash");
-	assert.equal(implicit.request({ command }).kind, "uninterpreted");
-	assert.equal(implicit.request(undefined, "recorded").kind, "uninterpreted");
+	assert.deepEqual(implicit.request({ command }), { kind: "shell.launch", command });
+	assert.deepEqual(implicit.request(undefined, "recorded"), { kind: "shell.launch", command: null });
 	assert.equal(implicit.request({ command, timeout: 1 }).kind, "shell.launch");
-	assert.equal(launch({ timeout: text }, "bash").request({ command, timeout: "forever" }).kind, "uninterpreted");
-	assert.equal(launch({ workdir: text, timeout: number }, "shell_command").request({ command, timeout: 3 }).kind, "uninterpreted");
+	assert.deepEqual(launch({ timeout: text }, "bash").request({ command, timeout: "forever" }), { kind: "shell.launch", command });
+	assert.deepEqual(launch({ workdir: text, timeout: number }, "shell_command").request({ command, timeout: 3 }), { kind: "shell.launch", command });
 
 	const compat = launch({ workdir: text, timeout_ms: number }, "shell_command");
 	assert.deepEqual(compat.request({ command, timeout: 3 }), { kind: "shell.launch", command });
-	assert.equal(compat.request({ command, timeout_ms: -1 }).kind, "uninterpreted");
+	assert.deepEqual(compat.request({ command, timeout_ms: -1 }), { kind: "shell.launch", command });
 	const run = compileProjection(declaration({ required: ["cmd"], properties: { cmd: text, tty: { type: "boolean" },
 		yield_time_ms: number, cols: number, rows: number, on_exit: { ...text, enum: ["none", "wake"] } } }), "exec_command");
 	assert.deepEqual(run.request({ cmd: command, tty: true, cols: 80, rows: 24, yield_time_ms: 0, on_exit: "none" }),
 		{ kind: "shell.launch", command, pty: true, wait: { milliseconds: 0 } });
 	assert.deepEqual(run.request({ cmd: command, max_output_tokens: 100 }), { kind: "shell.launch", command });
 	for (const input of [{ yield_time_ms: -1 }, { cols: -1 }, { rows: "24" }, { on_exit: "other" }]) {
-		assert.equal(run.request({ cmd: command, ...input }).kind, "uninterpreted");
+		assert.deepEqual(run.request({ cmd: command, ...input }), { kind: "shell.launch", command });
 	}
 });
 
@@ -560,10 +582,10 @@ test("execution chunks and reported failures preserve liveness separately from c
 	const content = [{ kind: "text" as const, text: "Process running with session ID 41\nOutput:\n" }];
 	const chunk = { sessionId: 41, chunkId: "actual-chunk", wallTimeSeconds: 0.2, originalTokenCount: 0 };
 	assert.deepEqual(projection.result(result(content, { details: chunk })).process, { state: "active", sessionId: 41 });
-	assert.equal(projection.result(result(content, { details: { ...chunk, chunkId: "" } })).process, undefined);
-	assert.equal(projection.result(result(content, { details: { exitCode: 0, exit_code: 7 } })).process, undefined);
+	assert.equal(projection.result(result(content, { details: { ...chunk, chunkId: "" } })).process, null);
+	assert.equal(projection.result(result(content, { details: { exitCode: 0, exit_code: 7 } })).process, null);
 	assert.deepEqual(projection.result(result(content, { details: { ...chunk, signal: "" } })).process, { state: "active", sessionId: 41 });
-	assert.equal(projection.result(result(content, { details: { sessionId: 41, chunkId: "identifier-only" } })).process, undefined);
+	assert.equal(projection.result(result(content, { details: { sessionId: 41, chunkId: "identifier-only" } })).process, null);
 	const failed = projection.result(result(content, { details: {
 		status: "exited", running: false, output: "", failure_message: "process error: spawn failed",
 	} }));
@@ -601,6 +623,8 @@ test("diagnostic coverage counts confirmed checks rather than findings or files 
 		{ kind: "diagnostics", completedTargets: 1, attemptedTargets: 2 });
 	assert.deepEqual(project({ filesChecked: 1, outcomeCounts: { clean: 0, findings: 0, failed: 1 } }).targetCoverage,
 		{ kind: "diagnostics", completedTargets: 0, attemptedTargets: 1 });
+	assert.deepEqual(project({ filesChecked: 2, outcomeCounts: { clean: 1, findings: 0, debug: false, internalId: 382 } }).targetCoverage,
+		{ kind: "diagnostics", completedTargets: 1, attemptedTargets: 2 });
 	for (const details of [{ filesChecked: 1 }, { filesChecked: 1, outcomeCounts: { clean: 1, findings: 1 } },
 		{ filesChecked: 1, outcomeCounts: { clean: 0, findings: 0, failed: -1 } }]) {
 		const view = project(details);
@@ -675,10 +699,11 @@ test("a session action needs complete and unambiguous values, not a closed list 
 			assert.equal(session.request({ ...args, chars, terminate: false }).kind, "session.send");
 		}
 		assert.equal(session.request({ ...args, terminate: true }).kind, "session.terminate");
-		for (const conflict of [{ chars: "" }, { yield_time_ms: 0 }, { max_output_tokens: 50 }]) {
-			assert.equal(session.request({ ...args, terminate: true, ...conflict }).kind, "session.unknown");
+		for (const conflict of [{ yield_time_ms: 0 }, { max_output_tokens: 50 }, { future: false }]) {
+			assert.equal(session.request({ ...args, terminate: true, ...conflict }).kind, "session.terminate");
 		}
-		for (const input of [{ chars: 123 }, { terminate: "true" }, { future: false }, { yield_time_ms: "0" }, { session_id: -1 }]) {
+		assert.equal(session.request({ ...args, terminate: true, chars: "go" }).kind, "session.unknown");
+		for (const input of [{ chars: 123 }, { terminate: "true" }, { yield_time_ms: "0" }, { session_id: -1 }]) {
 			assert.equal(session.request({ ...args, ...input }).kind, "session.unknown");
 		}
 	}
@@ -688,16 +713,16 @@ test("a session action needs complete and unambiguous values, not a closed list 
 	assert.equal(compile({ displaySummary: summary }).request(args).kind, "session.poll");
 	assert.equal(compile({ displaySummary: summary }).request({ ...stop, displaySummary: null }).kind, "session.terminate");
 	assert.equal(compile({ displaySummary: { ...summary, description: "[intent] Optional purpose" } }).request({ ...stop, displaySummary: "why" }).kind, "session.terminate");
-	assert.equal(compile({ displaySummary: { type: "string" } }).request({ ...stop, displaySummary: "text" }).kind, "session.unknown");
+	assert.equal(compile({ displaySummary: { type: "string" } }).request({ ...stop, displaySummary: "text" }).kind, "session.terminate");
 	assert.equal(compile({ terminate: { type: "boolean", default: true } }).request(args).kind, "session.unknown");
 	assert.equal(compile({ chars: { type: "string", default: "" } }, ["session_id", "chars"]).request(args).kind, "session.unknown");
 
 	const label = stringField("Display label for stdin history, never sent to the process.");
 	assert.equal(compile({ label }).request(args).kind, "session.poll");
-	assert.equal(compile({ label }).request({ ...args, label: "history" }).kind, "session.unknown");
+	assert.equal(compile({ label }).request({ ...args, label: "history" }).kind, "session.poll");
 	assert.deepEqual(compile({ sessionId: { type: "number" } }).request(args), { kind: "session.unknown", sessionId: null });
 	assert.equal(compile({ chars: { type: "string", default: "x" } }).request(args).kind, "session.unknown");
-	assert.equal(compile({ future: { type: "boolean", default: false } }).request(args).kind, "session.unknown");
+	assert.equal(compile({ future: { type: "boolean", default: false } }).request(args).kind, "session.poll");
 	assert.equal(compile({ chars: { type: "string", format: "byte" } }).request({ ...args, chars: "QQ==" }).kind, "session.unknown");
 	assert.equal(compile({ terminate: { type: "boolean", default: false } }).request(args).kind, "session.poll");
 	assert.equal(compile({ chars_b64: { type: "string" } }).request({ ...args, chars: "x", chars_b64: "YQ==" }).kind, "session.unknown");
@@ -716,7 +741,7 @@ test("unresolved channel alternatives can veto but never establish a session act
 		assert.equal(competing.request({ ...args, chars: "text" }).kind, "session.unknown");
 		assert.equal(project({ sessionId: { [operator]: [{}, other] } }).request(args).kind, "session.unknown");
 		assert.equal(project({ chars_b64: { [operator]: [field, ref] } }).request(args).kind, "session.unknown");
-		assert.equal(project({ label: option }).request(args).kind, "session.unknown");
+		assert.equal(project({ label: option }).request(args).kind, "session.poll");
 		const resolved = { [operator]: [{ $ref: "#/properties/chars" }, other] };
 		assert.equal(project({ label: resolved }).request(args).kind, "session.poll");
 	}
@@ -751,12 +776,12 @@ test("continuation receipt requires compatible explicit or inactive controls", (
 	assert.equal(outcome(controls, { yield_time_ms: 0, max_tokens: 1, terminate: null }), "received");
 	assert.equal(outcome(controls, { terminate: true }), "stop-requested");
 	assert.equal(outcome({ ...controls, note: cell_id }, { note: null }), "received");
-	assert.equal(outcome({ ...controls, note: cell_id }, { note: "active" }), undefined);
+	assert.equal(outcome({ ...controls, note: cell_id }, { note: "active" }), "received");
 	assert.equal(outcome({}, { terminate: true }), undefined);
 	assert.equal(outcome(controls, {}, ["cell_id"], { allOf: [{ required: ["other"] }] }), undefined);
 	assert.equal(outcome({ cell_id: { ...cell_id, enum: ["other"] } }, {}), undefined);
 	assert.equal(outcome({ cell_id: { ...cell_id, format: "uuid" } }, {}), undefined);
-	assert.equal(outcome(controls, { future: false }), undefined);
+	assert.equal(outcome(controls, { future: false }), "received");
 	assert.equal(outcome(controls, { yield_time_ms: "0" }), undefined);
 	assert.equal(outcome(controls, { max_tokens: -1 }), undefined);
 	for (const key of Object.keys(controls)) {
@@ -778,10 +803,10 @@ test("continuation receipt requires compatible explicit or inactive controls", (
 	}
 	assert.equal(outcome(undefined, { terminate: true }), "stop-requested");
 	assert.equal(outcome(undefined, { terminate: null, max_tokens: null }), "received");
-	assert.equal(outcome(undefined, { future: true }), undefined);
+	assert.equal(outcome(undefined, { future: true }), "received");
 	for (const displaySummary of [null, "waiting"]) assert.equal(outcome(undefined, { displaySummary }), "received");
-	assert.equal(outcome({ displaySummary: cell_id }, { displaySummary: "waiting" }), undefined);
-	assert.equal(outcome(undefined, { displaySummary: false }), undefined);
+	assert.equal(outcome({ displaySummary: cell_id }, { displaySummary: "waiting" }), "received");
+	assert.equal(outcome(undefined, { displaySummary: false }), "received");
 });
 
 test("session actions follow effective arguments without dropping raw or ambiguous input", () => {
@@ -806,7 +831,7 @@ test("session actions follow effective arguments without dropping raw or ambiguo
 		assert.equal(project(extra).request(args).kind, "session.unknown");
 	}
 	for (const future of [{}, { type: ["string", "null"] }, { $ref: "#/$defs/option" }]) {
-		assert.equal(project({ future }).request({ ...args, future: null }).kind, "session.unknown");
+		assert.equal(project({ future }).request({ ...args, future: null }).kind, "session.poll");
 	}
 });
 
@@ -839,11 +864,11 @@ test("control constraints and defaults survive nullable wrappers in both familie
 		check({ terminate: { ...implicit.terminate, default: false } }, {}, "unknown");
 		check({ terminate: wrap({ ...flag, const: false }) }, { terminate: true }, "unknown");
 		check({ yield_time_ms: { ...wrap(wait), exclusiveMaximum: 12 } }, { yield_time_ms: 12 }, "unknown");
-		check({ future: wrap({ ...flag, default: true }) }, {}, "unknown");
+		check({ future: wrap({ ...flag, default: true }) }, {}, "check");
 		const intent = { ...wrap({ ...text, description: "[intent] Label", enum: ["valid"] }), description: "Optional field" };
 		check({ displaySummary: intent }, { displaySummary: "valid" }, "check");
-		check({ displaySummary: intent }, { displaySummary: "other" }, "unknown");
-		check({ displaySummary: { ...intent, default: 123 } }, {}, "unknown");
+		check({ displaySummary: intent }, { displaySummary: "other" }, "check");
+		check({ displaySummary: { ...intent, default: 123 } }, {}, "check");
 	}
 	check({ terminate: { ...flag, const: false } }, { terminate: true }, "unknown");
 	check({ terminate: { allOf: [flag, { enum: [false] }] } }, { terminate: false }, "check");
@@ -853,16 +878,16 @@ test("control constraints and defaults survive nullable wrappers in both familie
 	for (const container of ["$defs", "definitions"]) {
 		const mode = { $ref: `#/${container}/flag` };
 		check({ mode }, {}, "check", [], { [container]: { flag } });
-		check({ mode }, {}, "unknown", [], { [container]: { flag: { ...flag, default: true } } });
-		check({ mode }, {}, "unknown", [], { [container]: { flag: mode } });
+		check({ mode }, {}, "check", [], { [container]: { flag: { ...flag, default: true } } });
+		check({ mode }, {}, "check", [], { [container]: { flag: mode } });
 		check({ mode: { allOf: [mode, { if: flag, then: mode }] } }, {}, "check", [], { [container]: { flag } });
 	}
 
-	check({ mode: { $ref: "#/$defs/options/properties/flag" } }, {}, "unknown", [],
+	check({ mode: { $ref: "#/$defs/options/properties/flag" } }, {}, "check", [],
 		{ $defs: { options: { type: "object", properties: { flag: { ...flag, default: true } } } } });
-	check({ mode: { if: flag, then: { default: true } } }, {}, "unknown");
-	check({ mode: { dependentSchemas: { profile: { default: { enabled: true } } } } }, {}, "unknown");
-	check({ mode: { $ref: "#/properties/terminate" }, terminate: { ...flag, default: true } }, { terminate: false }, "unknown");
+	check({ mode: { if: flag, then: { default: true } } }, {}, "check");
+	check({ mode: { dependentSchemas: { profile: { default: { enabled: true } } } } }, {}, "check");
+	check({ mode: { $ref: "#/properties/terminate" }, terminate: { ...flag, default: true } }, { terminate: false }, "check");
 	check({}, {}, "unknown", [], { allOf: [{ required: ["missing"] }] });
 });
 
@@ -881,12 +906,32 @@ test("a current recording survives an invalid target constraint but cannot autho
 		const current = view(target);
 		assert.deepEqual(Array.from(current?.activity.keys() ?? [], call => call.name), ["child"]);
 		assert.equal(current?.outcome, undefined);
-		assert.deepEqual(current?.fallbackDetails, details);
+		assert.equal(current?.notice, undefined);
 		assert.equal(view(target, "other"), undefined);
 	}
 	const invalid = declaration({ required: ["cell_id"], properties: { cell_id: { type: "string", const: "other" } } });
 	assert.equal(projectCell({ name: "wait", declaration: invalid, input, request: { kind: "uninterpreted" }, partial: true },
 		result([], { details: { calls: [] } }), undefined, compileProjection), undefined);
+});
+
+test("a missing parent status preserves a matched child exit and a script failure, but not a receipt", () => {
+	const input = { code: "example()" };
+	const parent = declaration({ required: ["code"], properties: { code: { type: "string" } } });
+	const request = compileProjection(parent, "exec").request(input);
+	const child = { id: "a", name: "exec_command", settled: true, arguments: { cmd: "build" },
+		declaration: declaration({ required: ["cmd"], properties: { cmd: { type: "string" } } }) };
+	const trace = { name: child.name, nativeCallIds: [child.id], status: "done", result: { details: { exit_code: 7 } } };
+	const view = (extra: JsonObject) => projectCell({ name: "exec", declaration: parent, input, request, partial: false },
+		result([], { details: { codeMode: true, cellId: "c", traces: [trace], ...extra } }), { complete: true, calls: [child] }, compileProjection);
+	assert.deepEqual(view({})?.activity.get(child)?.report?.process, { state: "exited", exitCode: 7 });
+	assert.equal(view({})?.outcome, undefined);
+	const resumed = projectCell({ declaration: undefined, input, request: { kind: "uninterpreted" }, partial: false },
+		result([], { details: { codeMode: true, cellId: "c", traces: [trace] } }), { complete: true, calls: [child] }, compileProjection);
+	assert.deepEqual(resumed?.activity.get(child)?.report?.process, { state: "exited", exitCode: 7 });
+	assert.equal(resumed?.outcome, undefined);
+	const failed = view({ scriptError: { message: "script stopped", debug: true } });
+	assert.equal(failed?.outcome, "failed");
+	assert.equal(failed?.notice, "script stopped");
 });
 
 function omittedLaunchFixture() {
@@ -907,39 +952,32 @@ function omittedLaunchFixture() {
 			{ complete: false, calls: [child] }, compileProjection);
 		const entry = view?.activity.get(child);
 		assert.ok(entry);
-		return entry;
+		const { process, reportedFailure, outputReceipt, termination } = entry.report ?? {};
+		const outcome = process || reportedFailure || outputReceipt || termination
+			? { ...(process && { process }), ...(reportedFailure && { reportedFailure }),
+				...(outputReceipt && { outputReceipt }), ...(termination && { termination }) } : undefined;
+		return { request: entry.request, outcome };
 	}
 	return { activity, schema, valid };
 }
 
-test("recorded launches keep independent reports when the input carries additional data", () => {
+test("shell results are independent of optional input and declaration constraints", () => {
 	const { activity, schema, valid } = omittedLaunchFixture();
-	const extended = { ...valid, extra: { note: "added by caller" } };
 	const ordinary = activity(valid);
 	assert.deepEqual(ordinary.outcome, { process: { state: "exited", exitCode: 7 }, reportedFailure: true });
-	const partial = activity(extended);
-	assert.deepEqual(partial.request, { kind: "shell.launch", command: null });
-	assert.deepEqual(partial.outcome, ordinary.outcome);
-	assert.deepEqual(activity(extended, schema, true).outcome, { reportedFailure: true });
-	const empty = { cmd: "" }, simple = { required: ["cmd"], properties: { cmd: { type: "string" } } };
-	assert.deepEqual(activity(empty, simple).outcome, ordinary.outcome);
-	assert.deepEqual(activity(empty, simple, true).outcome, { reportedFailure: true });
-
-	for (const extra of [{ dry_run: true }, { session_id: 17 }, { command: "other" }]) {
-		assert.deepEqual(activity({ ...valid, ...extra }), partial);
+	const strict = { ...schema, additionalProperties: false, properties: { ...schema.properties, timeout_ms: { type: "number" } } };
+	for (const extra of [{ extra: { note: "caller" } }, { workdir: 5 }, { login: "on" }, { timeout: 5000 }, { timeout_ms: -1 }]) {
+		const args = { ...valid, ...extra };
+		for (const shape of [schema, strict]) {
+			const saved = activity(args, shape, true);
+			assert.deepEqual(saved.outcome, ordinary.outcome);
+			assert.deepEqual(saved.request, compileProjection(declaration(shape), "exec_command").request(args));
+			assert.equal(saved.request.kind === "shell.launch" && saved.request.command, valid.cmd);
+		}
 	}
-	const legacy = { ...schema, additionalProperties: false, properties: { ...schema.properties, timeout_ms: { type: "number" } } };
-	const saved = { ...valid, timeout: 5000 };
-	assert.deepEqual(compileProjection(declaration(legacy), "exec_command").request(saved),
-		{ kind: "shell.launch", command: valid.cmd, cwd: valid.workdir });
-	assert.equal(activity(saved, legacy).outcome, undefined);
-	const open = { ...legacy, additionalProperties: true };
-	assert.equal(compileProjection(declaration(open), "exec_command").request({ ...valid, timeout: "label" }).kind, "shell.launch");
-
-	for (const bad of [{ cmd: valid.cmd }, { ...extended, cmd: "" }, { ...valid, workdir: 5 }, { ...extended, login: "on" }]) {
-		assert.equal(activity(bad).outcome, undefined, JSON.stringify(bad));
+	for (const invalid of [{ cmd: "" }, { cmd: [] }, { ...valid, dry_run: true }, { ...valid, command: "other" }]) {
+		assert.deepEqual(activity(invalid).outcome, ordinary.outcome);
 	}
-	assert.equal(activity(extended, { ...schema, additionalProperties: false }).outcome, undefined);
 });
 
 test("opaque interpreter choices can corroborate a launch but cannot select its syntax", () => {
@@ -959,47 +997,120 @@ test("opaque interpreter choices can corroborate a launch but cannot select its 
 		const args = { ...valid, shell };
 		const entry = activity(args, shape);
 		assert.deepEqual(entry.outcome, known.outcome);
-		assert.deepEqual(entry.request, { kind: "shell.launch", command: null });
+		assert.deepEqual(entry.request, { kind: "shell.launch", command: valid.cmd, cwd: valid.workdir, shell: null });
 		assert.deepEqual(compileProjection(declaration(shape), "exec_command").request(args),
 			{ kind: "shell.launch", command: valid.cmd, cwd: valid.workdir, shell: null });
 	}
-	for (const shell of ["/", [], false]) assert.equal(activity({ ...valid, shell }, interpreter(bounded)).outcome, undefined);
-	assert.equal(activity({ ...valid, shell: {} }, interpreter({ enum: argv.enum })).outcome, undefined);
-	assert.equal(activity({ ...valid, shell: [] }, interpreter({ const: config.const })).outcome, undefined);
-	const overlapping = { oneOf: [text, { ...text, minLength: 2 }, { ...text, pattern: "^/" }] };
-	assert.equal(activity({ ...valid, shell: "/bin/bash" }, interpreter(overlapping)).outcome, undefined);
+	for (const shell of ["/", [], false, {}]) assert.deepEqual(activity({ ...valid, shell }, interpreter(bounded)).outcome, known.outcome);
 });
 
-test("a permitted negative wait preserves a launch failure without supplying process facts", () => {
+test("an invalid or negative wait drops the wait, not the command or exit", () => {
 	const { activity, schema, valid } = omittedLaunchFixture();
 	const wait = (minimum: number, defaults: Schema = {}) => ({ ...schema, properties: { ...schema.properties,
 		yield_time_ms: { type: "number", minimum, ...defaults } } });
-	const negative = { ...valid, yield_time_ms: -1 };
-	const implicit = wait(-1, { default: -1 });
-	assert.deepEqual(activity(negative, wait(-1)).outcome, { reportedFailure: true });
-	assert.deepEqual(activity(valid, implicit), activity(negative, wait(-1)));
-	assert.deepEqual(activity(undefined, implicit), activity(valid, implicit));
-	const running = { session_id: 17, output: "" };
-	assert.equal(activity(undefined, implicit, false, running).outcome, undefined);
-
+	for (const shape of [wait(-1), wait(0), wait(-1, { default: -1 }), wait(0, { default: -1 })]) {
+		assert.deepEqual(activity({ ...valid, yield_time_ms: -1 }, shape), activity(valid));
+		assert.deepEqual(activity(valid, shape, true), activity(valid));
+	}
 	const override = { ...valid, yield_time_ms: 0 };
-	assert.deepEqual(activity(override, implicit).outcome, activity(valid).outcome);
-	const hidden = activity({ ...override, extra: true }, implicit, false, running);
-	assert.deepEqual(hidden.request, { kind: "shell.launch", command: null });
-	assert.deepEqual(hidden.outcome?.process, { state: "active", sessionId: 17 });
-	assert.equal(activity(valid, wait(0, { default: -1 })).outcome, undefined);
-	assert.equal(activity(negative, wait(0)).outcome, undefined);
-
-	const issued = { failure_message: "refused", exit_code: 7, session_id: 42 };
-	assert.deepEqual(activity(negative, wait(-1), false, issued).outcome, { reportedFailure: true });
-	const clipped = activity(negative, wait(-1), true, issued);
-	assert.equal(clipped.outcome, undefined);
-	assert.deepEqual(clipped, activity(negative, wait(-1), false, { exit_code: 7 }));
-	assert.deepEqual(activity(negative, wait(-1), false, { ...issued, trace_truncated: true }), clipped);
-	assert.deepEqual(activity(override, implicit, true, running), clipped);
+	const entry = activity(override, wait(-1, { default: -1 }), false, { session_id: 17, output: "" });
+	assert.deepEqual(entry.outcome?.process, { state: "active", sessionId: 17 });
+	assert.deepEqual(entry.request, { kind: "shell.launch", command: valid.cmd, cwd: valid.workdir, wait: { milliseconds: 0 } });
 });
 
-test("a clipped shell trace can confirm a call failure but cannot supply a target or process receipt", () => {
+test("recorded child outcomes survive clipped, wrapped, missing and extra input independently", () => {
+	const patch = "*** Begin Patch\n*** Update File: alpha.ts\n@@\n-before\n+after\n*** End Patch";
+	const command = { cmd: "build project" };
+	function entry(name: string, args: Json | undefined, input: Json, details: JsonObject, preview = false, error = false) {
+		const child = { id: "id", name, arguments: args, declaration: undefined, settled: true, isError: error,
+			...(args === undefined && { omittedBytes: Buffer.byteLength(JSON.stringify(name === "apply_patch" ? { input: patch } : command)) }) };
+		const trace = { name, nativeCallIds: ["id"], status: error ? "error" : "done", preview, input, result: { details } };
+		const view = projectCell({ name: "exec", declaration: undefined, request: { kind: "program.javascript", source: "x()" },
+			input: { code: "x()" }, partial: false }, result([], { details: { codeMode: true, cellId: "c", status: "result", traces: [trace] } }),
+			{ complete: false, calls: [child] }, compileProjection);
+		const found = view?.activity.get(child);
+		assert.ok(found);
+		return found;
+	}
+	const exit = { exit_code: 7 };
+	for (const [args, input, preview] of [[command, { ...command, cwd: "/repo" }, false], [command, { cmd: "build…" }, true],
+		[undefined, command, true], [undefined, { cmd: [] }, false]] as const) {
+		const view = entry("exec_command", args, input, { ...exit, trace_truncated: true }, preview);
+		assert.equal(view.header.detail, "exit 7");
+		assert.equal(view.header.label, "Run failed");
+		if (args || input === command) assert.equal(view.header.target, command.cmd);
+	}
+	const clipped = entry("exec_command", undefined, { cmd: "bui" }, exit, true);
+	assert.equal(clipped.header.target, "bui…");
+	assert.equal(clipped.source, undefined);
+	assert.equal(clipped.header.detail, "exit 7");
+	assert.equal(entry("exec_command", command, { cmd: "other" }, exit).report, undefined);
+	assert.equal(entry("write_stdin", { session_id: 7 }, { session_id: 11 }, exit, true).report, undefined);
+	for (const [name, preview] of [["apply_patch", { dry_run: true }], ["apply_patch", { input: patch.slice(0, -18), dry_run: true }],
+		["write", { path: "a.ts", content: "x", dryRun: true }], ["edit", { path: "a.ts", oldText: "a", newText: "b", apply: false }]] as const) {
+		const recorded = entry(name, undefined, preview, { status: "success" }, true);
+		assert.equal(recorded.header.label, "Previewed changes");
+		assert.equal(recorded.source, undefined);
+	}
+	const restored = entry("apply_patch", undefined, patch, { status: "failed" }, true, true);
+	assert.equal(restored.request.kind, "change.patch");
+	assert.equal(restored.header.label, "Patch failed");
+	assert.ok(restored.report);
+	const write = entry("write", undefined, { path: "a.ts", content: "text…" }, {}, true);
+	assert.equal(write.header.target, "(a.ts…)");
+	assert.equal(write.header.label, "Write request");
+	assert.equal(write.source, undefined);
+	const edit = entry("edit", undefined, { path: "a.ts", oldText: "first", newText: "short…" }, {}, true);
+	assert.equal(edit.header.target, "(a.ts…)");
+	const saved = entry("apply_patch", undefined, patch.slice(0, -18), {}, true);
+	assert.equal(saved.header.target, "(alpha.ts…)");
+	assert.equal(saved.request.kind, "recorded");
+	assert.equal(entry("apply_patch", { input: patch }, patch + "\n", { status: "failed" }).header.state, "error");
+	assert.equal(entry("apply_patch", undefined, { input: patch, extra: false }, { diff: "-1 before\n+1 after" }).header.target, "alpha.ts");
+	assert.equal(entry("apply_patch", { input: patch }, patch, { diff: "-1 before\n+1 after" }, true).header.label, "Applied patch");
+	const active = { session_id: 17, output: "" };
+	assert.equal(entry("exec_command", command, command, active, true).header.label, "Started");
+	assert.equal(entry("exec_command", command, command, { ...active, trace_truncated: true }, true).header.state, "unconfirmed");
+	const more = patch.replace("*** End Patch", "*** Add File: beta.ts\n+b\n*** End Patch");
+	const a = "--- a/alpha.ts\n+++ b/alpha.ts\n@@ -1 +1 @@\n-before\n+after";
+	const b = "--- /dev/null\n+++ b/beta.ts\n@@ -0,0 +1 @@\n+b";
+	assert.equal(entry("apply_patch", more, more, { diff: a, result: { diff: b } }).header.label, "Applied patch");
+	assert.equal(entry("apply_patch", more, more, { diff: a, result: { diff: b, error: { message: "disk full" } } }).header.state, "error");
+	const changes = [{ path: "alpha.ts", displayDiff: "-1 before\n+1 after" }];
+	assert.equal(entry("apply_patch", more, more, { status: "success", changes }).header.label, "Applied patch");
+	assert.equal(entry("apply_patch", more, more, { changes }).header.label, "Patch request");
+	const move = patch.replace("\n@@", "\n*** Move to: moved.ts\n@@");
+	assert.equal(entry("apply_patch", move, move, { changedFiles: ["moved.ts"] }).header.label, "Applied patch");
+	const edits = [{ path: "a.ts", oldText: "a", newText: "b" }, { path: "b.ts", oldText: "c", newText: "d" }];
+	assert.equal(entry("edit", undefined, { edits }, {}, true).header.target, "(a.ts…)");
+	for (const name of ["bash", "exec_command"]) {
+		const args = { command: "ls" };
+		const call = compileProjection(undefined, name);
+		const request = call.request(args);
+		assert.equal(entry(name, args, args, {}).header.state, "complete");
+		assert.equal(entry(name, args, args, {}, true).header.state, "unconfirmed");
+		assert.equal(entry(name, args, args, { running: true, exit_code: 0 }).header.state, "unconfirmed");
+		assert.equal(titleFacts(name, request, undefined, true, true, false, false, true).state, "unconfirmed");
+		assert.equal(titleFacts(name, request, call.result(result([]), request), true, true, false, false, true).state, "complete");
+	}
+});
+
+
+test("a saved Read preview cannot establish how many lines were returned", () => {
+	const child = { id: "read", name: "read", arguments: { path: "a.ts", offset: 11 }, declaration: undefined, settled: true };
+	const target = (preview: boolean) => {
+		const trace = { name: child.name, nativeCallIds: [child.id], status: "done", preview,
+			result: { content: [{ type: "text", text: "one\ntwo" }] } };
+		const view = projectCell({ name: "exec", declaration: undefined, request: { kind: "program.javascript", source: "x()" },
+			input: { code: "x()" }, partial: false }, result([], { details: { codeMode: true, cellId: "c", status: "result", traces: [trace] } }),
+			{ complete: true, calls: [child] }, compileProjection);
+		return view?.activity.get(child)?.header.target;
+	};
+	assert.equal(target(false), "a.ts (L11–12)");
+	assert.equal(target(true), "a.ts");
+});
+
+test("a saved preview retains explicit exits, not inferred receipts or foreign session facts", () => {
 	const input = { code: "example()" };
 	const parent = declaration({ required: ["code"], properties: { code: { type: "string" } } });
 	const request = compileProjection(parent, "exec").request(input);
@@ -1017,27 +1128,33 @@ test("a clipped shell trace can confirm a call failure but cannot supply a targe
 			{ complete: false, calls: [child] }, compileProjection);
 		const entry = view?.activity.get(child);
 		assert.ok(entry);
-		return entry;
+		const { process, reportedFailure, outputReceipt, termination } = entry.report ?? {};
+		assert.equal(outputReceipt, undefined);
+		assert.equal(termination, undefined);
+		const outcome = process || reportedFailure ? { ...(process && { process }), ...(reportedFailure && { reportedFailure }) } : undefined;
+		return { request: entry.request, outcome };
 	}
 
 	const failure = { failure_message: "rejected", exit_code: 7, output: "" };
 	const failed = { reportedFailure: true };
-	assert.deepEqual(activity(launch, failure).outcome, failed);
+	const exit = { state: "exited", exitCode: 7 };
+	assert.deepEqual(activity(launch, failure).outcome, { ...failed, process: exit });
 	const withInput = activity(launch, failure, { input: run });
-	assert.deepEqual(withInput.request, { kind: "shell.launch", command: null });
-	assert.deepEqual(withInput.outcome, failed);
+	assert.deepEqual(withInput.request, { kind: "shell.launch", command: run.cmd });
+	assert.deepEqual(withInput.outcome, { ...failed, process: exit });
 	const invalid = { cmd: 1234567 };
 	assert.equal(Buffer.byteLength(JSON.stringify(invalid)), launch.omittedBytes);
-	assert.equal(activity(launch, failure, { input: invalid }).outcome, undefined);
-	assert.equal(activity(launch, { ...failure, session_id: 17 }).outcome, undefined);
-	assert.equal(activity(launch, failure, { preview: "true" }).outcome, undefined);
+	assert.deepEqual(activity(launch, failure, { input: invalid }).outcome, { ...failed, process: exit });
+	assert.deepEqual(activity(launch, { ...failure, session_id: 17 }).outcome, { process: exit });
+	assert.deepEqual(activity(launch, failure, { preview: "true" }).outcome, { ...failed, process: exit });
 
 	assert.deepEqual(activity(poll, { session_id: 99 }, {}, { failureMessage: "denied", sessionId: 17 }).outcome, failed);
 	assert.deepEqual(activity(poll, failure, {}, { sessionId: 99 }).outcome, failed);
-	for (const fields of [{ session_id: 99 }, { sessionId: "17" }, { session_id: 17, sessionId: 99 }, { failure_message: " " }]) {
+	assert.deepEqual(activity(poll, { ...failure, failure_message: " " }).outcome, { process: exit });
+	for (const fields of [{ session_id: 99 }, { sessionId: "17" }, { session_id: 17, sessionId: 99 }]) {
 		assert.equal(activity(poll, { ...failure, ...fields }).outcome, undefined);
 	}
-	assert.equal(activity(poll, { session_id: 17, running: true, output: "" }).outcome, undefined);
+	assert.deepEqual(activity(poll, { session_id: 17, running: true, output: "" }).outcome, { process: { state: "active", sessionId: 17 } });
 
 	const lost = { ...failure, trace_truncated: true };
 	const intact = { session_id: 17, output: "", exit_code: 5 };
@@ -1053,7 +1170,7 @@ test("a clipped shell trace can confirm a call failure but cannot supply a targe
 	assert.deepEqual(delivered.process, { state: "exited", exitCode: 7 });
 });
 
-test("a matching trace adds detail to a fixed action but cannot select an omitted operation", () => {
+test("a matched trace supplies an omitted input even when the declaration permits several actions", () => {
 	const input = { code: "example()" };
 	const parent = declaration({ type: "object", required: ["code"], properties: { code: { type: "string" } } });
 	const request = compileProjection(parent, "exec").request(input);
@@ -1081,16 +1198,16 @@ test("a matching trace adds detail to a fixed action but cannot select an omitte
 	}
 
 	const common = { lang: "ts", rewrite: "bar" };
-	for (const [tool, actual, reported, family] of [
-		[rewrite, { ...common, pattern: "foo1", apply: true }, { ...common, pattern: "foo", apply: false }, "rewrite"],
-		[web, { open: [{ ref_id: "https://a.ex" }] }, { search_query: [{ q: "abcdefghi" }] }, "web"],
-		[edit, { path: "a.ts", oldText: "12345", newText: "67890" }, { patch: "*** Begin Patch\n*** End Patch         " }, "edit"],
-		[stored, { responseId: "r", offset: 12345 }, { responseId: "r", findText: "a" }, "stored"],
+	for (const [tool, actual, reported] of [
+		[rewrite, { ...common, pattern: "foo1", apply: true }, { ...common, pattern: "foo", apply: false }],
+		[web, { open: [{ ref_id: "https://a.ex" }] }, { search_query: [{ q: "abcdefghi" }] }],
+		[edit, { path: "a.ts", oldText: "12345", newText: "67890" }, { patch: "*** Begin Patch\n*** End Patch         " }],
+		[stored, { responseId: "r", offset: 12345 }, { responseId: "r", findText: "a" }],
 	] as const) {
 		const projection = compileProjection(tool, "tool");
 		assert.notEqual(projection.request(actual).kind, "uninterpreted");
 		assert.notEqual(projection.request(reported).kind, "uninterpreted");
-		assert.deepEqual(activity(tool, actual, reported), { kind: "recorded", action: family });
+		assert.deepEqual(activity(tool, actual, reported), projection.request(reported));
 	}
 	assert.deepEqual(activity(fixed, { path: "a.png" }, { path: "a.png" }), { kind: "image.view", path: "a.png" });
 });
@@ -1132,7 +1249,7 @@ test("web request projection omits only Pi-omitted nulls in sections, items and 
 		settings: { search_context_size: null }, response_length: null };
 	const expected = { kind: "web.compound", actions: [{ kind: "search", query: "news" }] };
 	assert.deepEqual(web.request(args), expected);
-	assert.deepEqual(web.request({ ...args, extra: null }), { ...expected, additionalInputs: ["extra"] });
+	assert.deepEqual(web.request({ ...args, extra: null }), expected);
 });
 
 test("known nullable options can be inactive on a poll, send or stop request", () => {
@@ -1143,7 +1260,7 @@ test("known nullable options can be inactive on a poll, send or stop request", (
 	assert.equal(session.request(args).kind, "session.poll");
 	assert.equal(session.request({ ...args, chars: "hello" }).kind, "session.send");
 	assert.equal(session.request({ ...args, terminate: true }).kind, "session.terminate");
-	assert.equal(session.request({ ...args, unknown: null }).kind, "session.unknown");
+	assert.equal(session.request({ ...args, unknown: null }).kind, "session.poll");
 	assert.equal(session.request({ session_id: 2 }).kind, "session.unknown");
 	assert.equal(session.result(result([], { details: { running: true, session_id: 2 } })).process, undefined);
 });
@@ -1155,7 +1272,7 @@ test("execution needs compatible facets and does not borrow unrelated descriptio
 	assert.equal(named.request({ code: "x()" }).kind, "program.javascript");
 	assert.equal(named.request({ code: "x()", cmd: "x" }).kind, "uninterpreted");
 	assert.equal(tool({ code: text, language: text }, ["code"], "exec").request({ code: "x", language: "sql" }).kind, "uninterpreted");
-	assert.equal(tool({ code: text, tracking: text }, ["code", "tracking"], "exec").request({ code: "x", tracking: "y" }).kind, "uninterpreted");
+	assert.equal(tool({ code: text, tracking: text }, ["code", "tracking"], "exec").request({ code: "x", tracking: "y" }).kind, "program.javascript");
 	const choice = { anyOf: [{ ...text, enum: ["x"] }, { type: "null" }] };
 	assert.equal(tool({ code: choice }, ["code"], "exec").request({ code: "x" }).kind, "uninterpreted");
 
@@ -1216,9 +1333,10 @@ test("nullable TypeScript options preserve the source, bindings and recorded act
 		assert.deepEqual(request, expected);
 		assert.deepEqual(projection.request({ ...input, strings, resultFormat: "text" }), { ...expected, strings });
 
-		for (const invalid of [{ ...input, strings: { message: 42 } }, { ...input, resultFormat: "xml" }, { code: source }]) {
-			assert.equal(projection.request(invalid).kind, "uninterpreted");
+		for (const partial of [{ ...input, strings: { message: 42 } }, { ...input, resultFormat: "xml" }, { code: source, extra: true }]) {
+			assert.deepEqual(projection.request(partial), expected);
 		}
+		assert.deepEqual(projection.request({ code: source, strings: { ...strings, invalid: 42 } }), { ...expected, strings });
 
 		const view = projectCell({ name: "codemode", declaration: tool, request, input, partial: false }, result([]),
 			{ complete: true, calls: [{ id: "1", name: "read", arguments: {}, declaration: undefined, settled: true }] }, compileProjection);
@@ -1235,7 +1353,7 @@ test("nullable TypeScript options preserve the source, bindings and recorded act
 		code, strings: bindings, resultFormat: { ...format, type: ["string", "null"] },
 	} }));
 	assert.deepEqual(restricted.request({ code: source, resultFormat: "json" }), expected);
-	assert.equal(restricted.request({ code: source, resultFormat: null }).kind, "uninterpreted", "the enum still excludes null");
+	assert.deepEqual(restricted.request({ code: source, resultFormat: null }), expected);
 });
 
 test("search dialects, excludes, and string queries preserve distinct meanings", () => {
@@ -1527,7 +1645,7 @@ function compoundWeb(overrides: Schema = {}) {
 	}));
 }
 
-test("compound web requests retain independent operations and flag other input", () => {
+test("compound web requests retain independent operations without turning metadata into operations", () => {
 	const compound = compoundWeb();
 	const quote = { ticker: "ABC", type: "equity" };
 	assert.deepEqual(compound.request({
@@ -1549,7 +1667,7 @@ test("compound web requests retain independent operations and flag other input",
 		kind: "web.compound", actions: [
 			{ kind: "open", reference: "page" }, { kind: "open", reference: "other" }, { kind: "click", reference: "page", linkId: 0 },
 		],
-		additionalInputs: ["open", "click", "find", "finance"],
+
 	});
 
 	const search = { kind: "search", query: "same" }, image = { kind: "image-search", query: "same" };
@@ -1559,14 +1677,13 @@ test("compound web requests retain independent operations and flag other input",
 	assert.deepEqual(compound.request({ ...settings, open: [] }), { kind: "web.compound", actions: [] });
 	for (const key of ["news_search", "video_query", "extra"]) {
 		const mixed = compound.request({ search_query: queries, image_query: queries, [key]: queries });
-		assert.deepEqual(mixed, { kind: "web.compound", actions: [search, image], additionalInputs: [key] });
+		assert.deepEqual(mixed, { kind: "web.compound", actions: [search, image] });
 	}
 	const incomplete = [{}, ...queries, "bad", { q: " " }, { q: "same", domains: [42] }];
 	for (const input of [incomplete, JSON.stringify(incomplete)]) {
 		const request = compound.request({ search_query: input, settings: { future: false } });
 		assert.equal(request.kind, "web.compound");
 		assert.deepEqual(request.actions, [search, search]);
-		assert.deepEqual(new Set(request.additionalInputs), new Set(["search_query", "settings"]));
 	}
 });
 
@@ -1589,7 +1706,7 @@ test("web entries require a valid target but retain independently supported filt
 			kind: "web.compound", actions: [
 				{ ...search, domains: filter }, { ...search, recencyDays: 3 },
 				{ kind: "image-search", query: "node", domains: filter },
-			], additionalInputs: ["search_query", "image_query"],
+			],
 		});
 	}
 });
@@ -1612,12 +1729,12 @@ test("a bad duration leaves the weather lookup visible even when strict mode req
 		});
 		const invalid = { ...entry, duration: "seven" };
 		assert.deepEqual(web.request({ search_query, weather: [invalid] }), {
-			kind: "web.compound", actions: [search, lookup(invalid)], additionalInputs: ["weather"],
+			kind: "web.compound", actions: [search, lookup(invalid)],
 		});
 	}
 	for (const options of [{ duration: { ...duration, default: 0 } }, { future: { type: "boolean", default: true } }]) {
 		assert.deepEqual(weather(options).request({ weather: [place] }), {
-			kind: "web.compound", actions: [lookup(place)], additionalInputs: ["weather"],
+			kind: "web.compound", actions: [lookup(place)],
 		});
 	}
 });
@@ -1633,7 +1750,7 @@ test("an unused nullable date does not require interpreting a pattern on its str
 	const lookup = (suppliedArguments: JsonObject) => ({ kind: "lookup", section: "sports", suppliedArguments });
 	assert.deepEqual(web.request({ sports: [empty] }), { kind: "web.compound", actions: [lookup(empty)] });
 	assert.deepEqual(web.request({ sports: [supplied] }), {
-		kind: "web.compound", actions: [lookup(supplied)], additionalInputs: ["sports"],
+		kind: "web.compound", actions: [lookup(supplied)],
 	});
 });
 
@@ -1648,10 +1765,10 @@ test("a nullable modifier is not an identity and an empty crypto market is meani
 	const lookup = (suppliedArguments: JsonObject) => ({ kind: "lookup", section: "finance", suppliedArguments });
 	assert.deepEqual(web.request({ finance: [crypto] }), { kind: "web.compound", actions: [lookup(crypto)] });
 	assert.deepEqual(web.request({ finance: [badMarket] }), {
-		kind: "web.compound", actions: [lookup(badMarket)], additionalInputs: ["finance"],
+		kind: "web.compound", actions: [lookup(badMarket)],
 	});
 	assert.deepEqual(web.request({ finance: [{ ...crypto, ticker: "  " }] }), {
-		kind: "web.compound", actions: [], additionalInputs: ["finance"],
+		kind: "web.compound", actions: [],
 	});
 });
 
@@ -1662,7 +1779,7 @@ test("a blank domain invalidates the filter, not the query or independent links"
 			{ ref_id: "p", id: -1 }, { ref_id: "p", id: 1.5 }, { ref_id: "p", id: 0 },
 		] }), {
 			kind: "web.compound", actions: [{ kind: "search", query: "node" }, { kind: "click", reference: "p", linkId: 0 }],
-			additionalInputs: ["search_query", "click"],
+
 		});
 	}
 });
@@ -1677,20 +1794,20 @@ test("domain uniqueness applies to a filter, not to the search or its siblings",
 	const search = { kind: "search", query: "pi" };
 	assert.deepEqual(compoundWeb().request({ search_query: [entry] }), { kind: "web.compound", actions: [{ ...search, domains }] });
 	assert.deepEqual(web.request({ search_query: [entry, { q: "pi", domains: ["pi.org"] }] }), {
-		kind: "web.compound", actions: [search, { ...search, domains: ["pi.org"] }], additionalInputs: ["search_query"],
+		kind: "web.compound", actions: [search, { ...search, domains: ["pi.org"] }],
 	});
 });
 
-test("section limits flag the supplied list without truncating valid or repeated actions", () => {
+test("section limits do not truncate valid or repeated actions", () => {
 	const items = { type: "object", properties: { q: { type: "string" } }, required: ["q"] };
 	const section = { type: "array", items, minItems: 1 };
 	const web = compoundWeb({ search_query: { anyOf: [section, { type: "null" }], maxItems: 1 } });
 	const one = { q: "equal" }, action = { kind: "search", query: "equal" };
 	assert.deepEqual(web.request({ search_query: null }), { kind: "web.compound", actions: [] });
 	assert.deepEqual(web.request({ search_query: one }), { kind: "web.compound", actions: [action] });
-	assert.deepEqual(web.request({ search_query: [] }), { kind: "web.compound", actions: [], additionalInputs: ["search_query"] });
+	assert.deepEqual(web.request({ search_query: [] }), { kind: "web.compound", actions: [] });
 	assert.deepEqual(web.request({ search_query: JSON.stringify([one, one]) }), {
-		kind: "web.compound", actions: [action, action], additionalInputs: ["search_query"],
+		kind: "web.compound", actions: [action, action],
 	});
 });
 
@@ -1712,7 +1829,7 @@ test("web formats apply only to their roles; an unsupported modifier does not hi
 	const badDate = { ...place, start: "2023-02-29" };
 	assert.deepEqual(web.request({ search_query: [{ q: "node", domains: [url] }], open: [{ ref_id: "not a URI" }], weather: [badDate] }), {
 		kind: "web.compound", actions: [{ kind: "search", query: "node" }, lookup(badDate)],
-		additionalInputs: ["search_query", "open", "weather"],
+
 	});
 });
 
@@ -1725,11 +1842,11 @@ test("a page reference satisfies its own alternative, including the format and l
 	const text = { type: "string" };
 	assert.deepEqual(open({ anyOf: [uri, text] }), { kind: "web.compound", actions: [page, doc] });
 	assert.deepEqual(open({ anyOf: [uri, { ...text, const: "other" }] }),
-		{ kind: "web.compound", actions: [page], additionalInputs: ["open"] });
-	assert.deepEqual(open({ oneOf: [uri, text] }), { kind: "web.compound", actions: [doc], additionalInputs: ["open"] });
+		{ kind: "web.compound", actions: [page] });
+	assert.deepEqual(open({ oneOf: [uri, text] }), { kind: "web.compound", actions: [doc] });
 });
 
-test("implicit web item options affect coverage only for the entries that use them", () => {
+test("implicit web item options do not change supplied actions", () => {
 	const request = (options: Schema, entries: JsonObject[]) => {
 		const items = { type: "object", required: ["q"], properties: { q: { type: "string" }, ...options } };
 		return compoundWeb({ search_query: { type: "array", items } }).request({ search_query: entries });
@@ -1737,22 +1854,21 @@ test("implicit web item options affect coverage only for the entries that use th
 	const entry = { q: "node" };
 	const search = { kind: "search", query: "node" };
 	const expected = { kind: "web.compound", actions: [search] };
-	const partial = { ...expected, additionalInputs: ["search_query"] };
 	assert.deepEqual(request({ future: { type: "boolean" } }, [entry]), expected);
-	assert.deepEqual(request({ future: { type: "boolean", default: true } }, [entry]), partial);
-	assert.deepEqual(request({ future: { $ref: "#/$defs/unavailable" } }, [entry]), partial);
+	assert.deepEqual(request({ future: { type: "boolean", default: true } }, [entry]), expected);
+	assert.deepEqual(request({ future: { $ref: "#/$defs/unavailable" } }, [entry]), expected);
 	const recency = { anyOf: [{ type: "number", maximum: 3, default: 5 }, { type: "null" }] };
-	assert.deepEqual(request({ recency }, [{ ...entry, recency: null }]), partial);
+	assert.deepEqual(request({ recency }, [{ ...entry, recency: null }]), expected);
 	assert.deepEqual(request({ recency }, [{ ...entry, recency: 2 }]), { ...expected, actions: [{ ...search, recencyDays: 2 }] });
 
 	const domains = { type: "array", items: { type: "string" }, default: "example.org" };
-	assert.deepEqual(request({ domains }, [entry]), partial);
+	assert.deepEqual(request({ domains }, [entry]), expected);
 	const filtered = { ...expected, actions: [{ ...search, domains: ["example.org"] }] };
 	assert.deepEqual(request({ domains: { type: "array" } }, [{ ...entry, domains: ["example.org"] }]), filtered);
 	assert.deepEqual(request({ domains }, [{ ...entry, domains: "example.org" }]), filtered);
 });
 
-test("web options check literal choices and implicit values without losing a search", () => {
+test("invalid display options do not hide a search", () => {
 	const section = { type: "array", items: { type: "object", properties: { q: { type: "string" } } } };
 	const lengths = { anyOf: ["short", "medium", "long"].map(value => ({ type: "string", const: value })) };
 	const size = { type: ["string", "null"], enum: ["low", "medium", "high", null] };
@@ -1765,28 +1881,27 @@ test("web options check literal choices and implicit values without losing a sea
 	assert.deepEqual(request({ response_length: "short", settings: { search_context_size: null } }), expected);
 	assert.deepEqual(request({ response_length: null, settings: { search_context_size: "high" } }), expected);
 	assert.deepEqual(request({ response_length: "longer", settings: { search_context_size: "small" } }),
-		{ ...expected, additionalInputs: ["response_length", "settings"] });
+		expected);
 	const invalid = { ...lengths, default: "longer" };
-	assert.deepEqual(request({}, invalid), { ...expected, additionalInputs: ["response_length"] });
+	assert.deepEqual(request({}, invalid), expected);
 	assert.deepEqual(request({ response_length: "medium" }, invalid), expected);
 });
 
-test("strict settings distinguish an unchanged default from a supplied object missing a required option", () => {
+test("strict settings do not affect supplied search terms", () => {
 	const size = { anyOf: [{ type: "string", enum: ["low", "high"] }, { type: "null" }] };
 	const settings = { type: "object", properties: { search_context_size: size }, required: ["search_context_size"], default: {} };
 	const web = (field: Schema) => compoundWeb({ settings: { anyOf: [field, { type: "null" }] } });
 	const projection = web(settings);
 	const args = { search_query: [{ q: "pi" }] };
 	const expected = { kind: "web.compound", actions: [{ kind: "search", query: "pi" }] };
-	const partial = { ...expected, additionalInputs: ["settings"] };
 	assert.deepEqual(projection.request({ ...args, settings: null }), expected);
-	assert.deepEqual(projection.request({ ...args, settings: {} }), partial);
+	assert.deepEqual(projection.request({ ...args, settings: {} }), expected);
 	assert.deepEqual(projection.request({ ...args, settings: { search_context_size: null } }), expected);
-	assert.deepEqual(web({ ...settings, default: { search_context_size: "unknown" } }).request(args), partial);
-	assert.deepEqual(web({ ...settings, properties: { search_context_size: { type: "string" } } }).request(args), partial);
+	assert.deepEqual(web({ ...settings, default: { search_context_size: "unknown" } }).request(args), expected);
+	assert.deepEqual(web({ ...settings, properties: { search_context_size: { type: "string" } } }).request(args), expected);
 });
 
-test("only recognized inactive web fields can be omitted from the operation summary", () => {
+test("only web actions become operations", () => {
 	const search = { type: ["array", "null"], items: { type: "object", required: ["q", "recency", "domains"], properties: {
 		q: { type: "string" }, recency: { type: ["number", "null"] }, domains: { type: ["array", "null"], items: { type: "string" } },
 	} } };
@@ -1803,7 +1918,7 @@ test("only recognized inactive web fields can be omitted from the operation summ
 	const expected = { kind: "web.compound", actions: [{ kind: "search", query: "node" }, { kind: "open", reference: "doc" }] };
 	assert.deepEqual(web.request(args), expected);
 	assert.deepEqual(web.request({ ...args, image_query: null, response_length: null, settings: { search_context_size: null } }), expected);
-	assert.deepEqual(web.request({ ...args, future: null }), { ...expected, additionalInputs: ["future"] });
+	assert.deepEqual(web.request({ ...args, future: null }), expected);
 	assert.deepEqual(web.request({ search_query: [{ q: "node", recency: null, domains: ["example.org"] }] }),
 		{ kind: "web.compound", actions: [{ kind: "search", query: "node", domains: ["example.org"] }] });
 });

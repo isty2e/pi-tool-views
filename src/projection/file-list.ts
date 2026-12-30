@@ -2,7 +2,7 @@ import type { EffectiveDeclaration, RequestView, ResultPart, SuppliedToolResult 
 import { hasPhrase, object } from "./schema.ts";
 import { searchContinuation } from "./search-text.ts";
 
-export function fileListParts(result: SuppliedToolResult, declaration: EffectiveDeclaration,
+export function fileListParts(result: SuppliedToolResult, declaration: EffectiveDeclaration | undefined,
   request: RequestView | undefined): readonly ResultPart[] | undefined {
   if (result.isError || (request?.kind !== "search.files" && request?.kind !== "search.list")
     || result.content.length !== 1 || result.content[0]?.kind !== "text") return undefined;
@@ -10,9 +10,9 @@ export function fileListParts(result: SuppliedToolResult, declaration: Effective
   if (object(details?.truncation)?.truncated === true) return undefined;
   const grouped = typeof details?.totalMatched === "number" && Number.isSafeInteger(details.totalMatched) && details.totalMatched >= 0
     && typeof details?.totalFiles === "number" && Number.isSafeInteger(details.totalFiles) && details.totalFiles >= 0;
-  const directory = request.kind === "search.list" && hasPhrase(declaration.description, "list directory contents")
-    && hasPhrase(declaration.description, "suffix for directories");
-  const native = request.kind === "search.files" && hasPhrase(declaration.description, "returns matching file paths relative to the search directory");
+  const directory = request.kind === "search.list" && (!declaration || hasPhrase(declaration.description, "list directory contents")
+    && hasPhrase(declaration.description, "suffix for directories"));
+  const native = request.kind === "search.files" && (!declaration || hasPhrase(declaration.description, "returns matching file paths relative to the search directory"));
   if (!grouped && !native && !directory) return undefined;
   const text = result.content[0].text;
   if (!text || text === "(empty directory)" || text === "No files found matching pattern") return undefined;

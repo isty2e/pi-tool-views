@@ -1,4 +1,3 @@
-import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
 import type { Theme } from "@earendil-works/pi-coding-agent";
@@ -8,10 +7,9 @@ import { locationLabel } from "../location-label.ts";
 import { terminalControls } from "./terminal-controls.ts";
 
 export function applicationText(report: ScopedApplicationReport): string {
-  const target = report.scope.kind === "call" ? "Call" : report.scope.path + (report.scope.moveTo ? ` → ${report.scope.moveTo}` : "");
-  const outcome = report.outcome === "reported-complete" ? "reported complete"
-    : report.outcome === "reported-partial" ? "reported partial result" : report.partialEffects ? "reported failure with possible partial changes" : "reported failure";
-  return `${target}: ${outcome}`;
+  const action = report.outcome === "reported-complete" ? "Completed" : report.outcome === "reported-partial"
+    ? "Partially applied" : report.partialEffects ? "Failed; some changes may have been applied" : "Failed";
+  return report.scope.kind === "call" ? action : `${action}: ${report.scope.path}${report.scope.moveTo ? ` → ${report.scope.moveTo}` : ""}`;
 }
 
 export function locationQualifier(location: ReportedLocation, plural: boolean): string {
@@ -153,11 +151,18 @@ export class PreviewEdges {
   readonly head: number;
   readonly tail: number;
   skipped = 0;
+  more = false;
 
   constructor(limit: number, mode: Settings["shellWindow"]) {
     const split = headRows(limit, mode);
     this.head = split + 1;
     this.tail = limit - split + 1;
+  }
+
+  stop(rows: number): boolean {
+    if (this.tail !== 1 || rows < this.head) return false;
+    this.more = true;
+    return true;
   }
 
   countOnly(index: number, length: number, rows: number): boolean {
@@ -212,7 +217,9 @@ export function compactTarget(text: string, width: number, home = ""): string {
   if (home && (value === home || value.startsWith(`${home}/`))) value = `~${value.slice(home.length)}`;
   if (visibleWidth(value) <= width) return value;
   if (width < 3) return truncateToWidth(value, Math.max(1, width));
-  const first = Math.min(Math.floor(width / 3), Math.max(1, value.indexOf("/") + 1));
+  const basename = value.slice(value.lastIndexOf("/") + 1);
+  const first = visibleWidth(basename) < width && value.includes("/")
+    ? Math.min(Math.floor(width / 3), width - visibleWidth(basename) - 1) : Math.min(Math.floor(width / 3), Math.max(1, value.indexOf("/") + 1));
   const tail = Math.max(1, width - first - 1);
   return `${sliceByColumn(value, 0, first)}…${sliceByColumn(value, Math.max(0, visibleWidth(value) - tail), tail)}`;
 }
@@ -224,6 +231,7 @@ export function sourceLines(source: SourceText, path: string | undefined, width:
 
 export interface PreparedSource {
   readonly lines: readonly string[];
+  readonly previewHead?: number;
   readonly columns: readonly number[];
   readonly numbering: {
     readonly start: number;
@@ -256,28 +264,32 @@ function highlightLiteralBash(text: string): string[] | undefined {
 }
 
 export function prepareSource(source: SourceText, path: string | undefined, numbered: boolean, theme: Theme,
-  minimumLabelWidth = 0): PreparedSource {
+  minimumLabelWidth = 0, head?: number): PreparedSource {
   const raw = safeText(source.text, false);
   const language = source.language ?? (path ? getLanguageFromPath(path) : undefined);
+  // Give the grammar some lookahead without highlighting the whole file for a head preview.
+  const rows = head !== undefined ? raw.split("\n") : undefined;
+  const partial = rows && head !== undefined && rows.length > head + 64;
+  const input = partial && language ? rows.slice(0, head + 64).join("\n") : raw;
+  // One minified line can dwarf an ordinary preview. Color it on expansion instead.
+  const deferColor = language && head !== undefined && input.length > 32_768;
+  const syntax = deferColor ? undefined : language;
   let highlighted: string[];
   let fallback = false;
   try {
-    const literal = language === "bash" ? highlightLiteralBash(raw) : undefined;
-    highlighted = literal ?? (language ? highlightCode(raw, language) : raw.split("\n"));
-  } catch { highlighted = raw.split("\n"); fallback = true; }
+    const literal = syntax === "bash" ? highlightLiteralBash(input) : undefined;
+    highlighted = literal ?? (syntax ? highlightCode(input, syntax) : rows ?? raw.split("\n"));
+  } catch { highlighted = input.split("\n"); fallback = true; }
 
-  return measureSource(source, numbered, theme, minimumLabelWidth, highlighted, fallback);
-}
-
-function measureSource(source: SourceText, numbered: boolean, theme: Theme, minimumLabelWidth: number,
-  highlighted: readonly string[], fallback: boolean): PreparedSource {
+  const lineCount = rows?.length ?? highlighted.length;
+  if (partial) highlighted.length = Math.min(highlighted.length, head);
   const start = source.firstLine1;
   const numbering: PreparedSource["numbering"] = numbered && typeof start === "number" && Number.isSafeInteger(start) && start > 0
-    ? { start, prefixes: [], identifiers: source.lineIdentifiers?.length === highlighted.length ? source.lineIdentifiers.slice() : undefined }
+    ? { start, prefixes: [], identifiers: source.lineIdentifiers?.length === lineCount ? source.lineIdentifiers : undefined }
     : undefined;
   let digits = 0;
   if (numbering) {
-    digits = Math.max(minimumLabelWidth, String(numbering.start + (highlighted.length - 1)).length);
+    digits = Math.max(minimumLabelWidth, String(numbering.start + (lineCount - 1)).length);
     numbering.identifiers?.forEach((id, index) => {
       digits = Math.max(digits, visibleWidth(locationLabel(numbering.start + index, id)));
     });
@@ -291,99 +303,33 @@ function measureSource(source: SourceText, numbered: boolean, theme: Theme, mini
     minimumWidth = Math.max(minimumWidth, gutter + width);
     return width;
   });
-  return { lines: highlighted, columns, numbering, gutter, prefix, minimumWidth, fallback };
+  return { lines: highlighted, columns, numbering, gutter, prefix, minimumWidth, fallback, ...(head !== undefined && (partial || deferColor) && { previewHead: head }) };
 }
 
 type SourcePart = Extract<ResultPart, { kind: "source" }>;
 
-interface HiddenLines {
-  readonly head: number;
-  readonly tail: number;
-  readonly count: number;
-  readonly maxColumns: number;
-  readonly packed: Uint8Array | undefined;
-}
-
 export interface ResultSource {
   readonly part: SourcePart;
   readonly paint: PreparedSource;
-  readonly hidden?: HiddenLines;
 }
 
 function sourceWidth(width: number, gutter: number): number {
   return Math.max(1, width > gutter ? width - gutter : width);
 }
 
-function retainSource(part: SourcePart, paint: PreparedSource, width: number, preview?: PreviewEdges): ResultSource {
-  if (!preview || paint.fallback) return { part, paint };
-  const { head, tail } = preview;
-  const end = paint.lines.length - tail;
-  if (head >= end) return { part, paint };
-
-  const available = sourceWidth(width, paint.gutter);
-  let maxColumns = 0, characters = 0, styled = false;
-  for (let i = head; i < end; i++) {
-    maxColumns = Math.max(maxColumns, paint.columns[i]!);
-    if (maxColumns > available) return { part, paint };
-    const line = paint.lines[i]!;
-    characters += line.length;
-    styled ||= line.includes("\x1b");
-  }
-
-  let packed: Uint8Array | undefined;
-  if (styled) {
-    try {
-      // Preserve exact JS strings, including lone surrogates. Do not pin a zlib slab per card.
-      const buffer = deflateRawSync(JSON.stringify(paint.lines.slice(head, end)), { level: 1 });
-      if (buffer.byteLength >= characters) return { part, paint };
-      packed = new Uint8Array(buffer);
-    } catch { return { part, paint }; }
-  }
-
-  const ends = <T>(items: readonly T[]) => items.slice(0, head).concat(items.slice(end));
-  // Substrings can keep the entire highlighted block alive. Repack only the retained lines.
-  const lines = ends(paint.lines).join("\n").split("\n");
-  const numbers = paint.numbering;
-  const numbering = numbers && { ...numbers, identifiers: numbers.identifiers && ends(numbers.identifiers) };
-  return { part, paint: { ...paint, lines, columns: ends(paint.columns), numbering },
-    hidden: { head, tail, count: end - head, maxColumns, packed } };
-}
-
-function restoreSource(part: SourcePart, paint: PreparedSource, hidden: HiddenLines, numbered: boolean, theme: Theme): PreparedSource {
-  if (!hidden.packed) return prepareSource(part.source, part.path, numbered, theme);
-
-  let middle: string[];
-  try { middle = JSON.parse(inflateRawSync(hidden.packed).toString("utf8")); }
-  catch { return prepareSource(part.source, part.path, numbered, theme); }
-
-  const lines = paint.lines.slice(0, hidden.head).concat(middle, paint.lines.slice(hidden.head));
-  return measureSource(part.source, numbered, theme, 0, lines, false);
-}
-
 export function layoutResultSource(part: SourcePart, width: number, numbered: boolean, theme: Theme,
   preview: PreviewEdges | undefined, previous?: ResultSource): { lines: string[]; retained: ResultSource | undefined } {
+  const head = preview?.tail === 1 ? preview.head : undefined;
   let source = previous?.part === part ? previous : undefined;
-  if (!source) {
-    const paint = prepareSource(part.source, part.path, numbered, theme);
-    source = retainSource(part, paint, width, preview);
-  } else if (source.hidden) {
-    const { head, tail, maxColumns } = source.hidden;
-    if (!preview || preview.head > head || preview.tail > tail || sourceWidth(width, source.paint.gutter) < maxColumns) {
-      // Promote once. Collapsing the same result must not restart the highlighter.
-      source = { part, paint: restoreSource(part, source.paint, source.hidden, numbered, theme) };
-    }
+  if (!source || (source.paint.previewHead !== undefined && (head === undefined || head > source.paint.previewHead))) {
+    source = { part, paint: prepareSource(part.source, part.path, numbered, theme, 0, head) };
   }
-
-  if (preview && source.hidden) preview.skipped += source.hidden.count;
-  const lines = layoutMeasured(source.paint, width, theme, preview, source.hidden);
+  const lines = layoutSource(source.paint, width, theme, preview);
+  if (source.paint.previewHead !== undefined) preview?.stop(lines.length);
   return { lines, retained: source.paint.fallback ? undefined : source };
 }
 
 export function layoutSource(source: PreparedSource, width: number, theme: Theme, preview?: PreviewEdges): string[] {
-  return layoutMeasured(source, width, theme, preview);
-}
-
-function layoutMeasured(source: PreparedSource, width: number, theme: Theme, preview?: PreviewEdges, hidden?: HiddenLines): string[] {
   const showGutter = width > source.gutter;
   const contentWidth = sourceWidth(width, source.gutter);
   const continuation = showGutter && width < source.minimumWidth ? isolateStyles(theme.fg("dim", " ".repeat(source.gutter))) : "";
@@ -398,8 +344,7 @@ function layoutMeasured(source: PreparedSource, width: number, theme: Theme, pre
     if (showGutter && source.numbering) {
       const { start, identifiers, prefixes } = source.numbering;
       if (prefixes[index] === undefined) {
-        const original = hidden && index >= hidden.head ? index + hidden.count : index;
-        const label = locationLabel(start + original, identifiers?.[index]);
+        const label = locationLabel(start + index, identifiers?.[index]);
         const padding = " ".repeat(source.gutter - 1 - visibleWidth(label));
         prefixes[index] = isolateStyles(theme.fg("dim", padding + label + " "));
       }

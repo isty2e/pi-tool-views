@@ -40,8 +40,9 @@ test("file lists never become source match rows; process reports do not infer ex
   const content = [{ kind: "text" as const, text: "file:123:could-be-a-file-name" }];
   assert.deepEqual(files.result({ content, isError: false }).parts, [{ kind: "original-content" }]);
   const shell = compileProjection(effectiveDeclaration(createBashToolDefinition("/fixture")), "bash");
-  assert.equal(shell.result({ content: [], details: { running: false }, isError: false }).process, undefined);
-  assert.equal(shell.result({ content: [], details: { running: true, exit_code: 0 }, isError: false }).process, undefined);
+  assert.equal(shell.result({ content: [], isError: false }).process, undefined);
+  assert.equal(shell.result({ content: [], details: { running: false }, isError: false }).process, null);
+  assert.equal(shell.result({ content: [], details: { running: true, exit_code: 0 }, isError: false }).process, null);
   assert.deepEqual(shell.result({ content: [], details: { output: "running", session_id: 7, exit_code: null }, isError: false }).process,
     { state: "active", sessionId: 7 });
   assert.equal(shell.result({ content: [{ kind: "text", text: "tail" }], details: {

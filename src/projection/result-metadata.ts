@@ -1,4 +1,27 @@
-import type { RequestView, ResultPart, ResultView, SuppliedToolResult } from "../presentation.ts";
+import type { ApplicationOutcome, Json, JsonObject, RequestView, ResultPart, ResultView, SuppliedToolResult } from "../presentation.ts";
+import { object } from "./schema.ts";
+
+export function reportedOutcome(value: Json | undefined): ApplicationOutcome | undefined {
+  if (typeof value !== "string") return undefined;
+  if (["partial", "partial_failure", "incomplete"].includes(value)) return "reported-partial";
+  if (["failed", "failure", "error"].includes(value)) return "reported-failure";
+  if (["completed", "complete", "success", "succeeded"].includes(value)) return "reported-complete";
+  return undefined;
+}
+
+export function reportNotices(report: JsonObject, includeNotes = true): Extract<ResultPart, { kind: "notice" }>[] {
+  const parts: Extract<ResultPart, { kind: "notice" }>[] = [];
+  const fields = includeNotes ? ["error", "errors", "warning", "warnings", "notes", "hints"] : ["error", "errors"];
+  for (const key of fields) {
+    const value = report[key];
+    for (const entry of Array.isArray(value) ? value : [value]) {
+      const text = typeof entry === "string" ? entry : object(entry)?.message;
+      if (typeof text === "string" && text.trim()) parts.push({ kind: "notice", text, origin: "producer",
+        severity: key.startsWith("error") ? "error" : key.startsWith("warning") ? "warning" : "info" });
+    }
+  }
+  return parts;
+}
 
 interface CodeFooter {
   readonly offset: number;

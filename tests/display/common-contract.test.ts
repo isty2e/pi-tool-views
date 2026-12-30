@@ -104,7 +104,7 @@ test("read and reported diff use the same line-identifier presentation", () => {
   } finally { read.row.retire(); diff.row.retire(); }
 });
 
-test("a clipped source counts hidden wraps without painting every line number", () => {
+test("a long plain source defers hidden wraps until expansion and counts them on collapse", () => {
   const request = { kind: "source.lines", path: "data.txt" } as const;
   const text = Array.from({ length: 100 }, (_, i) => i === 50 ? "hidden 한글 ".repeat(12) : "value " + i).join("\n");
   const view: ResultView = { parts: [{ kind: "source", source: { text, firstLine1: 999 } }] };
@@ -114,12 +114,45 @@ test("a clipped source counts hidden wraps without painting every line number", 
     const complete = full.row.render("result", 30).lines;
     const preview = row.render("result", 30);
     assert.ok(complete.length > 100);
-    assert.deepEqual(preview.lines.slice(0, 5), complete.slice(0, 5));
-    assert.equal(stripTerminalSequences(preview.lines[5]!), "… " + (complete.length - 5) + " rows hidden by preview");
+    assert.deepEqual(preview.lines.slice(0, 6), complete.slice(0, 6));
+    assert.equal(stripTerminalSequences(preview.lines[6]!), "[Show full result]");
     assert.ok(!colors.some(color => color.name === "dim" && ["1049", "1096"].includes(color.text.trim())));
     row.toggle("resultFull");
     assert.deepEqual(row.render("result", 30).lines.slice(0, complete.length), complete);
+    row.toggle("resultFull");
+    const collapsed = row.render("result", 30);
+    assert.deepEqual(collapsed.lines.slice(0, 5), complete.slice(0, 5));
+    assert.equal(stripTerminalSequences(collapsed.lines[5]!), "… " + (complete.length - 5) + " rows hidden by preview");
   } finally { row.retire(); full.row.retire(); }
+});
+
+test("partially prepared cards offer expansion without guessing a visual row count", () => {
+  const request = { kind: "source.lines", path: "a.ts" } as const;
+  const rows = Array.from({ length: 180 }, (_, i) => "const value" + i + " = " + i + ";");
+  const views: ResultView[] = [
+    { parts: [{ kind: "source", path: "a.ts", source: { text: rows.join("\n"), firstLine1: 1 } }] },
+    { parts: [{ kind: "text", text: "before\n" }, { kind: "file-matches", groups: [{ path: "src/a.ts",
+      rows: [{ kind: "gap", text: "…" }, ...rows.map((text, i) => ({ kind: "line" as const, role: "match" as const, text, line1: i + 1 }))] }] }] },
+    { parts: [{ kind: "text", text: "before" }, ...rows.map((text, i) => ({ kind: "file-matches",
+      groups: [{ path: "src/" + i + ".ts", rows: [{ kind: "line", role: "match", text, line1: i + 1 }] }] } as const))] },
+  ];
+  for (const view of views) {
+    const { row, settings, colors } = fixture(request, view, 6), full = fixture(request, view);
+    try {
+      for (const [width, limit] of [[80, 6], [45, 8], [60, 0]] as const) {
+        settings.resultRows = limit;
+        const seen = row.render("result", width);
+        assert.deepEqual(seen.lines.slice(0, limit), full.row.render("result", width).lines.slice(0, limit));
+        assert.equal(stripTerminalSequences(seen.lines.at(-1)!), "[Show full result]");
+        assert.equal(seen.buttons[0]?.choice, "resultFull");
+      }
+      assert.ok(!colors.some(color => color.name === "dim" && color.text.trim() === "170"));
+      row.toggle("resultFull");
+      const expanded = row.render("result", 60);
+      assert.deepEqual(expanded.lines.slice(0, -1), full.row.render("result", 60).lines);
+      assert.equal(stripTerminalSequences(expanded.lines.at(-1)!), "[Collapse result]");
+    } finally { row.retire(); full.row.retire(); }
+  }
 });
 
 test("plain Unicode logs skip hidden rows and count their terminal wraps", () => {
@@ -170,7 +203,7 @@ test("resizing mixed result previews preserves joins, hidden counts, disclosure 
   const request = { kind: "shell.launch", command: "show" } as const;
   const block = (label: string) => ({ kind: "source", source: { firstLine1: 994,
     text: [label.repeat(12), ...Array(38).fill("a\tb"), label + " end"].join("\n") } } as const);
-  const view = { parts: [
+  const view = { process: { state: "exited", exitCode: 0 }, parts: [
     { kind: "text", text: "before\n" }, block("first"), { kind: "text", text: "\nbetween\n" },
     { kind: "text", text: "saved\n", role: "receipt" }, block("second"), { kind: "text", text: "\nafter" },
   ] } as const;
@@ -285,7 +318,9 @@ test("unknown text and partial application are not hidden as clean completion re
   ] });
   try {
     const lines = row.resultComponent.render(100).map(stripTerminalSequences).join("\n");
-    assert.ok(lines.includes("Successfully replaced 1 block") && lines.includes("partial"));
+    assert.match(row.callComponent.render(100).map(stripTerminalSequences).join("\n"), /partial/i);
+    assert.ok(lines.includes("Successfully replaced 1 block"));
+    assert.doesNotMatch(lines, /partially applied/i);
     assert.ok(lines.includes("Unknown usage message and a warning remain literal."));
   } finally { row.retire(); }
 });

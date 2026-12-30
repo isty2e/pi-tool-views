@@ -197,10 +197,13 @@ test("reported file captions replace redundant headings", () => {
   const requested = plan("const value = 1;", "const value = 2;");
   const reported: DiffPresentation = { ...requested, units: requested.units.map(unit => ({ ...unit, origin: "reported" })) };
   const compact = renderToolDiff(reported, 100, defaults, theme, "module.ts").map(stripTerminalSequences);
-  assert.ok(!compact.includes("Reported changes"));
-  assert.ok(!compact.some(line => line.startsWith("module.ts")));
-  assert.ok(renderToolDiff(requested, 100, defaults, theme, "module.ts").map(stripTerminalSequences).includes("Requested changes"));
-  assert.ok(renderToolDiff(reported, 100, defaults, theme).map(stripTerminalSequences).some(line => line.startsWith("module.ts")));
+  assert.equal(compact.length, 1);
+  assert.match(compact[0]!, /- const value = 1;.*\+ const value = 2;/);
+  const preview = renderToolDiff(requested, 100, defaults, theme, "module.ts").map(stripTerminalSequences);
+  assert.ok(preview[0]?.trim() && !preview[0].includes("module.ts"));
+  assert.deepEqual(preview.slice(1), ["module.ts", ...compact]);
+  const separate = renderToolDiff(reported, 100, defaults, theme).map(stripTerminalSequences);
+  assert.deepEqual(separate, ["module.ts", ...compact]);
   const moved: DiffPresentation = { ...reported, units: reported.units.map(unit => ({ ...unit,
     sections: [{ ...unit.sections[0], target: { path: "module.ts", moveTo: "renamed.ts" } }],
   })) };
@@ -288,14 +291,21 @@ test("file captions replace redundant reported headings without hiding ambiguous
   const filePatch = "--- src/a.ts\n+++ src/a.ts\n@@ -1 +1 @@\n-old\n+new\n";
   const result = { parts: [{ kind: "diff" as const, origin: "reported" as const, representations: { unified: filePatch } }] as const };
   const known = buildDiffPresentation({ kind: "uninterpreted" }, result);
-  const output = renderToolDiff(known, 100, { ...defaults, diffMode: "split" }, theme).map(stripTerminalSequences).join("\n");
-  assert.ok(output.includes("src/a.ts") && output.includes("old") && output.includes("new"));
-  assert.ok(!output.includes("Reported changes"));
+  const split = (diff: DiffPresentation) => renderToolDiff(diff, 100, { ...defaults, diffMode: "split" }, theme).map(stripTerminalSequences);
+  const output = split(known);
+  assert.match(output[0]!, /src\/a\.ts/);
+  assert.match(output[1]!, /- old.*\+ new/);
 
   const ambiguous = buildDiffPresentation({ kind: "uninterpreted" }, { parts: [{ kind: "diff" as const, origin: "reported" as const,
     representations: { numbered: "-1 old\n+1 new" } }] });
-  assert.ok(renderToolDiff(ambiguous, 100, { ...defaults, diffMode: "unified" }, theme).map(stripTerminalSequences).join("\n").includes("Reported changes"));
+  const [reportLabel, removed, added] = renderToolDiff(ambiguous, 100, { ...defaults, diffMode: "unified" }, theme).map(stripTerminalSequences);
+  assert.ok(reportLabel?.trim());
+  assert.match(removed!, /- old/);
+  assert.match(added!, /\+ new/);
   const mixed: DiffPresentation = { ...known, units: [{ ...known.units[0]!, origin: "request" }, ...known.units] };
-  const mixedText = renderToolDiff(mixed, 100, { ...defaults, diffMode: "split" }, theme).map(stripTerminalSequences).join("\n");
-  assert.ok(mixedText.includes("Requested changes") && mixedText.includes("Reported changes"));
+  const both = split(mixed);
+  const requestLabel = both[0];
+  assert.ok(requestLabel?.trim());
+  assert.notEqual(requestLabel, reportLabel);
+  assert.deepEqual(both, [requestLabel, ...output, reportLabel, ...output]);
 });

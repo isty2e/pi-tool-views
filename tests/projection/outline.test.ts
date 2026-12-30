@@ -60,31 +60,41 @@ test("blank signatures do not hide usable symbol names", () => {
 	assert.match(outlineLines(part, 80, theme, "/home").join(" "), /counter/);
 });
 
-test("partial, conflicting and unrecognized records remain visible without inventing positions", () => {
+test("partial outlines retain labels, ranges and contextual warnings, not machine values", () => {
 	const range = { start: { line: 8, column: 0 }, end: { line: 10, column: 1 } };
 	const original = supplied({ outline: [
 		{ path: "src/a.ts", items: [{ name: "first", symbolType: "function", range,
 			read: { path: "src/other.ts", offset: 9, limit: 3 }, warning: "symbol incomplete" },
 			{ unexpected: "unknown member" }, { name: "last", members: "unparsed children" }] },
-		{ problem: "unknown group" },
+		{ items: [{ name: "alone", range, debug: false }] },
 	], warning: "index incomplete" }, "\nproducer footer", { warnings: ["some files were unavailable"], truncated: true });
 	const view = projection.result(original, request);
 	const group = view.parts.find(part => part.kind === "code-outline");
 	assert.ok(group?.kind === "code-outline");
-	assert.equal(group.items.length, 3);
+	assert.equal(group.items.length, 2);
 	const first = group.items[0];
 	assert.ok(first?.kind === "symbol");
-	assert.equal(first.range, undefined);
-	assert.deepEqual(first.extra?.range, range);
-	assert.equal(first.extra?.warning, "symbol incomplete");
-	assert.deepEqual(group.items[1], { kind: "uninterpreted", value: { unexpected: "unknown member" } });
-	const rendered = outlineLines(group, 150, theme, "/home").join("\n");
-	assert.match(rendered, /first[\s\S]*symbol\s+incomplete[\s\S]*unknown member[\s\S]*last[\s\S]*unparsed children/);
-	assert.ok(view.parts.some(part => part.kind === "text" && part.text.includes("unknown group")));
-	assert.ok(view.parts.some(part => part.kind === "text" && part.text.includes("index incomplete")));
+	assert.deepEqual(first.range, { firstLine1: 9, lastLine1: 11 });
+	const rendered = outlineLines(group, 150, theme, "/home").join(" ");
+	assert.match(rendered, /first.*symbol incomplete.*last/);
+	assert.doesNotMatch(rendered, /unknown member|unparsed children|other\.ts/);
+	const rest = view.parts.filter(part => part.kind === "code-outline")[1];
+	assert.ok(rest && outlineLines(rest, 100, theme, "/home").join(" ").includes("L9–11 alone"));
+	assert.ok(view.parts.some(part => part.kind === "notice" && part.text === "index incomplete"));
 	assert.ok(view.parts.some(part => part.kind === "notice" && part.text === "some files were unavailable"));
 	assert.ok(view.parts.some(part => part.kind === "coverage" && part.reason === "truncated"));
 	assert.ok(view.parts.some(part => part.kind === "text" && part.text === "\nproducer footer"));
+});
+
+test("a returned outline does not need a duplicate JSON text block", () => {
+	const report = { outline: [{ items: [{ name: "kept", debug: true }] }], warning: "formatter unavailable" };
+	for (const channel of [{ details: report }, { structuredContent: report }]) {
+		const view = projection.result({ content: [], isError: false, ...channel }, request);
+		const part = view.parts.find(p => p.kind === "code-outline");
+		assert.ok(part);
+		assert.deepEqual(view.parts, [part]);
+		assert.equal(outlineLines(part, 80, theme, "").join(" ").trim(), "kept");
+	}
 });
 
 test("unrecognized output and non-text content remain original, including failed results", () => {

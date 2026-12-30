@@ -72,22 +72,20 @@ function editArraySchema(schema: Schema): { readonly shape: "pos" | "anchor" | "
 
 function nestedAdditionalEdit(variant: string, input: JsonObject, path: string, schema: Schema | undefined): RequestedEdit | undefined {
 	if (variant === "replace") {
-		if (Object.keys(input).some(key => !["old_text", "new_text", "all", "fuzzy"].includes(key))
-			|| typeof input.old_text !== "string" || !input.old_text || typeof input.new_text !== "string"
+		if (typeof input.old_text !== "string" || !input.old_text || typeof input.new_text !== "string"
 			|| (input.all !== undefined && (typeof input.all !== "boolean" || !hasType(schemaProperty(schema, "all"), "boolean")))
 			|| (input.fuzzy !== undefined && (typeof input.fuzzy !== "boolean" || !hasType(schemaProperty(schema, "fuzzy"), "boolean")))) return undefined;
 		return { kind: "match", path, oldText: input.old_text, newText: input.new_text, all: input.all === true, fuzzy: input.fuzzy === true };
 	}
 	if (variant === "replace_symbol") {
-		if (Object.keys(input).some(key => !["symbol", "new_body"].includes(key)) || typeof input.symbol !== "string" || !input.symbol.trim()
+		if (typeof input.symbol !== "string" || !input.symbol.trim()
 			|| /[\r\n]/.test(input.symbol) || typeof input.new_body !== "string" || !input.new_body.trim()) return undefined;
 		return { kind: "symbol", path, symbol: input.symbol, newText: input.new_body };
 	}
 	if (variant !== "copy_lines" && variant !== "move_lines") return undefined;
 	const fromPathSchema = schemaProperty(schema, "from_path");
-	if (Object.keys(input).some(key => !["start_anchor", "end_anchor", "after_anchor", "from_path"].includes(key))
-		|| (input.from_path !== undefined && (typeof input.from_path !== "string" || !hasType(fromPathSchema, "string")
-			|| !hasPhrase(description(fromPathSchema), variant === "copy_lines" ? "source file to copy from" : "move from this file")))) return undefined;
+	if (input.from_path !== undefined && (typeof input.from_path !== "string" || !hasType(fromPathSchema, "string")
+		|| !hasPhrase(description(fromPathSchema), variant === "copy_lines" ? "source file to copy from" : "move from this file"))) return undefined;
 
 	const start = anchor(input.start_anchor), end = anchor(input.end_anchor), destination = anchor(input.after_anchor);
 	if (!start || !end || !destination) return undefined;
@@ -97,11 +95,8 @@ function nestedAdditionalEdit(variant: string, input: JsonObject, path: string, 
 		source: { path: sourcePath, start: start.token, end: end.token }, destination: { path, anchor: destination.token, direction: "after" } };
 }
 
-function arrayEdit(item: JsonObject, path: string, shape: "pos" | "anchor" | "nested", schema?: Schema, suppliedItem?: Schema): RequestedEdit | undefined {
+function arrayEdit(item: JsonObject, path: string, variant: string, shape: "pos" | "anchor" | "nested", schema?: Schema, suppliedItem?: Schema): RequestedEdit | undefined {
 	if (shape === "nested") {
-		const keys = Object.keys(item);
-		if (keys.length !== 1) return undefined;
-		const variant = keys[0]!;
 		const input = actionArguments(item[variant], schemaProperty(suppliedItem, variant));
 		if (!input) return undefined;
 		if (!["set_line", "replace_lines", "insert_after"].includes(variant)) {
@@ -109,11 +104,7 @@ function arrayEdit(item: JsonObject, path: string, shape: "pos" | "anchor" | "ne
 			return nestedAdditionalEdit(variant, input, path, schema);
 		}
 
-		if (Object.keys(input).some(key => !(variant === "replace_lines"
-			? ["start_anchor", "end_anchor", "new_text", "literal"]
-			: variant === "insert_after" ? ["anchor", "new_text", "text", "literal"] : ["anchor", "new_text", "literal"]).includes(key))
-			|| (input.literal !== undefined && typeof input.literal !== "boolean")
-			|| (input.text !== undefined && typeof input.text !== "string")) return undefined;
+		if (input.literal !== undefined && typeof input.literal !== "boolean") return undefined;
 		const position = anchor(input[variant === "replace_lines" ? "start_anchor" : "anchor"]);
 		const end = variant === "replace_lines" ? anchor(input.end_anchor) : undefined;
 		if (!position || (variant === "replace_lines" && !end) || typeof input.new_text !== "string") return undefined;
@@ -121,20 +112,17 @@ function arrayEdit(item: JsonObject, path: string, shape: "pos" | "anchor" | "ne
 		return { kind: "located", operation: variant === "insert_after" ? "insert-after" : "replace", path, anchor: position,
 			...(end ? { end } : {}), newText };
 	}
-	if (typeof item.op !== "string") return undefined;
-	if (shape === "pos" && item.op === "replace_text" && typeof item.oldText === "string" && typeof item.newText === "string"
-		&& Object.keys(item).every(key => ["op", "oldText", "newText"].includes(key)))
+	if (shape === "pos" && variant === "replace_text" && typeof item.oldText === "string" && typeof item.newText === "string")
 		return { path, oldText: item.oldText, newText: item.newText };
 	const actions: Record<string, RequestedLocatedEdit["operation"]> = { replace: "replace", delete: "delete", append: "insert-after",
 		prepend: "insert-before", insert_before: "insert-before", insert_after: "insert-after" };
-	if (!Object.hasOwn(actions, item.op)) return undefined;
-	const operation = actions[item.op];
-	if (!operation || (shape === "pos" && !["replace", "append", "prepend"].includes(item.op))) return undefined;
-	if (Object.keys(item).some(key => !["op", shape, "end", shape === "pos" ? "lines" : "body"].includes(key))) return undefined;
+	if (!Object.hasOwn(actions, variant)) return undefined;
+	const operation = actions[variant];
+	if (!operation || (shape === "pos" && !["replace", "append", "prepend"].includes(variant))) return undefined;
 	if (item.end !== undefined && operation !== "replace" && operation !== "delete") return undefined;
-	if (shape === "anchor" && (item.op === "append" || item.op === "prepend") && item.anchor !== undefined) return undefined;
-	const rawAnchor = item[shape], position = rawAnchor === undefined && (item.op === "append" || item.op === "prepend")
-		? { token: item.op === "append" ? "EOF" : "BOF" } : anchor(rawAnchor);
+	if (shape === "anchor" && (variant === "append" || variant === "prepend") && item.anchor !== undefined) return undefined;
+	const rawAnchor = item[shape], position = rawAnchor === undefined && (variant === "append" || variant === "prepend")
+		? { token: variant === "append" ? "EOF" : "BOF" } : anchor(rawAnchor);
 	const end = item.end === undefined ? undefined : anchor(item.end);
 	if (!position || (item.end !== undefined && !end)) return undefined;
 	const lines = item[shape === "pos" ? "lines" : "body"];
@@ -154,8 +142,7 @@ function matchDirectEdit(schema: Schema, toolDescription: string): RequestMatch 
 		return { family: "replacement", recordedAction: "edit", construct: args => {
 			const value = object(args), start = value && anchor(value.replace_from), end = value && anchor(value.replace_to);
 			if (!value || !start || !end || typeof value.match !== "string" || typeof value.replacement !== "string"
-				|| ((required(schema, "path") || value.path !== undefined) && typeof value.path !== "string")
-				|| Object.keys(value).some(key => !["path", "replace_from", "replace_to", "match", "replacement"].includes(key))) return undefined;
+				|| ((required(schema, "path") || value.path !== undefined) && typeof value.path !== "string")) return undefined;
 			const fragment = (text: string) => {
 				const normalized = text.replace(/\r\n?/g, "\n");
 				return normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
@@ -181,8 +168,7 @@ function matchDirectEdit(schema: Schema, toolDescription: string): RequestMatch 
 	return { family: "replacement", recordedAction: "edit", construct: args => {
 		const value = object(args), start = value && anchor(value.source_from), end = value && anchor(value.source_to), dest = value && anchor(value.anchor);
 		if (!value || !start || !end || !dest || (value.direction !== "before" && value.direction !== "after")
-			|| ((required(schema, "path") || value.path !== undefined) && typeof value.path !== "string")
-			|| Object.keys(value).some(key => !["path", "source_from", "source_to", "anchor", "direction"].includes(key))) return undefined;
+			|| ((required(schema, "path") || value.path !== undefined) && typeof value.path !== "string")) return undefined;
 		const contextPath = stringAt(value, "path");
 		return { kind: "change.replacements", requestedEdits: [{ kind: "transfer", path: "", operation: copy ? "copy" : "move",
 			source: { start: start.token, end: end.token }, destination: { anchor: dest.token, direction: value.direction },
@@ -190,41 +176,43 @@ function matchDirectEdit(schema: Schema, toolDescription: string): RequestMatch 
 	} };
 }
 
+export function replacementRequest(edits: readonly (RequestedEdit | undefined)[]) {
+	const requestedEdits = edits.filter(edit => edit !== undefined);
+	if (!requestedEdits.length) return undefined;
+	return { kind: "change.replacements" as const, requestedEdits, ...(requestedEdits.length < edits.length && { incomplete: true as const }) };
+}
+
 export function matchLocatedEdit(schema: Schema, toolDescription: string): RequestMatch | undefined {
 	const direct = matchDirectEdit(schema, toolDescription);
 	if (direct) return direct;
 	const match = editArraySchema(schema);
 
-	if (match) return { family: "replacement", recordedAction: "edit", inputSelectsAction: new Set(match.allowed).size > 1, construct: args => {
+	if (match) return { family: "replacement", recordedAction: "edit", construct: args => {
 		const value = object(args), path = value && stringAt(value, "path");
 		let rawEdits: unknown = value?.edits;
 		if (typeof rawEdits === "string") {
 			try { rawEdits = JSON.parse(rawEdits); } catch { return undefined; }
 		}
-		if (!value || path === undefined || !Array.isArray(rawEdits) || rawEdits.length === 0
-			|| Object.keys(value).some(key => !["path", "edits", ...(match.shape === "nested" ? ["postEditVerify"] : [])].includes(key))
-			|| (value.postEditVerify !== undefined && (!hasType(schemaProperty(schema, "postEditVerify"), "boolean")
-				|| typeof value.postEditVerify !== "boolean"))) return undefined;
+		if (!value || path === undefined || !Array.isArray(rawEdits) || rawEdits.length === 0) return undefined;
 		const suppliedItem = Array.isArray(value.edits) ? object(schemaProperty(schema, "edits")?.items) : undefined;
 		const edits = rawEdits.map(item => {
 			const record = actionArguments(item, suppliedItem);
 			if (!record) return undefined;
-			const operation = match.shape === "nested" ? Object.keys(record)[0] : stringAt(record, "op");
-			if (operation === undefined || !match.allowed.includes(operation)) return undefined;
-			return arrayEdit(record, path, match.shape, nestedVariantSchema(schema, operation), suppliedItem);
+			const operations = match.shape === "nested" ? Object.keys(record).filter(key => match.allowed.includes(key)) : [stringAt(record, "op")];
+			const operation = operations[0];
+			if (operations.length !== 1 || operation === undefined || !match.allowed.includes(operation)) return undefined;
+			return arrayEdit(record, path, operation, match.shape, nestedVariantSchema(schema, operation), suppliedItem);
 		});
-		if (edits.some(edit => edit === undefined)) return undefined;
-		return { kind: "change.replacements", requestedEdits: edits as RequestedEdit[] };
+		return replacementRequest(edits);
 	} };
 	const insertion = schemaProperty(schema, "anchor"), direction = schemaProperty(schema, "direction"), insertionText = schemaProperty(schema, "text");
 	if (required(schema, "anchor") && required(schema, "direction") && required(schema, "text")
 		&& hasType(insertion, "string") && hasPhrase(description(insertion), "anchor") && hasType(direction, "string")
 		&& hasType(insertionText, "string") && hasPhrase(description(insertionText), "empty string inserts one blank line")) {
-		return { family: "replacement", recordedAction: "edit", inputSelectsAction: true, construct: args => {
+		return { family: "replacement", recordedAction: "edit", construct: args => {
 			const value = object(args), position = value && anchor(value.anchor);
 			if (!value || !position || (value.direction !== "before" && value.direction !== "after") || typeof value.text !== "string"
-				|| (value.path !== undefined && typeof value.path !== "string")
-				|| Object.keys(value).some(key => !["path", "anchor", "direction", "text"].includes(key))) return undefined;
+				|| (value.path !== undefined && typeof value.path !== "string")) return undefined;
 			return { kind: "change.replacements", requestedEdits: [{ kind: "located",
 				operation: value.direction === "before" ? "insert-before" : "insert-after", path: stringAt(value, "path") ?? "",
 				anchor: position, ...(value.text === "" ? { newLines: [""] } : { newText: value.text }) }] };
@@ -237,8 +225,7 @@ export function matchLocatedEdit(schema: Schema, toolDescription: string): Reque
 		|| !hasPhrase(description(text), "write in place of the removed range")) return undefined;
 	return { family: "replacement", recordedAction: "edit", construct: args => {
 		const value = object(args), first = value && anchor(value.remove_from), last = value && anchor(value.remove_to);
-		if (!value || !first || !last || typeof value.text !== "string" || (value.path !== undefined && typeof value.path !== "string")
-			|| Object.keys(value).some(key => !["path", "remove_from", "remove_to", "text"].includes(key))) return undefined;
+		if (!value || !first || !last || typeof value.text !== "string" || (value.path !== undefined && typeof value.path !== "string")) return undefined;
 		return { kind: "change.replacements", requestedEdits: [{ kind: "located", operation: "replace", path: stringAt(value, "path") ?? "",
 			anchor: first, end: last, newText: value.text }] };
 	} };
