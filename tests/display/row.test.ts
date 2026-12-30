@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CallPreparations } from "../../src/host/prepared.ts";
 import { keybindings } from "../host/render-context.ts";
+import { clickControl } from "./controls.ts";
 import { createRequire } from "node:module";
-import { initTheme, type Theme, type ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { createEditToolDefinition, initTheme, type Theme, type ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { effectiveDeclaration } from "../../src/host/result.ts";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import { ToolViewRow } from "../../src/display/row.ts";
 import { InspectionMenu } from "../../src/display/inspection.ts";
@@ -12,7 +14,7 @@ import { defaults } from "../../src/settings/model.ts";
 import type { Settings } from "../../src/settings/model.ts";
 import type { Json, RequestView, ResultView, SuppliedToolResult } from "../../src/presentation.ts";
 import { clipRows, locationText, previewJson, safeText } from "../../src/display/text.ts";
-import { titleFacts } from "../../src/display/title.ts";
+import { titleFacts } from "../title.ts";
 import { getToolViewParts } from "../../src/composition.ts";
 import { compileProjection } from "../../src/projection/index.ts";
 import { buildDiffPresentation } from "../../src/diff/index.ts";
@@ -52,15 +54,6 @@ function fixture(request: RequestView = { kind: "program.javascript", source: "f
     get counts() { return { comparisons, projections, invalidations }; } };
 }
 
-function click(component: { handleMouse?(event: TuiMouseEvent): unknown }, lines: readonly string[], label: string) {
-  const plain = lines.map(stripTerminalSequences);
-  const y = plain.findIndex(line => line.includes(`[${label}`));
-  assert.ok(y >= 0, `visible control ${label}`);
-  const x = visibleWidth(plain[y]!.slice(0, plain[y]!.indexOf(`[${label}`)));
-  return component.handleMouse?.({ type: "click", button: "left", x, y, screenX: x, screenY: y,
-    width: 80, height: lines.length, shift: false, ctrl: false, alt: false });
-}
-
 test("remounts keep the first visibility choice and only siblings follow a toggle", () => {
   const f = fixture();
   const services = { ...f.services, initialSettings: () => ({ ...defaults, codeInitiallyVisible: true }) };
@@ -87,19 +80,19 @@ test("source, arguments and output controls are independent of host expansion", 
   const result: SuppliedToolResult = { content: [{ kind: "text", text: Array.from({ length: 30 }, (_, i) => `result ${i}`).join("\n") }], isError: false };
   f.row.parts.admitNested({ identity: "owner/child", arguments: f.args, complete: true, result });
   let call = f.row.callComponent.render(80);
-  assert.ok(!call.some(line => line === "second();"));
-  click(f.row.callComponent, call, "Show source");
+  assert.ok(!call.some(line => line.includes("second();")));
+  clickControl(f.row, "call", "codeSource");
   call = f.row.callComponent.render(80);
   assert.ok(call.some(line => line.includes("second();")));
 
   let output = f.row.resultComponent.render(80);
-  assert.ok(output.some(line => line.includes("Show full result")));
-  assert.ok(!output.some(line => line === "result 20"));
-  click(f.row.resultComponent, output, "Show full result");
+  assert.ok(!output.includes("result 20"));
+  clickControl(f.row, "result", "resultFull");
   output = f.row.resultComponent.render(80);
   assert.ok(output.includes("result 20"));
-  assert.ok(f.row.callComponent.render(80).some(line => line.includes("Hide source")));
-  assert.deepEqual(click(f.row.resultComponent, output, "Collapse result"), { handled: true });
+  assert.ok(f.row.callComponent.render(80).some(line => line.includes("second();")));
+  clickControl(f.row, "result", "resultFull");
+  assert.ok(!f.row.resultComponent.render(80).includes("result 20"));
   assert.equal(f.ctx.expanded, true);
 });
 
@@ -108,7 +101,7 @@ test("interpreted cards use semantic content, while generic calls retain argumen
   const call = known.row.callComponent.render(100).join("\n");
   assert.ok(call.includes("module.ts"));
   assert.ok(!call.includes(JSON.stringify(known.args)));
-  assert.ok(!call.includes("Show full arguments"));
+  assert.ok(!known.row.render("call", 100).buttons.some(button => button.choice === "argsFull"));
   assert.ok(known.row.inspectionLines("arguments", 100).join("\n").includes("requested patch"));
 
   const generic = fixture({ kind: "uninterpreted" });
@@ -116,7 +109,7 @@ test("interpreted cards use semantic content, while generic calls retain argumen
   generic.row.parts.admitNested({ identity: "owner/child", arguments: { value }, complete: true });
   const preview = generic.row.callComponent.render(60);
   assert.ok(preview.some(line => line.includes("opaque value")));
-  click(generic.row.callComponent, preview, "Show full arguments");
+  clickControl(generic.row, "call", "argsFull", 60);
   assert.ok(generic.row.callComponent.render(60).length > preview.length);
   assert.ok(generic.row.inspectionLines("arguments", 2000).join("\n").includes(value));
 });
@@ -161,7 +154,7 @@ test("source style isolation preserves an enabled card backdrop through the fina
   row.parts.admitNested({ identity: "owner/backdrop", arguments: f.args, complete: true,
     declaration: { description: "Execute JavaScript.", input: { kind: "json", schema: { type: "object" } } } });
   f.setSettings({ backdrop: true });
-  click(row.callComponent, row.callComponent.render(80), "Show source");
+  clickControl(row, "call", "codeSource");
   const lines = row.callComponent.render(80);
   const sourceRow = lines.findIndex(line => stripTerminalSequences(line).includes("first();"));
   assert.ok(sourceRow >= 0);
@@ -192,7 +185,7 @@ test("inspection follows title settings and only adds JSON to general cards", ()
   const command = "echo shell-command";
   const f = fixture({ kind: "shell.launch", command });
   f.row.parts.admitNested({ identity: "owner/child", arguments: { command, cwd: "/shell-only" }, complete: true });
-  const raw = new ToolViewRow("other", "raw", context(), theme, f.services, undefined);
+  const raw = new ToolViewRow("other", "raw", context(), theme, { ...f.services, compile: compileProjection }, undefined);
   const input = { command: "general-command" };
   raw.publish({ kind: "ordinary", input, argsComplete: true, executionStarted: true,
     isPartial: false, isError: false, durationMs: 42,
@@ -256,12 +249,12 @@ test("read-only inspection exposes full data without changing card choices or ad
   assert.ok(f.row.inspectionLines("result", 80).map(stripTerminalSequences).includes("result 29"));
   assert.ok(!f.row.resultComponent.render(80).includes("result 29"));
   assert.ok(f.row.inspectionLines("source", 80).some(line => line.includes("second();")));
-  assert.ok(f.row.callComponent.render(80).some(line => line.includes("[Show source]")));
+  assert.ok(!f.row.callComponent.render(80).some(line => line.includes("second();")));
   f.row.parts.withdraw();
   assert.deepEqual(f.row.inspectionLines("result", 80), ["This card is no longer active."]);
 
   const args = { value: "previous argument" };
-  const row = new ToolViewRow("raw", "same-id", context(args), theme, f.services, undefined);
+  const row = new ToolViewRow("raw", "same-id", context(args), theme, { ...f.services, compile: compileProjection }, undefined);
   const ordinary = { kind: "ordinary" as const, input: args, result: undefined,
     argsComplete: true, executionStarted: true, isPartial: true, isError: false, durationMs: undefined };
   row.publish(ordinary, 0);
@@ -280,22 +273,28 @@ test("composition supplies one source control and withdrawals remove child-speci
   const f = fixture();
   const parts = getToolViewParts(f.row.callComponent)!;
   assert.ok(parts);
-  const source = parts.source.render(80);
-  assert.equal(source.filter(line => line.includes("Show source")).length, 1);
-  assert.equal(parts.header.render(80).filter(line => line.startsWith("[Show source]")).length, 0);
+  assert.deepEqual(f.row.render("source", 80).buttons.map(button => button.choice), ["codeSource"]);
+  clickControl(f.row, "source", "codeSource");
+  assert.ok(parts.source.render(80).some(line => line.includes("second();")));
+  assert.ok(!f.row.render("header", 80).buttons.some(button => button.choice === "codeSource"));
   parts.withdraw();
-  assert.ok(!parts.source.render(80).some(line => line.includes("Show source")));
+  assert.deepEqual(parts.source.render(80), []);
   assert.deepEqual(parts.header.render(80), []);
   assert.deepEqual(parts.result.render(80), []);
 });
 
 test("a composition capability cannot migrate to another invocation or act after retirement", () => {
   const f = fixture();
-  const before = f.row.callComponent.render(80);
+  const card = f.row.callComponent;
+  const folded = card.render(80);
+  assert.ok(!folded.some(line => line.includes("second();")));
+  const click = clickControl(f.row, "call", "codeSource");
+  assert.ok(card.render(80).some(line => line.includes("second();")));
+  clickControl(f.row, "call", "codeSource");
+  assert.deepEqual(card.render(80), folded);
   assert.equal(f.row.parts.admitNested({ identity: "another-invocation", arguments: { value: "not owned" }, complete: true }), false);
   const count = f.counts.invalidations;
-  f.row.callComponent.handleMouse({ type: "click", button: "left", x: 0, y: before.findIndex(line => line.includes("[Show source]")),
-    screenX: 0, screenY: 0, width: 80, height: 40, shift: false, ctrl: false, alt: false });
+  assert.equal(card.handleMouse(click), undefined);
   assert.equal(f.counts.invalidations, count);
   assert.deepEqual(f.row.callComponent.render(80), []);
   f.row.retire();
@@ -315,7 +314,7 @@ test("an owning snapshot preserves explicit null input and does not borrow an ab
     result: { content: [{ kind: "text", text: "stale body" }], isError: false } });
   f.row.parts.admitNested({ identity: "owner/child", arguments: null, complete: true });
   assert.deepEqual(f.row.inspectionLines("arguments", 80).map(stripTerminalSequences), ["null"]);
-  assert.deepEqual(f.row.inspectionLines("result", 80), ["No result has been supplied."]);
+  assert.deepEqual(f.row.inspectionLines("result", 80), ["No result has been supplied to this card."]);
   f.setSettings({ diffMode: "native" });
   assert.match(f.row.inspectionSummary(80), /Applying patch/);
   assert.equal(received, "not called");
@@ -389,7 +388,7 @@ test("plain error details and a separate warning both reach the card", () => {
 
 test("call diagnostics follow the requested session even when the action is unknown", () => {
   const { paint, body } = sessionSnapshot();
-  const args = { session_id: 2, unknown_flag: true };
+  const args = { session_id: 2, terminate: true, chars: "ambiguous" };
   const header = paint(args, true, { content: [], isError: true,
     details: { failure_message: "unknown option", error: "bad arg" } });
   assert.match(header, /Shell session failed/);
@@ -453,7 +452,7 @@ test("session diagnostics merge repeated reports without discarding distinct val
   paint(poll, true, { content: [], isError: false, details,
     structuredContent: { ...details, warnings: ["slow pty"], diagnostics: { retry: false, count: 0 } } });
   assert.equal(body().match(/slow pty/g)?.length, 1);
-  assert.equal(body().match(/retry/g)?.length, 1);
+  assert.doesNotMatch(body(), /retry|count/);
 
   paint(poll, true, { content: [], isError: false, details, structuredContent: { warnings: ["lost", "lost"] } });
   assert.equal(body().match(/slow pty/g)?.length, 1);
@@ -471,8 +470,8 @@ test("process details survive unknown and failed output without exposing inputs 
   paint(poll, true, { content: [], isError: true, details: { ...poll, output: "", code: "EPIPE" },
     structuredContent: { retryable: false, attempts: 0 } });
   assert.match(body(), /EPIPE/);
-  assert.match(body(), /retryable.*false/);
-  assert.match(body(), /attempts.*0/);
+  assert.doesNotMatch(body(), /retryable|attempts/);
+  assert.match(row.inspectionLines("result", 100).map(stripTerminalSequences).join(" "), /retryable[\s\S]*false/);
 
   paint(poll, true, { content: [], isError: false, details: { session_id: 99, message: "other session" } });
   assert.doesNotMatch(body(), /other session/);
@@ -507,13 +506,13 @@ test("session snapshots distinguish requests from final stop receipts without pr
     assert.match(rendered, /first warning/);
     assert.match(rendered, /second note/);
   }
-  for (const other of ["other text", 23]) {
-    const delivery = { ...reply({ session_id: 2, output: "untrusted", note: "same call" }), structuredContent: { output: other } };
-    assert.match(paint(poll, true, delivery), /Checked output session 2/);
-    assert.match(body(), /same call/);
-    assert.doesNotMatch(body(), /untrusted|other text/);
-    assert.match(paint(poll, true, { ...delivery, structuredContent: { output: other, running: true } }), /still running/);
-  }
+  const delivery = { ...reply({ session_id: 2, output: "untrusted", note: "same call" }), structuredContent: { output: "other text" } };
+  assert.match(paint(poll, true, delivery), /Checked output session 2/);
+  assert.match(body(), /same call/);
+  assert.doesNotMatch(body(), /untrusted|other text/);
+  assert.match(paint(poll, true, { ...delivery, structuredContent: { output: "other text", running: true } }), /still running/);
+  assert.match(paint(poll, true, { ...reply({ session_id: 2, output: "available" }), structuredContent: { output: 23 } }), /Received output/);
+  assert.match(body(), /available/);
   assert.match(paint(poll, true, reply({ session_id: 2, output: null, reason: "PTY closed", exit_code: 1 })), /Checked output.*exit 1/);
   assert.match(body(), /PTY closed/);
   assert.match(paint(poll, true, reply({ output: "", note: "buffer drained" })), /No new output/);
@@ -549,7 +548,7 @@ test("session snapshots distinguish requests from final stop receipts without pr
   assert.match(paint(stop, true), /Requesting stop/);
   assert.match(paint(stop, true, sent), /Stop requested/);
   assert.match(paint(stop, true, reply({ termination: "already-exited" })), /Already exited/);
-  assert.match(paint(stop, true, reply({ termination: "already-exited", session_id: null, exit_code: 1 })), /Already exited.*exit 1/);
+  assert.match(paint(stop, true, reply({ termination: "already-exited", session_id: null, exit_code: 1 })), /✓ Already exited.*exit 1/);
   assert.match(paint(stop, true, reply({ session_id: null, sessionId: 42, exit_code: 1 })), /Stop request session 2/);
   assert.match(paint(stop, true, reply({ termination: "requested", session_id: 42, running: true })), /Stop request session 2/);
   assert.match(paint(stop, true, { ...sent, structuredContent: { termination: "already-exited" } }), /Stop request session/);
@@ -593,8 +592,8 @@ test("the title, backdrop and receipt visibility follow the same scoped reports"
     assert.match(header, /!/);
     assert.ok(colors.has("toolPendingBg") && !colors.has("toolSuccessBg"));
     assert.match(body, /Edited a\./);
-    assert.match(body, /reported failure/);
-    assert.match(body, /reported complete/);
+    assert.match(body, /Failed/);
+    assert.match(body, /Completed/);
   }
 });
 
@@ -604,11 +603,12 @@ test("titles distinguish partial application, active processes and nonzero norma
   assert.equal(titleFacts("tool", request, active, true, true, false, false, true).state, "active");
   const failed: ResultView = { parts: [{ kind: "original-content" }], process: { state: "exited", exitCode: 2 } };
   assert.equal(titleFacts("tool", request, failed, true, true, false, false, true).state, "error");
+  const edit: RequestView = { kind: "change.replacements", requestedEdits: [{ path: "a", oldText: "x", newText: "y" }] };
   const partial: ResultView = { parts: [{ kind: "changes", changes: [], application: { scope: { kind: "call" }, outcome: "reported-partial" } }] };
-  assert.equal(titleFacts("tool", request, partial, true, true, false, false, true).state, "partial");
+  assert.equal(titleFacts("tool", edit, partial, true, true, false, false, true).state, "partial");
   const fileFailure: ResultView = { parts: [{ kind: "changes", changes: [], application: { scope: { kind: "file", path: "a" }, outcome: "reported-failure" } }] };
-  const scoped = titleFacts("tool", request, fileFailure, true, true, false, false, true);
-  assert.equal(scoped.state, "complete");
+  const scoped = titleFacts("tool", edit, fileFailure, true, true, false, false, true);
+  assert.equal(scoped.state, "unconfirmed");
   assert.equal(scoped.warning, true);
 });
 
@@ -831,6 +831,410 @@ test("source warnings from result metadata appear before the code and retire on 
   row.retire();
 });
 
+function projectedCard(name: string, args: Json, declaration?: ReturnType<typeof effectiveDeclaration>, native?: ToolRenderers) {
+  const f = fixture();
+  f.setSettings({ diffMode: "unified", horizontalRules: "none", resultRows: null });
+  const row = new ToolViewRow(name, "reported", context(args), theme,
+    { ...f.services, compile: compileProjection, compare: buildDiffPresentation, renderDiff: renderToolDiff }, native);
+  const submit = (result: SuppliedToolResult) => {
+    row.parts.admitNested({ identity: "owner/result", arguments: args, complete: true, ...(declaration && { declaration }), result });
+    return row.parts.result.render(120).map(stripTerminalSequences).join("\n");
+  };
+  const inspect = () => row.inspectionLines("result", 120).map(stripTerminalSequences).join("\n");
+  return { row, submit, inspect, setSettings: f.setSettings };
+}
+
+test("an independent diff stays visible for an unknown tool; opaque blocks remain inspectable", () => {
+  const { row, submit, inspect } = projectedCard("git_status", { root: "src" });
+  const body = submit({ content: [{ kind: "text", text: "local work" }, { kind: "other", value: { internalId: 382 } }],
+    details: { diff: "-1 before\n+1 after", status: "success" }, isError: false });
+  const card = row.callComponent.render(120).map(stripTerminalSequences).join(" ") + body;
+  assert.match(card, /Called git_status/);
+  assert.match(card, /before[\s\S]*after/);
+  assert.match(card, /local work/);
+  assert.doesNotMatch(card, /internalId|Applied patch/);
+  assert.match(inspect(), /internalId/);
+  row.retire();
+});
+
+test("a patch survives missing declarations and optional controls without claiming it was applied", () => {
+  const patch = "*** Begin Patch\n*** Update File: config.ts\n@@\n-old\n+new\n*** End Patch";
+  const weak = effectiveDeclaration({ description: "", parameters: { type: "object", required: ["patch"],
+    properties: { patch: { type: "string" }, dry_run: { type: "boolean" } } } });
+  for (const [args, schema, expected] of [
+    [{ input: "\n" + patch + "\n\n", debug: true }, undefined, /Patch request/],
+    [{ patch, dry_run: true, cwd: "." }, weak, /Previewed changes/],
+  ] as const) {
+    const { row, submit } = projectedCard("apply_patch", args, schema);
+    const paint = () => row.callComponent.render(120).map(stripTerminalSequences).join("\n");
+    submit({ content: [], isError: false });
+    assert.match(paint(), expected);
+    assert.match(paint(), /config\.ts[\s\S]*old[\s\S]*new/);
+    assert.doesNotMatch(paint(), /Called apply_patch|Begin Patch|debug|Applied patch|✓ Patch request/);
+    assert.match(row.inspectionLines("arguments", 130).join("\n"), /Begin Patch/);
+    submit({ content: [], isError: false, details: { status: "failed" } });
+    assert.match(paint(), /× (Patch|Preview) failed/);
+    row.retire();
+  }
+});
+
+test("a matching write receipt never replaces a reported diff or cancels an independent error", () => {
+  const { row, submit, inspect } = projectedCard("write", { path: "a.ts", content: "requested" });
+  const text = "Successfully wrote 8 bytes to a.ts";
+  const diff = "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-before\n+actual";
+  const paint = (details: Json) => {
+    const body = submit({ content: [{ kind: "text", text }], isError: false, details, structuredContent: { diff } });
+    const card = row.callComponent.render(120).map(stripTerminalSequences).join("\n");
+    assert.match(card, /before[\s\S]*actual/);
+    assert.doesNotMatch(card, /requested/);
+    return { card, body };
+  };
+  for (const details of [{ error: "disk full" }, { error: { message: "disk full" } },
+    { result: { error: { message: "disk full" } } }, { failure_message: "disk full" }] as const) {
+    const { card, body } = paint(details);
+    assert.match(card, /× Write failed a\.ts/);
+    assert.ok(body.includes(text));
+    assert.equal(body.match(/disk full/g)?.length, 1);
+  }
+  const success = paint({ errors: [], error: null, debug: true });
+  assert.match(success.card, /✓ Wrote a\.ts/);
+  assert.equal(success.body, "");
+  assert.ok(inspect().includes(text));
+  for (const parts of [[diff, text], [text, diff]]) {
+    const body = submit({ content: parts.map(text => ({ kind: "text", text })), isError: false, details: { diff } });
+    assert.equal(body, "");
+  }
+  row.retire();
+});
+
+test("the result distinguishes preview paths, skipped changes and diagnostics from a failed write", () => {
+  const { row, submit } = projectedCard("write", { path: "a.ts", content: "requested" });
+  const skipped = submit({ content: [], isError: false, details: { applied: false, reason: "up to date", warning: "skipped" } });
+  assert.match(skipped, /skipped/);
+  assert.match(skipped, /up to date/);
+  const preview = submit({ content: [], isError: false, details: { preview: true, addedFiles: ["a.ts", "b.ts"] },
+    structuredContent: { updatedFiles: ["a.ts"] } });
+  assert.match(preview, /Preview: add b\.ts/);
+  assert.doesNotMatch(preview, /Preview: add a\.ts/);
+  const diagnostic = submit({ content: [], isError: false, details: { applied: true, errors: [{ message: "TS2322" }] } });
+  assert.match(diagnostic, /TS2322/);
+  assert.match(row.callComponent.render(120).map(stripTerminalSequences).join("\n"), /✓ Wrote a\.ts/);
+  row.retire();
+});
+
+test("independent diff channels contribute every reported file once, including after a channel swap", () => {
+  const input = "*** Begin Patch\n*** Update File: a.ts\n@@\n-before\n+requestedA\n*** Update File: b.ts\n@@\n-before\n+requestedB\n*** End Patch";
+  const a = "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-before\n+actualA";
+  const b = "--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n-before\n+actualB";
+  const both = a + "\n" + b;
+  const { row, submit } = projectedCard("apply_patch", { input });
+  const render = (details: Json, structuredContent: Json, echo: string) => {
+    const body = submit({ content: [{ kind: "text", text: echo }], isError: false, details, structuredContent });
+    return row.callComponent.render(120).map(stripTerminalSequences).join("\n") + "\n" + body;
+  };
+  const mirror = { changes: [{ path: "a.ts", displayDiff: "-1 before\n+1 actualA" }] };
+  for (const [details, structured] of [[{ diff: a }, { diff: b }], [{ result: { diff: a } }, { diff: b, result: { diff: a } }],
+    [{ diff: a }, { patch: both }], [{ diff: a, patch: b }, {}], [{ result: mirror, diff: b }, { result: mirror }]] as const) {
+    const echo = "result" in details && details.result === mirror ? b : a;
+    for (const card of [render(details, structured, echo), render(structured, details, echo)]) {
+      assert.match(card, /✓ Applied patch/);
+      assert.doesNotMatch(card, /requested[AB]/);
+      assert.equal(card.match(/actualA/g)?.length, 1);
+      assert.equal(card.match(/actualB/g)?.length, 1);
+    }
+  }
+  const malformed = submit({ content: [], isError: false, details: { diff: both }, structuredContent: { diff: "unavailable" } });
+  const card = row.callComponent.render(120).map(stripTerminalSequences).join("\n") + malformed;
+  assert.match(card, /✓ Applied patch[\s\S]*actualA[\s\S]*actualB/);
+  row.retire();
+});
+
+test("an edit preview does not require an intact body and never absorbs a contrary receipt", () => {
+  for (const [name, args, receipt] of [
+    ["apply_patch", { dry_run: true }, "Applied patch"],
+    ["write", { path: "out.ts", dryRun: true }, "Successfully wrote to out.ts"],
+    ["edit", { path: "out.ts", apply: false }, "Edited out.ts."],
+    ["apply_patch", { input: "*** Begin Patch\n*** Delete File: out.ts\n*** End Patch", dry_run: true }, "Applied patch successfully"],
+    ["write", { path: "out.ts", content: "", apply: false }, "Successfully wrote to out.ts"],
+  ] as const) {
+    const { row, submit } = projectedCard(name, args);
+    const title = () => row.parts.header.render(120).map(stripTerminalSequences).join(" ");
+    const body = submit({ content: [{ kind: "text", text: receipt }], isError: false, details: { status: "success" } });
+    assert.match(title(), /Previewed changes/);
+    if ("path" in args) assert.match(title(), /out\.ts/);
+    assert.ok(body.includes(receipt));
+    submit({ content: [], isError: false, details: { applied: true } });
+    assert.match(title(), /Applied patch|Wrote|Updated/);
+    row.retire();
+  }
+});
+
+test("a patch receipt can identify a completed edit when only the result survived", () => {
+  const { row, submit, inspect } = projectedCard("apply_patch", {});
+  for (const text of ["Applied patch", "Applied patch successfully"]) {
+    const body = submit({ content: [{ kind: "text", text }], isError: false });
+    const title = row.callComponent.render(120).map(stripTerminalSequences).join("\n");
+    assert.match(title, /✓ Applied patch/);
+    assert.doesNotMatch(body, /Applied patch/);
+    assert.ok(inspect().includes(text));
+  }
+  row.retire();
+});
+
+test("patch targets and file outcomes agree across the header, operation rows and result", () => {
+  const patch = "*** Begin Patch\n*** Update File: a.ts\n@@\n-a\n+b\n*** Update File: b.ts\n@@\n-c\n+d\n*** End Patch";
+  const { row, submit } = projectedCard("apply_patch", { input: patch });
+  const card = (details: Json, text = "") => {
+    const output = submit({ content: text ? [{ kind: "text", text }] : [], isError: false, details });
+    return row.callComponent.render(120).map(stripTerminalSequences).join("\n") + "\n" + output;
+  };
+  for (const result of [card({ status: "success" }), card({ applied: true }),
+    card({ committedPaths: ["a.ts", "b.ts"] }), card({ files: [{ path: "a.ts", applied: true }, { path: "b.ts", status: "applied" }] }),
+    card({}, "Success. Updated the following files:\nM a.ts\nM b.ts")]) {
+    assert.match(result, /✓ Applied patch/);
+    assert.doesNotMatch(result, / · preview|Completed/);
+  }
+  const ack = card({ status: "success" }, "Applied patch");
+  assert.equal(ack.match(/Applied patch/g)?.length, 1);
+  assert.match(ack, /✓ Applied patch/);
+  assert.match(row.inspectionLines("result", 120).map(stripTerminalSequences).join("\n"), /Applied patch/);
+  assert.match(card({ status: "success" }, "Applied patch\nWarning: check b.ts"), /Warning: check b\.ts/);
+  assert.match(card({ status: "failed" }, "Applied patch"), /Patch failed[\s\S]*Applied patch/);
+  assert.match(card({ status: "success", changedFiles: [] }, "Applied patch"), /No changes[\s\S]*Applied patch/);
+  const mixed = card({ files: [{ path: "a.ts", applied: true }, { path: "b.ts", applied: false }] });
+  assert.match(mixed, /Partial patch result/);
+  assert.match(mixed, /Edit a\.ts · applied/);
+  assert.match(mixed, /Edit b\.ts · not applied/);
+  assert.doesNotMatch(mixed, / · preview/);
+  for (const result of [card({ status: "success", applied: false }), card({ status: "success", changedFiles: [] }),
+    card({}, "OK"), card({}, "Unable to apply\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b")]) {
+    assert.doesNotMatch(result, /✓ Applied patch/);
+  }
+  row.retire();
+});
+
+test("a returned diff confirms only the file or files the producer actually reports", () => {
+  const input = "*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch";
+  const diff = "-1 old\n+1 new";
+  const updated = (path: string) => ({ path, displayDiff: diff });
+  const changes = [updated("a.ts")];
+  const paint = (input: string, details: Json, dry_run = false) => {
+    const { row, submit } = projectedCard("apply_patch", { input, dry_run });
+    const body = submit({ content: [], isError: false, details });
+    const card = row.callComponent.render(120).map(stripTerminalSequences).join("\n");
+    row.retire();
+    return card + "\n" + body;
+  };
+  assert.match(paint(input, { diff }), /✓ Applied patch a\.ts/);
+  assert.match(paint(input, { diff, preview: true }), /Previewed changes a\.ts/);
+  assert.match(paint(input, { diff }, true), /Previewed changes/);
+  assert.match(paint(input, { diff, applied: false }), /Patch not applied/);
+  assert.match(paint(input, { status: "success", result: { changedFiles: [] } }), /No changes/);
+  assert.match(paint(input, { status: "success", result: { changedFiles: [] } }, true), /Previewed changes/);
+  assert.match(paint(input, { diff: "unable to compare" }), /Patch request/);
+  assert.match(paint(input, { result: { files: [{ path: "a.ts", error: "busy" }] } }), /Patch failed[\s\S]*busy/);
+  assert.match(paint(input, { result: { status: "failed", diff } }), /Patch failed/);
+  const two = input.replace("*** End Patch", "*** Add File: b.ts\n+b\n*** End Patch");
+  const partial = paint(two, { changes });
+  assert.match(partial, /Patch request[\s\S]*Edit a\.ts · applied/);
+  assert.doesNotMatch(partial, /b\.ts ·|preview/);
+  assert.match(paint(two, { diff }), /Patch request/);
+  assert.match(paint(two, { files: [{ path: "a.ts", applied: true }] }), /Patch request/);
+  assert.match(paint(two, { changes: [...changes, updated("b.ts")] }), /✓ Applied patch/);
+  assert.match(paint(two, { status: "success", changes }), /✓ Applied patch/);
+  assert.match(paint(two, { status: "success", result: { changedFiles: ["src/a.ts"] } }), /✓ Applied patch/);
+  assert.match(paint(two, { status: "success", changes }, true), /Previewed changes/);
+  assert.match(paint(two, { status: "success", changes, files: [{ path: "b.ts", applied: false }] }), /Partial patch result/);
+  const moved = input.replace("\n@@", "\n*** Move to: dst.ts\n@@");
+  assert.match(paint(moved, { changedFiles: ["dst.ts"] }), /✓ Applied patch/);
+  assert.match(paint(moved, { changes: [updated("dst.ts")] }), /✓ Applied patch/);
+  assert.match(paint(moved, { changes: [updated("other/dst.ts")] }), /Patch request/);
+});
+
+test("known tools do not advertise unfinished arguments as a raw JSON preview", () => {
+  const { row } = projectedCard("write", { path: "partial" });
+  row.publish({ kind: "ordinary", argsComplete: false, input: { path: "partial", content: "stream" },
+    executionStarted: false, isPartial: true, isError: false, result: undefined, durationMs: undefined }, 1);
+  const card = row.callComponent.render(120).map(stripTerminalSequences).join("\n");
+  assert.match(card, /Preparing write/);
+  assert.match(card, /Preparing write partial/);
+  assert.doesNotMatch(card, /"path"|stream|content/);
+  assert.doesNotMatch(row.inspectionSummary(100), /"path"|stream/);
+  row.retire();
+});
+
+test("shell calls with no process report differ from contradictory or failed reports", () => {
+  for (const [name, args] of [["exec_command", { cmd: "run" }], ["bash", { command: "run" }]] as const) {
+    const { row, submit } = projectedCard(name, args);
+    const show = (details: Json, structuredContent?: Json) => {
+      submit({ isError: false, content: [{ kind: "text", text: "ok" }], details,
+        ...(structuredContent && { structuredContent }) });
+      return row.callComponent.render(120).map(stripTerminalSequences).join("\n");
+    };
+    assert.match(show({}), /✓ Ran run/);
+    assert.match(show({ status: "completed" }), /✓ Ran run/);
+    assert.match(show({ session_id: 41 }), /• Ran run/);
+    assert.match(show({ session_id: 41, output: "ok", status: "yielded" }), /• Ran run/);
+    assert.match(show({ session_id: 41, output: "ok", status: "success" }), /• Ran run/);
+    assert.match(show({ session_id: 41, status: "completed" }), /✓ Ran run/);
+    assert.match(show({ session_id: 41, status: "completed", state: "other" }), /• Ran run/);
+    assert.match(show({ session_id: 41, output: "ok" }), /Started run/);
+    assert.match(show({ running: false }), /• Ran run/);
+    assert.match(show({ running: true, exit_code: 0 }), /• Ran run/);
+    assert.match(show({ exit_code: 0 }, { exitCode: 1 }), /• Ran run/);
+    assert.match(show({ status: "failed" }), /× Run failed/);
+    assert.match(show({ exit_code: 7 }), /× Run failed.*exit 7/);
+    row.retire();
+  }
+});
+
+test("an interrupted command stays a preview, never a complete source", () => {
+  for (const [name, input] of [["exec_command", { cmd: "npm tes" }], ["bash", { command: "npm tes" }]] as const) {
+    const { row } = projectedCard(name, input);
+    row.publish({ kind: "ordinary", argsComplete: false, input, executionStarted: true, isPartial: false,
+      isError: true, result: { isError: true, content: [] }, durationMs: undefined }, 1);
+    const card = row.callComponent.render(120).map(stripTerminalSequences).join("\n");
+    assert.match(card, /× Run failed npm tes…/);
+    assert.equal(card.match(/npm tes/g)?.length, 1);
+    row.retire();
+  }
+});
+
+test("write errors outrank Pi completion and explicit confirmation is distinct from a request", () => {
+  const { row, submit } = projectedCard("write", { path: "saved.ts", content: "value" },
+    effectiveDeclaration({ description: "", parameters: { type: "object", required: ["path", "content"],
+      properties: { path: { type: "string" }, content: { type: "string" } } } }));
+  const title = () => row.parts.header.render(120).map(stripTerminalSequences).join(" ");
+  submit({ content: [], isError: false });
+  assert.match(title(), /Write request saved\.ts/);
+  const body = submit({ content: [], isError: false, details: { error: "Disk full", internalId: 87 } });
+  assert.match(title(), /× Write failed saved\.ts/);
+  assert.match(body, /Disk full/);
+  assert.doesNotMatch(body, /internalId/);
+  submit({ content: [], isError: false, details: { applied: true } });
+  assert.match(title(), /✓ Wrote saved\.ts/);
+  submit({ content: [{ kind: "text", text: "Successfully wrote 42 bytes to saved.ts" }], isError: false });
+  assert.match(title(), /✓ Wrote saved\.ts/);
+  const partial = submit({ content: [], isError: false, details: { files: [
+    { path: "saved.ts", applied: true }, { path: "backup.ts", error: "offline" },
+  ] } });
+  assert.match(title(), /Partial write result/);
+  assert.match(partial, /Failed: backup.ts — offline/);
+  row.retire();
+});
+
+test("unusable display options cannot erase an identifiable command or its reported exit", () => {
+  const declaration = effectiveDeclaration({ description: "", parameters: { type: "object", required: ["cmd"],
+    properties: { cmd: { type: "string" }, rows: { type: "integer" }, yield_time_ms: { type: "number" } } } });
+  for (const [args, schema] of [[{ cmd: "build", rows: "24" }, declaration],
+    [{ cmd: "build", yield_time_ms: -1 }, declaration], [{ cmd: "build" }, undefined]] as const) {
+    const { row, submit } = projectedCard("exec_command", args, schema);
+    const body = submit({ content: [], isError: false, details: { exit_code: 1, output: "missing input" } });
+    assert.match(row.parts.header.render(120).map(stripTerminalSequences).join(" "), /× Run failed build · exit 1/);
+    assert.match(body, /missing input/);
+    row.retire();
+  }
+});
+
+test("a native call without a native result leaves the application outcome in the body", () => {
+  const args = { path: "config.ts", edits: [{ oldText: "old", newText: "new" }] };
+  const { row, submit, setSettings } = projectedCard("edit", args, effectiveDeclaration(createEditToolDefinition("/fixture")), {
+    renderCall: () => ({ render: () => ["native header"], invalidate() {} }),
+  });
+  try {
+    submit({ content: [], isError: false, details: { diff: "-1 old\n+1 new", status: "partial" } });
+    const header = () => row.callComponent.render(120).map(stripTerminalSequences).join("\n");
+    const body = () => row.parts.result.render(120).map(stripTerminalSequences).join("\n");
+    for (const diffMode of ["unified", "native", "unified"] as const) {
+      setSettings({ diffMode });
+      if (diffMode === "native") {
+        assert.match(header(), /native header/);
+        assert.match(body(), /Partially applied/);
+      } else {
+        assert.match(header(), /Partial edit result/);
+        assert.doesNotMatch(body(), /Partially applied/);
+      }
+    }
+  } finally { row.retire(); }
+});
+
+test("an edit shows its change once and keeps incidental details in inspection", () => {
+  const args = { path: "config.ts", edits: [{ oldText: "old", newText: "new" }] };
+  const { row, submit, inspect, setSettings } = projectedCard("edit", args, effectiveDeclaration(createEditToolDefinition("/fixture")));
+  const details = { diff: "-1 old\n+1 new", backupPath: "config.ts.bak", debug: false };
+  setSettings({ resultRows: 1 });
+  for (const metadata of [details, { ...details, warning: "formatter unavailable" }]) {
+    assert.equal(submit({ content: [], details: metadata, isError: false }), "");
+    assert.match(row.parts.source.render(120).map(stripTerminalSequences).join("\n"), /old[\s\S]*new/);
+    assert.match(inspect(), /config\.ts\.bak[\s\S]*false/);
+    assert.match(row.parts.header.render(120).map(stripTerminalSequences).join(" "), /✓ Updated config\.ts/);
+  }
+  setSettings({ resultRows: null });
+  const patch = "*** Begin Patch\n*** Update File: config.ts\n@@\n-old\n+new\n*** End Patch";
+  for (const text of [details.diff, patch]) {
+    const body = submit({ content: [{ kind: "text", text }], isError: false, details: { ...details, patch } });
+    assert.match(row.parts.source.render(120).map(stripTerminalSequences).join("\n"), /old[\s\S]*new/);
+    assert.doesNotMatch(body, /old|new|Begin Patch/);
+  }
+  const unified = "--- a/config.ts\n+++ b/config.ts\n@@ -1 +1 @@\n-old\n+new";
+  const otherLine = "--- a/config.ts\n+++ b/config.ts\n@@ -9 +9 @@\n-old\n+new";
+  assert.match(submit({ content: [{ kind: "text", text: details.diff }], isError: false, details: { ...details, patch: otherLine } }), /-1 old/);
+  assert.match(submit({ content: [{ kind: "text", text: "Note:\n" + details.diff }], isError: false, details: { ...details, patch: unified } }), /Note:[\s\S]*old/);
+  assert.equal(submit({ content: [{ kind: "text", text: unified }], isError: false, details: { ...details, patch: unified } }), "");
+  submit({ content: [], isError: false, details: { diff: unified } });
+  const common = row.parts.source.render(120).map(stripTerminalSequences).join("\n");
+  assert.match(common, /old[\s\S]*new/);
+  assert.doesNotMatch(common, /--- a\/config|\+\+\+ b\/config/);
+  const competing = submit({ content: [{ kind: "text", text: details.diff }], isError: false,
+    details: { ...details, patch: "--- a/config.ts\n+++ b/config.ts\n@@ -1 +1 @@\n-ONE\n+TWO" } });
+  assert.match(row.parts.source.render(120).map(stripTerminalSequences).join("\n"), /ONE[\s\S]*TWO/);
+  assert.match(competing, /old[\s\S]*new/);
+  assert.doesNotMatch(competing, /backupPath|debug/);
+  const partial = submit({ content: [], isError: false, details: { ...details, status: "partial", reason: "second edit failed" } });
+  assert.match(partial, /second edit failed/);
+  assert.doesNotMatch(partial, /backupPath|debug/);
+  assert.doesNotMatch(partial, /Partially applied/);
+  setSettings({ titleMode: "tool" });
+  assert.match(row.parts.result.render(120).map(stripTerminalSequences).join("\n"), /Partially applied/);
+  setSettings({ titleMode: "action" });
+  assert.equal(submit({ content: [{ kind: "text", text: "Edited config.ts." }], isError: false,
+    details: { ...details, warning: "formatter unavailable" } }), "");
+  row.retire();
+});
+
+test("an unrecognized tool keeps actual JSON output and bodyless failure explanations, not private details", () => {
+  const { row, submit, inspect } = projectedCard("custom", {});
+  const details = { debug: false, internalId: 382, warning: "background task" };
+  for (const value of [details, [details], false, 0, null]) {
+    assert.equal(submit({ content: [], isError: false, details: value }), "");
+    assert.ok(inspect().includes(value && typeof value === "object" ? "internalId" : String(value)));
+  }
+  const text = JSON.stringify(details);
+  assert.equal(submit({ content: [{ kind: "text", text }], isError: false, details }), text);
+  assert.equal(submit({ content: [], isError: true, details: { ...details, error: { message: "Access denied" } } }), "Access denied");
+  row.retire();
+});
+
+test("commands show output and failures without interpreting spare fields as output", () => {
+  const { paint, body, row } = sessionSnapshot("exec_command");
+  const details = { output: "done", debug: false, internalId: 382, warning: "unrelated", note: "chatter" };
+  paint({ cmd: "run" }, true, { content: [], details, isError: false, structuredContent: { extra: ["omitted"] } });
+  assert.equal(body().trim(), "done");
+  assert.match(row.inspectionLines("result", 120).map(stripTerminalSequences).join("\n"), /chatter[\s\S]*omitted/);
+  paint({ cmd: "run" }, true, { content: [], details: { stderr: "bad flag", exit_code: 1, debug: false }, isError: false });
+  assert.match(body(), /bad flag/);
+  assert.doesNotMatch(body(), /debug/);
+  paint({ cmd: "run" }, true, { content: [{ kind: "text", text: "hello\n" }],
+    details: { stdout: "hello", stderr: "bad flag" }, isError: false });
+  assert.equal(body().match(/hello/g)?.length, 1);
+  assert.match(body(), /hello.*bad flag/);
+  paint({ cmd: "run" }, true, { content: [{ kind: "text", text: "part…\nwarn\n" }],
+    details: { stdout: "part and hidden output", stderr: "warn", truncated: true }, isError: false });
+  assert.doesNotMatch(body(), /hidden output/);
+  assert.equal(body().match(/warn/g)?.length, 1);
+  row.retire();
+});
+
 test("explicit result inspection preserves metadata without adding JSON or image bytes to ordinary cards", () => {
   const f = fixture();
   const result: SuppliedToolResult = { content: [{ kind: "text", text: "Supplied output" }, { kind: "image", data: "image-data-bytes", mimeType: "image/png" }],
@@ -876,7 +1280,8 @@ test("a cell repaints recorded activity independently of the output window", () 
         properties: { cmd: { type: "string", description: "Shell command to execute" } } } } } } as const;
   const prepared = new CallPreparations(services).capture(source, () => ({
     isError: false, content: [{ kind: "text", text: "first\nsecond\nlast" }],
-    details: { codeMode: true, cellId: "cell", status: "result", statusPrefix: false },
+    details: { codeMode: true, cellId: "cell", status: "result", statusPrefix: false,
+      traces: [{ nativeCallIds: ["nested"], name: "exec_command", status: "done", result: { details: { exit_code: 0 } } }] },
     recorded: { complete: true, calls: [child] },
   }));
   const frame = { kind: "attributed", invocation: { kind: "direct", source }, input: args, result: prepared.result,
@@ -901,11 +1306,11 @@ test("a cell repaints recorded activity independently of the output window", () 
   f.setSettings({ backdrop: true });
   const inline = row.callComponent.render(80);
   assert.ok(inline.some(line => line.includes("\x1b[48;2;80;90;100m") && line.includes("exec_command")));
-  click(row.callComponent, inline, "Show full result (3 rows)");
+  clickControl(row, "call", "resultFull");
   f.setSettings({ backdrop: false });
   const full = paint();
   assert.match(full.join(" "), /exec_command.*first second last/);
-  click(result, full, "Collapse result");
+  clickControl(row, "result-body", "resultFull");
   assert.deepEqual(paint(), preview);
 
   row.publish({ ...frame, result: { isError: true, content: [{ kind: "text", text: "failed" }] }, isError: true }, 1);
@@ -1079,6 +1484,12 @@ test("Native reads only the active frame and cannot reuse a withdrawn delegate",
   f.setSettings({ diffMode: "native" });
   const { row } = f;
   const before = row.callComponent.render(80);
+  const y = before.indexOf("native call");
+  assert.ok(y >= 0);
+  const click: TuiMouseEvent = { type: "click", button: "left", x: 0, y, screenX: 0, screenY: y,
+    width: 80, height: before.length, shift: false, ctrl: false, alt: false };
+  row.callComponent.handleMouse(click);
+  assert.equal(clicks, 1);
   const first = calls[0]!.context;
   assert.equal(first.isPartial, true);
   assert.equal(first.durationMs, undefined);
@@ -1106,9 +1517,8 @@ test("Native reads only the active frame and cannot reuse a withdrawn delegate",
   const count = f.counts.invalidations;
   first.invalidate();
   assert.equal(f.counts.invalidations, count);
-  row.callComponent.handleMouse({ type: "click", button: "left", x: 0, y: before.indexOf("native call"),
-    screenX: 0, screenY: 0, width: 80, height: 40, shift: false, ctrl: false, alt: false });
-  assert.equal(clicks, 0);
+  assert.equal(row.callComponent.handleMouse(click), undefined);
+  assert.equal(clicks, 1);
   row.callComponent.render(80);
   row.resultComponent.render(80);
   assert.notEqual(calls[2]!.context.state, first.state);
@@ -1224,7 +1634,8 @@ test("module reports display symbols and graph availability without discarding t
   }, result: { content: [{ kind: "text", text }], isError: false } });
 
   const visible = row.resultComponent.render(120).map(stripTerminalSequences).join("\n");
-  assert.match(visible, /src\/a\.ts[\s\S]*L3–5 function run\(\)[\s\S]*callGraph:[\s\S]*available: false[\s\S]*stale/);
+  assert.match(visible, /src\/a\.ts[\s\S]*L3–5 function run\(\)[\s\S]*Call graph unavailable: stale/);
+  assert.doesNotMatch(visible, /callGraph|available: false|staleness/);
   assert.ok(row.inspectionLines("result", 1000).map(stripTerminalSequences).join("\n").includes(text));
   row.retire();
 });
@@ -1595,7 +2006,7 @@ test("a source preview and its promoted layout belong to one placement and publi
   peer.publish(frame, 0, prepared);
   const parts = getToolViewParts(row.callComponent)!;
   const render = (width: number) => parts.result.render(width).map(stripTerminalSequences).join("\n");
-  assert.match(render(80), /old0[\s\S]+Show full result/);
+  assert.match(render(80), /old0/);
   assert.ok(parts.result.render(80)[0]!.includes("\x1b[31m"));
   colors = {};
   dim = 32;
@@ -1616,7 +2027,7 @@ test("a source preview and its promoted layout belong to one placement and publi
   row.publish({ ...frame, result: body("fixed") }, 0);
   assert.match(render(80), /fixed0/);
   assert.doesNotMatch(render(12), /old/);
-  click(parts.result, parts.result.render(80), "Show full result");
+  clickControl(row, "result-body", "resultFull");
   assert.match(render(80), /fixed63/);
   assert.doesNotMatch(render(80), /old/);
   assert.match(peer.parts.result.render(80).map(stripTerminalSequences).join("\n"), /old0/);

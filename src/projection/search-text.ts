@@ -82,12 +82,12 @@ export function searchContinuation(text: string, details: JsonObject | undefined
   return { kind: "text", text };
 }
 
-function parseSearchText(text: string, declaration: EffectiveDeclaration, details: JsonObject | undefined,
+function parseSearchText(text: string, declaration: EffectiveDeclaration | undefined, details: JsonObject | undefined,
   request: RequestView | undefined): readonly ResultPart[] | undefined {
   const grouped = nonnegative(details?.totalMatched) && nonnegative(details?.totalFiles);
-  const hash = hasPhrase(declaration.description, "line#hash:content")
+  const hash = hasPhrase(declaration?.description ?? "", "line#hash:content")
     && nonnegative(details?.matches) && nonnegative(details?.files) && typeof details?.truncated === "boolean";
-  const native = hasPhrase(declaration.description, "returns matching lines with file paths and line numbers");
+  const native = !declaration || hasPhrase(declaration.description, "returns matching lines with file paths and line numbers");
   const context = request?.kind !== "search.text" && request?.kind !== "search.literal-any" || (request.contextLines ?? 0) !== 0;
   const tokens = [...text.matchAll(/[^\r\n]*(?:\r\n|\n|\r|$)/g)].filter(token => token[0]);
   const parts: ResultPart[] = [];
@@ -146,7 +146,7 @@ function parseSearchText(text: string, declaration: EffectiveDeclaration, detail
   return found ? parts : undefined;
 }
 
-export function searchTextParts(result: SuppliedToolResult, declaration: EffectiveDeclaration,
+export function searchTextParts(result: SuppliedToolResult, declaration: EffectiveDeclaration | undefined,
   request: RequestView | undefined): readonly ResultPart[] | undefined {
   if (result.isError) return undefined;
   const details = object(result.details);

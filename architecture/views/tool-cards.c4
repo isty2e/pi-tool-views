@@ -18,7 +18,7 @@ views {
     pi -> toolViews.runtime 'Mount the call and result before session start'
     pi -> toolViews.runtime 'Start the first session for this runtime'
     toolViews.runtime -> toolViews.continuity 'Apply any delivery conflicts from reload'
-    toolViews.runtime -> toolViews.source 'Index the selected branch once for all early mounts'
+    toolViews.runtime -> toolViews.source 'Locate calls in the kept history and resolve their original declarations'
     toolViews.runtime -> toolViews.continuity 'Identify the saved slot'
     toolViews.runtime -> toolViews.preparations 'Capture the input and saved result'
     toolViews.runtime -> toolViews.attribution 'Select the permitted facts'
@@ -29,6 +29,9 @@ views {
     toolViews.row -> toolViews.preparations 'Use the current publication'
     toolViews.preparations -> toolViews.presentation 'Project and plan the diff'
     toolViews.presentation -> toolViews.comparison 'Align lines and refine the selected change'
+    toolViews.preparations -> toolViews.row 'Return the request, report and plan'
+    toolViews.row -> toolViews.invocation 'Resolve the call effect and per-file outcomes'
+    toolViews.row <- toolViews.invocation 'Use the same title for the card and inspector list'
   }
 
   dynamic view disputedDelivery {
@@ -182,17 +185,17 @@ views {
 
   dynamic view resizeSourcePreview {
     variant sequence
-    title 'Resize a preview, then reveal the entire result'
-    pi -> toolViews.row 'Render a finite preview'
-    toolViews.row -> toolViews.sourceLayout 'Prepare the published source at this width'
-    toolViews.row <- toolViews.sourceLayout 'Return the styled ends and the exact number of hidden rows'
-    pi -> toolViews.row 'Resize so a visible line wraps but the hidden lines still fit'
-    toolViews.row -> toolViews.sourceLayout 'Check the requested ends and the space after line numbers'
-    toolViews.row <- toolViews.sourceLayout 'Rewrap the retained ends and count the middle once'
-    pi <- toolViews.row 'Return the joined result with one omission marker'
+    title 'Resize a long source preview, then reveal the entire result'
+    pi -> toolViews.row 'Request a head preview'
+    toolViews.row -> toolViews.sourceLayout 'Prepare a prefix using the full gutter'
+    toolViews.row <- toolViews.sourceLayout 'Return the first rows and flag more output'
+    pi -> toolViews.row 'Narrow the card'
+    toolViews.row -> toolViews.sourceLayout 'Reflow the retained prefix'
+    toolViews.row <- toolViews.sourceLayout 'Return wrapped rows without a total'
+    pi <- toolViews.row 'Offer expansion without a row count'
     pi -> toolViews.row 'Request the full result'
-    toolViews.row -> toolViews.sourceLayout 'Restore compressed paint or prepare plain text from this publication'
-    toolViews.row <- toolViews.sourceLayout 'Keep the full preparation for later disclosure and reflow'
+    toolViews.row -> toolViews.sourceLayout 'Prepare the entire source from this card'
+    toolViews.row <- toolViews.sourceLayout 'Return all rows and the reusable layout'
     pi <- toolViews.row 'Return all joined rows'
   }
 }

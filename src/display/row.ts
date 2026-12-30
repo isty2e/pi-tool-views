@@ -5,22 +5,20 @@ import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { isDeepStrictEqual } from "node:util";
 import type { CardFrame, Supply } from "../host/card-attribution.ts";
 import { toJson } from "../json.ts";
-import { applicationFacts, isBashCompatible } from "../presentation.ts";
+import { operationNote, toolView, viewTitle, type TitleFacts, type ToolView } from "../tool-view.ts";
 import type { CommittedPresentation, DirectPreparation } from "../host/prepared.ts";
 import type { ObservedHunks } from "../diff/observed-context.ts";
 import type { PresentationOptions } from "../diff/compose.ts";
-import type { EffectiveDeclaration, FamilyProjection, Json, RequestView, ResultPart, ResultView, SourceText, SuppliedToolResult } from "../presentation.ts";
+import type { EffectiveDeclaration, FamilyProjection, Json, RequestView, ResultPart, ResultView, SuppliedToolResult } from "../presentation.ts";
 import type { DiffPresentation } from "../diff/model.ts";
-import { buildOperationPresentation, requestedWeb } from "../operations.ts";
+import { buildOperationPresentation } from "../operations.ts";
 import { projectCell, type CellView } from "../projection/code-cell.ts";
 import type { OperationPresentation } from "../operations.ts";
 import type { Settings } from "../settings/model.ts";
 import { applicationText, clipRows, compactTarget, isolateStyles, layoutResultSource, PreviewEdges, previewJson, safeText, sourceLines, wrap } from "./text.ts";
-import type { ClippedRows, ResultSource } from "./text.ts";
-import { outputLabel, titleFacts, type TitleFacts } from "./title.ts";
+import type { ResultSource } from "./text.ts";
 import { operationTitle, queryObservationLines } from "./operations.ts";
 import { outlineLines } from "./outline.ts";
-import { structuredLines } from "./structured.ts";
 import { locationLines } from "./locations.ts";
 import { rankedSearchLines } from "./ranked-search.ts";
 import { structuralRequestLines } from "./structural.ts";
@@ -41,15 +39,6 @@ export interface LocalChoices {
   readonly resultFull: boolean;
   readonly shellSource: boolean;
   readonly codeSource: boolean;
-}
-
-function executionSource(request: RequestView): SourceText | null {
-  if (request.kind === "program.javascript" || request.kind === "program.typescript") {
-    return { text: request.source, language: request.kind === "program.javascript" ? "javascript" : "typescript", firstLine1: 1 };
-  }
-  if (request.kind !== "shell.launch" || request.command === null) return null;
-  const bash = request.shell === undefined || (request.shell !== null && isBashCompatible(request.shell));
-  return { text: request.command, firstLine1: 1, ...(bash ? { language: "bash" } : {}) };
 }
 
 const initialVisibility = [false, true].flatMap(shellSource => [false, true].map(codeSource =>
@@ -103,7 +92,9 @@ interface Button { readonly x: number; readonly y: number; readonly width: numbe
 interface NativeRegion { readonly component: Component; readonly y: number; readonly height: number; readonly width: number }
 interface Rendered { readonly lines: string[]; readonly buttons: Button[]; readonly native: NativeRegion[] }
 interface OperationLines { readonly lines: string[]; readonly resultRows: number; readonly omitted: number }
-interface ResultBody extends ClippedRows {
+interface ResultBody {
+  readonly lines: readonly string[];
+  readonly actionTitle: boolean;
   readonly activity: { readonly titleMode: Settings["titleMode"]; readonly commandPreview: boolean; readonly lines: readonly string[] } | undefined;
   readonly facts: Facts;
   readonly width: number;
@@ -113,16 +104,14 @@ interface ResultBody extends ClippedRows {
   readonly diffKey: string | undefined;
   readonly showChanges: boolean;
   readonly theme: Theme;
-  readonly total: number;
+  readonly total: number | undefined;
   readonly lineNumbers: boolean;
   readonly sources: ResultSource[] | undefined;
 }
 interface Facts {
-  readonly cell: CellView | undefined;
+  readonly view: ToolView;
   readonly args: Json | undefined;
-  readonly request: RequestView;
   readonly result: SuppliedToolResult | undefined;
-  readonly resultView: ResultView | undefined;
   readonly plan: DiffPresentation;
   readonly operations: OperationPresentation;
   readonly observed?: ObservedHunks;
@@ -136,7 +125,7 @@ function cardLine(text: string, width: number): string {
 }
 
 function argumentPreview(facts: Facts, width: number, surface: "card" | "list") {
-  if (facts.request.kind !== "uninterpreted") return undefined;
+  if (facts.view.family !== "generic") return undefined;
   return facts.args === undefined ? { text: "[Arguments unavailable]", clipped: false }
     : previewJson(facts.args, Math.max(8, width * 2), surface === "list" ? width : undefined);
 }
@@ -408,23 +397,6 @@ export class ToolViewRow {
     this.context = { ...this.context, args: undefined, state: {}, lastComponent: undefined, invalidate() {} };
   }
 
-  private title(frame: VisibleFrame, facts: Facts, settings: Settings): TitleFacts {
-    const complete = this.resultSettled(facts.result)
-      || (frame.kind === "attributed" && frame.executionStarted && !frame.isPartial && !facts.result);
-    const report = facts.resultView ?? (frame.kind === "attributed" ? frame.recordedOutcome : undefined);
-    const title = titleFacts(this.name, facts.request, report, frame.executionStarted, complete,
-      frame.isError, settings.titleMode === "tool", settings.commandPreview, facts.operations.items);
-    if (frame.statusUnknown) return { ...title, label: `${this.name} · status unknown` };
-    const cell = facts.cell;
-    if (!cell) return title;
-    const state = cell.outcome === "failed" ? "error" : cell.yielded ? "active" : title.state;
-    if (settings.titleMode === "tool" || !cell.outcome) return { ...title, state };
-    if (!cell.continuation && (cell.outcome === "received" || cell.outcome === "empty")) return { ...title, state };
-    const label = cell.outcome === "failed" ? "Script failed" : cell.outcome === "terminated" ? "Script terminated"
-      : cell.outcome === "stop-requested" ? "Requested stop" : outputLabel(cell.outcome);
-    return { state, label: state === "active" ? `${label} · still running` : label };
-  }
-
   private titleLine(title: TitleFacts, width: number, settings: Settings, showDuration = settings.showDuration): string {
     const theme = this.theme;
     const color = title.state === "error" ? "error" : title.state === "partial" || title.warning ? "warning"
@@ -433,8 +405,9 @@ export class ToolViewRow {
     const timing = showDuration ? this.duration() : "";
     const label = theme.fg(color, `${icon} ${safeText(title.label, false)}`);
     const available = Math.max(1, width - visibleWidth(label) - visibleWidth(timing) - 2);
-    const target = title.target ? compactTarget(title.target, available, this.home) : "";
     const note = title.detail && safeText(title.detail, false).replace(/\n/g, " ");
+    const reserved = title.state === "error" && note ? visibleWidth(note) + 3 : 0;
+    const target = title.target ? compactTarget(title.target, Math.max(1, available - reserved), this.home) : "";
     const detail = note && visibleWidth(target) + visibleWidth(note) + 3 <= available ? theme.fg("dim", ` · ${note}`) : "";
     return label + (target ? ` ${target}` : "") + detail + (timing ? ` ${theme.fg("dim", timing)}` : "");
   }
@@ -457,7 +430,7 @@ export class ToolViewRow {
     const hasImage = facts.result?.content.some(content => content.kind === "image" || content.kind === "unavailable") ?? false;
     const bottom = () => { if (!hasImage && (settings.horizontalRules === "bottom" || settings.horizontalRules === "both")) rule(); };
     const knownDiff = facts.plan.units.length > 0;
-    const title = this.title(this.frame, facts, settings);
+    const title = viewTitle(facts.view, settings);
     let nativeMode = !this.frame.statusUnknown && settings.diffMode === "native" && knownDiff && !!this.native?.renderCall;
     const nativeCall = nativeMode ? this.nativeComponent("call", facts) : undefined;
     const delegate = (component: Component): boolean => {
@@ -494,19 +467,17 @@ export class ToolViewRow {
     }
 
     if ((part === "call" || part === "source") && !nativeMode) {
-      const request = facts.request;
-      const source = executionSource(request);
-      if (source) {
-        const shell = request.kind === "shell.launch";
-        const visible = shell ? this.choices.shellSource : this.choices.codeSource;
-        button(`${visible ? "Hide" : "Show"} ${shell ? "command" : "source"}`, shell ? "shellSource" : "codeSource");
-        if (visible) output.lines.push(...this.sourcePaint.paint("source", source, undefined, width, settings.lineNumbers, theme));
-      } else if (request.kind === "change.write" && !knownDiff) {
-        output.lines.push(...this.sourcePaint.paint("source", { text: request.content, firstLine1: 1 }, request.path, width, settings.lineNumbers, theme));
-      } else if (request.kind === "code.ast-dump") {
-        output.lines.push(...this.sourcePaint.paint("source", { text: request.source, language: request.language }, undefined, width, settings.lineNumbers, theme));
-      } else if (request.kind === "change.structural" || request.kind === "search.ast") {
-        output.lines.push(...structuralRequestLines(request, width, theme));
+      const { source, structural } = facts.view;
+      if (source && (!knownDiff || source.toggle || !source.path)) {
+        if (source.toggle) {
+          const label = source.toggle === "shellSource" ? "command" : "source";
+          button(`${this.choices[source.toggle] ? "Hide" : "Show"} ${label}`, source.toggle);
+        }
+        if (!source.toggle || this.choices[source.toggle]) {
+          output.lines.push(...this.sourcePaint.paint("source", source.text, source.path, width, settings.lineNumbers, theme));
+        }
+      } else if (structural) {
+        output.lines.push(...structuralRequestLines(structural, width, theme));
       }
       if (knownDiff || facts.operations.items.length) {
         const key = `${diffLayoutKey(settings)}:${settings.resultRows}:${this.choices.resultFull}`;
@@ -529,8 +500,8 @@ export class ToolViewRow {
       if ((!component || !delegate(component)) && facts.result) {
         const clipped = this.resultLines(facts, width, settings, nativeMode);
         if (clipped.activity) for (const text of clipped.activity.lines) output.lines.push(text);
-        if (part === "result" && !nativeMode && clipped.lines.length
-          && (facts.request.kind === "change.structural" || facts.request.kind === "search.ast")) output.lines.push("");
+        if (clipped.activity?.lines.length && clipped.lines.length) output.lines.push("");
+        if (part === "result" && !nativeMode && clipped.lines.length && facts.view.structural) output.lines.push("");
         if (facts.operations.items.length && clipped.lines.length && !nativeMode) {
           if (part === "result") {
             const key = `${diffLayoutKey(settings)}:${settings.resultRows}:${this.choices.resultFull}`;
@@ -541,19 +512,21 @@ export class ToolViewRow {
           }
           line(theme.fg("dim", "Result"));
         }
-        output.lines.push(...clipped.lines);
+        for (const text of clipped.lines) output.lines.push(text);
         if ((facts.operations.collapsedReported || facts.operations.collapsedInline) && !nativeMode) {
           button(this.choices.resultFull ? "Hide reported changes" : "Show reported changes", "resultFull");
+        } else if (clipped.total === undefined) {
+          button("Show full result", "resultFull");
         } else if (this.choices.resultFull && settings.resultRows !== null && clipped.total > settings.resultRows) {
           button("Collapse result", "resultFull");
-        } else if (clipped.omitted) button(`Show full result (${clipped.total} rows)`, "resultFull");
+        } else if (clipped.total > clipped.lines.length) button(`Show full result (${clipped.total} rows)`, "resultFull");
       }
     }
 
     if (part === "edge") {
       if (settings.horizontalRules === "bottom" || settings.horizontalRules === "both") rule();
     } else if (part === "result" || inlineResult || (part === "call" && this.resultSlot !== "mounted" && !facts.result)) bottom();
-    if (settings.backdrop && output.lines.length) {
+    if (settings.backdrop && (title.state !== "unconfirmed" || title.warning) && output.lines.length) {
       const color = title.state === "error" ? "toolErrorBg" : title.state === "complete" && !title.warning ? "toolSuccessBg" : "toolPendingBg";
       output.lines.splice(0, output.lines.length, ...output.lines.map(text => theme.bg(color,
         text.replace(/\x1b\[(?:0|49)m/g, sequence => sequence + (typeof theme.getBgAnsi === "function" ? theme.getBgAnsi(color) : "\x1b[49m"))
@@ -566,7 +539,7 @@ export class ToolViewRow {
     if (!this.frame) return "[Inactive]";
     const facts = this.interpret();
     const settings = this.services.settings();
-    const title = this.titleLine(this.title(this.frame, facts, settings), width, settings);
+    const title = this.titleLine(viewTitle(facts.view, settings), width, settings);
     const remaining = width - visibleWidth(title) - 1;
     const preview = remaining > 0 ? argumentPreview(facts, remaining, "list") : undefined;
     return preview ? `${title} ${this.theme.fg("muted", preview.text)}` : title;
@@ -591,7 +564,9 @@ export class ToolViewRow {
         : ["Arguments are unavailable."];
     } else if (view === "result") {
       const result = facts.result;
-      lines = result ? this.partLines({ kind: "original-content" }, result, width, settings, facts).map(isolateStyles) : [];
+      lines = result ? result.content.flatMap((content, index) => content.kind === "other"
+        ? sourceLines({ text: JSON.stringify(content.value, null, 2), language: "json" }, undefined, width, false, this.theme)
+        : this.partLines({ kind: "original-content", indexes: [index] }, result, width, settings, facts)).map(isolateStyles) : [];
       if (result) {
         const imageData = new Set(result.content.flatMap(content => content.kind === "image" && content.data ? [content.data] : []));
         for (const [label, value] of [["Details", result.details], ["Structured content", result.structuredContent]] as const) {
@@ -602,7 +577,7 @@ export class ToolViewRow {
         }
       }
       if (facts.result?.content.some(content => content.kind === "image")) lines = [...lines, "[Native images remain in the transcript]"];
-      if (!lines.length) lines = [facts.result ? "No text was supplied in this result." : "No result has been supplied."];
+      if (!lines.length) lines = [facts.result ? "No text was supplied in this result." : "No result has been supplied to this card."];
     } else if (facts.operations.items.length) {
       const operations = this.operationLines(facts, width, settings, true).lines;
       const remainder = [...this.drawDiff(facts, facts.operations.collapsedReported ?? facts.operations.remainder, width, settings, "result"),
@@ -612,15 +587,9 @@ export class ToolViewRow {
     } else if (facts.plan.units.length) {
       lines = this.drawDiff(facts, facts.plan, width, settings, "source");
     } else {
-      const request = facts.request;
-      const source = executionSource(request);
-      if (source) {
-        return this.sourcePaint.paint("source", source, undefined, width, settings.lineNumbers, this.theme);
-      } else if (request.kind === "change.write") {
-        return this.sourcePaint.paint("source", { text: request.content, firstLine1: 1 }, request.path, width, settings.lineNumbers, this.theme);
-      } else if (request.kind === "code.ast-dump") {
-        return this.sourcePaint.paint("source", { text: request.source, language: request.language }, undefined, width, settings.lineNumbers, this.theme);
-      } else lines = ["No source or diff was interpreted. Full supplied values are available in arguments and result."];
+      const { source } = facts.view;
+      if (source) return this.sourcePaint.paint("source", source.text, source.path, width, settings.lineNumbers, this.theme);
+      lines = ["No source or diff was interpreted. Full supplied values are available in arguments and result."];
     }
     this.inspectionCache = { facts, width, key, theme: this.theme, lines };
     return lines;
@@ -649,7 +618,7 @@ export class ToolViewRow {
     if (!this.dirty && this.facts) return this.facts;
     const frame = this.frame!;
     const invocation = frame.kind === "attributed" ? frame.invocation : undefined;
-    const admitted = frame.kind !== "ordinary" && frame.argsComplete;
+    const admitted = frame.argsComplete;
     const prepared = this.prepared?.prepare();
     const committed = prepared && "result" in prepared && prepared.result === frame.result ? prepared : undefined;
     const args = frame.input;
@@ -657,18 +626,25 @@ export class ToolViewRow {
     // Only the branch index owns stable declaration copies. A consumer can revise a snapshot in place.
     const compile = (invocation && this.services.indexedProjection) ?? this.services.compile;
     const projection = prepared?.projection ?? compile(declaration, this.name);
-    const request: RequestView = prepared?.request ?? (frame.kind === "ordinary"
-      ? { kind: "uninterpreted" } : projection.request(admitted ? args : undefined, invocation?.recordedOmission ? "recorded" : undefined));
+    const request = admitted ? prepared?.request ?? projection.request(args, invocation?.recordedOmission ? "recorded" : undefined)
+      : projection.request(args, "incomplete");
     const result = frame.result;
     const resultView = committed?.resultView ?? (result ? projection.result(result, request) : undefined);
     const plan = committed?.plan ?? this.services.compare(request, resultView, prepared?.changes ? { prepared: prepared.changes } : {});
     const complete = this.resultSettled(result);
-    const cell = admitted && result && (frame.isPartial || (complete && invocation?.kind === "direct"))
+    const cell = admitted && result && (frame.isPartial || complete)
       ? committed ? this.prepared!.cell()
         : projectCell({ name: this.name, declaration, request, input: args, partial: frame.isPartial }, result, undefined, compile)
       : undefined;
     const observed = this.facts?.plan === plan && this.facts.result === result ? this.facts.observed : undefined;
-    this.facts = { cell, args, request, result, resultView, plan, operations: buildOperationPresentation(request, plan, {}, complete),
+    const operations = buildOperationPresentation(request, plan, {}, complete);
+    const returned = complete || (frame.kind === "attributed" && frame.executionStarted && !frame.isPartial && !result);
+    const phase = frame.statusUnknown ? "unknown" : returned ? frame.isError ? "failed" : "returned"
+      : frame.executionStarted ? "running" : "pending";
+    const recorded = frame.kind === "attributed" && !result ? frame.recordedView : undefined;
+    const view = recorded && !admitted ? recorded : toolView({ name: this.name, phase, request,
+      report: resultView ?? recorded?.report, cell, ...(resultView && { plan }), operations: operations.items });
+    this.facts = { view, args, result, plan, operations,
       ...(committed ? { committed } : {}), ...(observed ? { observed } : {}) };
     this.dirty = false;
     this.nativeCall = undefined;
@@ -680,8 +656,8 @@ export class ToolViewRow {
     if (this.frame?.kind !== "attributed" || !this.frame.argsComplete || !this.resultSettled(this.frame.result)) return undefined;
     const facts = this.interpret();
     if (!facts.result) return undefined;
-    const inline = facts.resultView?.parts.flatMap(part => part.kind === "diff" && part.placement === "inline" ? [this.inlinePlan(part, facts)] : []) ?? [];
-    return { request: facts.request, result: facts.result, plan: facts.plan, inline };
+    const inline = facts.view.report?.parts.flatMap(part => part.kind === "diff" && part.placement === "inline" ? [this.inlinePlan(part, facts)] : []) ?? [];
+    return { request: facts.view.request, result: facts.result, plan: facts.plan, inline };
   }
 
   publishObservations(material: ObservationMaterial, observed: ObservedHunks): boolean {
@@ -730,21 +706,15 @@ export class ToolViewRow {
     const line = (text: string) => lines.push(cardLine(text, width));
 
     if (cell.incomplete) line(this.theme.fg("dim", "Recorded activity (incomplete)"));
-    for (const [child, { request, outcome }] of cell.activity) {
-      const operations = requestedWeb(request);
-      const title = titleFacts(child.name, request, outcome, true, child.settled, child.isError === true,
-        settings.titleMode === "tool", settings.commandPreview, operations);
-      line(this.titleLine(title, width, settings, false));
-      for (const operation of operations) {
+    for (const child of cell.activity.values()) {
+      line(this.titleLine(viewTitle(child, settings), width, settings, false));
+      for (const operation of child.operations) {
         const { label, target } = operationTitle(operation);
         const available = Math.max(1, width - visibleWidth(label) - 3);
         line(`  ${label}` + (target ? ` ${compactTarget(target, available, this.home)}` : ""));
       }
     }
-    if (!cell.continuation && (cell.outcome === "received" || cell.outcome === "empty")) {
-      const caption = outputLabel(cell.outcome);
-      line(this.theme.fg("dim", cell.activity.size ? `Script · ${caption}` : caption));
-    } else if (cell.activity.size || cell.incomplete) line(this.theme.fg("dim", "Result"));
+    if (!cell.continuation && cell.outcome === "empty") line(this.theme.fg("dim", "No output"));
     return lines;
   }
 
@@ -755,8 +725,7 @@ export class ToolViewRow {
     const lines = facts.operations.items.flatMap((operation, index) => {
       const title = operationTitle(operation);
       const label = this.theme.bold(this.theme.fg("text", title.label));
-      const completed = this.resultSettled(facts.result);
-      const preview = operation.kind === "edit" && completed && operation.diff.units.some(unit => unit.origin !== "reported") ? " · preview" : "";
+      const preview = operationNote(facts.view, operation);
       const available = Math.max(1, width - visibleWidth(label) - visibleWidth(preview) - 1);
       const heading = truncateToWidth(label + (title.target ? ` ${compactTarget(title.target, available, this.home)}` : "") + preview, width);
       let body: readonly string[] = [];
@@ -778,29 +747,30 @@ export class ToolViewRow {
     const result = facts.result!;
 
     const settled = this.resultSettled(result);
+    const actionTitle = !nativeMode && !this.frame?.statusUnknown && settings.titleMode === "action";
     const limit = this.choices.resultFull ? null : settings.resultRows;
-    const window = facts.request.kind === "shell.launch" || facts.request.kind.startsWith("session.")
-      ? settings.shellWindow : "head";
+    const window = facts.view.family === "shell" ? settings.shellWindow : "head";
     const showChanges = nativeMode || this.choices.resultFull;
     const lineNumbers = settings.lineNumbers;
     const cached = this.bodyCache?.facts === facts && this.bodyCache.theme === this.theme ? this.bodyCache : undefined;
     let activity = cached?.width === width ? cached.activity : undefined;
-    if (facts.cell && (activity?.titleMode !== settings.titleMode || activity.commandPreview !== settings.commandPreview)) {
+    const cell = facts.view.family === "cell" ? facts.view.cell : undefined;
+    if (cell && (activity?.titleMode !== settings.titleMode || activity.commandPreview !== settings.commandPreview)) {
       activity = { titleMode: settings.titleMode, commandPreview: settings.commandPreview,
-        lines: this.cellLines(facts.cell, width, settings) };
+        lines: this.cellLines(cell, width, settings) };
     }
 
-    if (cached?.width === width && cached.settled === settled && cached.lineNumbers === lineNumbers
+    if (cached?.width === width && cached.settled === settled && cached.actionTitle === actionTitle && cached.lineNumbers === lineNumbers
       && (cached.diffKey === undefined || (cached.showChanges === showChanges && cached.diffKey === diffLayoutKey(settings)))) {
       const sameWindow = cached.limit === limit && cached.window === window;
       if (sameWindow && cached.activity === activity) return cached;
-      if (sameWindow || !cached.omitted) {
+      if (sameWindow || cached.total === cached.lines.length) {
         this.bodyCache = { ...cached, activity, limit, window, ...(sameWindow ? {} : clipRows(cached.lines, limit, window)) };
         return this.bodyCache;
       }
     }
 
-    const hideReceipts = settled && !result.isError && !facts.resultView?.reportedFailure && applicationFacts(facts.resultView?.parts).canFold;
+    const hideReceipts = facts.view.foldReceipts;
     const parts = visibleResultParts(facts.operations.remainder.context, hideReceipts);
     const preview = limit === null ? undefined : new PreviewEdges(limit, window);
     const resultDiff = showChanges && facts.operations.collapsedReported
@@ -814,6 +784,7 @@ export class ToolViewRow {
     let fallback = false;
     for (let index = 0; index < parts.length; index++) {
       const part = parts[index]!;
+      if (preview?.more || part.kind === "file-matches" && preview?.stop(lines.length)) break;
       const previous = parts[index - 1];
       if (part.kind === "diff" && part.placement === "inline" && facts.operations.collapsedInline && !showChanges) {
         if (previous?.kind === "text" && previous.text.endsWith("\n") && lines.at(-1) === "") lines.pop();
@@ -836,24 +807,26 @@ export class ToolViewRow {
         if (layout.retained) (sources ??= [])[slot] = layout.retained;
         else fallback = true;
         rendered = layout.lines;
-      } else rendered = this.partLines(part, result, width, settings, facts, preview);
+      } else rendered = this.partLines(part, result, width, settings, facts, preview, lines.length);
 
       if (previous === undefined && lines.length && rendered.length && stripTerminalSequences(lines.at(-1)!).trim()
         && stripTerminalSequences(rendered[0]!).trim()) lines.push("");
-      if ((part.kind === "source" || part.kind === "diff" || part.kind === "locations" || part.kind === "ranked-files" || part.kind === "code-outline" || part.kind === "structured-data" || part.kind === "file-matches" || part.kind === "file-list")
+      if ((part.kind === "source" || part.kind === "diff" || part.kind === "locations" || part.kind === "ranked-files" || part.kind === "code-outline" || part.kind === "file-matches" || part.kind === "file-list")
         && previous?.kind === "text" && previous.text.endsWith("\n") && stripTerminalSequences(lines.at(-1) ?? "") === "") lines.pop();
       if (part.kind === "text" && part.text.startsWith("\n") && previous?.kind === "source" && stripTerminalSequences(rendered[0] ?? "") === "") rendered.shift();
-      lines.push(...rendered);
+      for (const line of rendered) lines.push(line);
     }
     for (const report of facts.plan.applicationReports) {
       if (hideReceipts && report.outcome === "reported-complete") continue;
+      if (report.scope.kind === "call" && !report.partialEffects && report.outcome !== "reported-complete"
+        && !result.isError && actionTitle && facts.plan.applicationReports.length === 1 && settled) continue;
       lines.push(...wrap(applicationText(report), width));
     }
-    const fallbackDetails = facts.cell ? facts.cell.fallbackDetails : facts.resultView?.fallbackDetails;
-    if (!lines.length && parts.length && !result.content.length && fallbackDetails !== undefined) {
-      lines.push(...sourceLines({ text: JSON.stringify(fallbackDetails, null, 2), language: "json" }, undefined, width, false, this.theme));
+    const notice = cell?.notice;
+    if (notice && !lines.some(line => stripTerminalSequences(line) === notice)) {
+      lines.push(...wrap(notice, width).map(text => this.theme.fg(cell?.outcome === "failed" ? "error" : "muted", text)));
     }
-    const capture = facts.resultView?.contentCapture;
+    const capture = facts.view.report?.contentCapture;
     if ((capture?.producerTruncated || (capture?.omittedBytes ?? 0) > 0) && !parts.some(part => part.kind === "coverage" && part.reason === "truncated"))
       lines.push(...wrap(coverageLabels.truncated, width).map(text => this.theme.fg("muted", text)));
     if (capture?.fullOutputPath) lines.push(...wrap(`Full output: ${capture.fullOutputPath}`, width));
@@ -864,15 +837,15 @@ export class ToolViewRow {
     if (capture?.logPath) lines.push(...wrap(`Log: ${capture.logPath}`, width));
 
     const diffKey = facts.operations.items.length || parts.some(part => part.kind === "diff") ? diffLayoutKey(settings) : undefined;
-    const total = lines.length + (preview?.skipped ?? 0);
-    const body: ResultBody = { facts, width, theme: this.theme, settled, limit, window, diffKey, showChanges, lineNumbers, sources, activity,
-      total, ...clipRows(lines, limit, window, total) };
+    const total = preview?.more ? undefined : lines.length + (preview?.skipped ?? 0);
+    const body: ResultBody = { facts, width, actionTitle, theme: this.theme, settled, limit, window, diffKey, showChanges, lineNumbers, sources, activity,
+      total, lines: total === undefined ? lines.slice(0, limit ?? undefined) : clipRows(lines, limit, window, total).lines };
     if (!fallback) this.bodyCache = body;
     return body;
   }
 
   private partLines(part: Exclude<ResultPart, { kind: "source" }>, result: SuppliedToolResult, width: number, settings: Settings,
-    facts: Facts, preview?: PreviewEdges): string[] {
+    facts: Facts, preview?: PreviewEdges, above = 0): string[] {
     switch (part.kind) {
       case "diff": {
         const plan = this.inlinePlan(part, facts);
@@ -881,39 +854,49 @@ export class ToolViewRow {
       case "original-content": return (part.indexes ?? result.content.map((_, index) => index)).flatMap(index => {
         const content = result.content[index];
         if (content?.kind === "unavailable") return wrap("[Content block unavailable to the renderer]", width).map(line => this.theme.fg("muted", line));
-        return !content || content.kind === "image" ? [] : content.kind === "text" ? wrap(content.text, width, preview)
-          : sourceLines({ text: JSON.stringify(content.value, null, 2), language: "json" }, undefined, width, false, this.theme);
+        return content?.kind === "text" ? wrap(content.text, width, preview) : [];
       });
       case "edit-receipt": return wrap(part.prefix + part.separator + this.theme.fg("muted", safeText(part.summary)) + part.suffix, width);
       case "text": return wrap(part.text, width).map(text => part.role ? this.theme.fg("muted", text) : text);
       case "coverage": return wrap(coverageLabels[part.reason], width).map(text => this.theme.fg("muted", text));
       case "markup": return markupLines(part, width, this.theme);
       case "notice": return wrap(part.text, width).map(text => this.theme.fg(part.severity === "error" ? "error" : part.severity === "warning" ? "warning" : "muted", text));
-      case "changes": return [...part.changes.flatMap(change => wrap(`${change.activity}: ${change.path}${change.moveTo ? ` → ${change.moveTo}` : ""}`, width)),
-        ...(part.application ? wrap(applicationText(part.application), width) : [])];
+      case "changes": return [...part.changes.flatMap(change => {
+        const label = part.origin === "preview" ? "Preview: " + { added: "add", updated: "update", moved: "move", deleted: "delete", changed: "change" }[change.activity]
+          : change.activity + ":";
+        return wrap(label + " " + change.path + (change.moveTo ? " → " + change.moveTo : ""), width);
+      }), ...(part.application ? wrap(applicationText(part.application), width) : [])];
       case "locations": return locationLines(part.items, width, this.theme, this.home);
       case "ranked-files": return rankedSearchLines(part, width, this.theme, this.home);
       case "code-outline": return outlineLines(part, width, this.theme, this.home);
-      case "structured-data": return structuredLines(part.value, width);
       case "file-list": return part.entries.flatMap(entry => wrap(entry.path + (entry.directory ? "/" : "")
         + (entry.annotation ? `  ${entry.annotation}` : ""), width));
-      case "file-matches": return part.groups.flatMap(group => {
-        const labelWidth = group.rows.reduce((max, entry) => entry.kind === "line" && entry.line1 !== undefined
-          ? Math.max(max, visibleWidth(locationLabel(entry.line1, entry.identifier))) : max, 0);
-        return [...wrap(this.theme.bold(group.path) + (group.annotation ? `  ${group.annotation}` : ""), width),
-          ...group.rows.flatMap(row => {
-            if (row.kind === "gap") return wrap(row.text, width).map(text => this.theme.fg("muted", text));
-            const gutter = width > 2 ? 2 : 0;
+      case "file-matches": {
+        const lines: string[] = [];
+        const gutter = width > 2 ? 2 : 0;
+        for (const group of part.groups) {
+          if (preview?.stop(above + lines.length)) break;
+          const labelWidth = group.rows.reduce((max, entry) => entry.kind === "line" && entry.line1 !== undefined
+            ? Math.max(max, visibleWidth(locationLabel(entry.line1, entry.identifier))) : max, 0);
+          for (const line of wrap(this.theme.bold(group.path) + (group.annotation ? `  ${group.annotation}` : ""), width)) lines.push(line);
+          for (const row of group.rows) {
+            if (preview?.stop(above + lines.length)) return lines;
+            if (row.kind === "gap") {
+              for (const line of wrap(row.text, width)) lines.push(this.theme.fg("muted", line));
+              continue;
+            }
             const marker = row.role === "match" ? this.theme.bold("›") : " ";
-            return sourceLines({ text: row.text,
+            const drawn = sourceLines({ text: row.text,
               ...(row.line1 !== undefined ? { firstLine1: row.line1 } : {}),
               ...(row.identifier !== undefined ? { lineIdentifiers: [row.identifier] } : {}) },
-              group.path, Math.max(1, width - gutter), settings.lineNumbers, this.theme, labelWidth)
-              .map((text, index) => gutter ? `${index === 0 ? marker : " "} ${text}` : text);
-          })];
-      });
+              group.path, Math.max(1, width - gutter), settings.lineNumbers, this.theme, labelWidth);
+            for (const [index, text] of drawn.entries()) lines.push(gutter ? `${index === 0 ? marker : " "} ${text}` : text);
+          }
+        }
+        return lines;
+      }
       case "query-results": return [...part.items.flatMap(item => [
-        ...wrap(`Search ${item.query}`, width), ...queryObservationLines(item, width, this.theme),
+        ...(item.query ? wrap(`Search ${item.query}`, width) : []), ...queryObservationLines(item, width, this.theme),
       ]), ...(part.responseId ? wrap(`Stored search: ${part.responseId}`, width) : []),
       ...(part.fetchId ? wrap(`Stored content: ${part.fetchId}`, width) : [])];
     }

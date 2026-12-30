@@ -72,7 +72,7 @@ test("replace-match retains its anchored range and fragment semantics", () => {
   assert.equal(projection.request({ replace_from: "abcde", replace_to: "fghij", match: "bad\nline", replacement: "x" }).kind, "uninterpreted");
 });
 
-test("edit variants preserve unknown values and do not partially interpret mixed requests", () => {
+test("mixed edits keep interpretable requests without treating unrelated keys as actions", () => {
   const copy = { copy_lines: { start_anchor: "1:abc", end_anchor: "2:def", after_anchor: "7:ghi" } };
   const request = readmap.request({ path: "same.ts", edits: [copy] });
   assert.deepEqual(request, { kind: "change.replacements", requestedEdits: [{ kind: "transfer", path: "same.ts", operation: "copy",
@@ -84,8 +84,14 @@ test("edit variants preserve unknown values and do not partially interpret mixed
     [copy, { replace: { old_text: "", new_text: "y" } }],
     [copy, { replace: { old_text: "x", new_text: "y", all: "true" } }],
     [copy, { move_lines: { start_anchor: "0:bad", end_anchor: "2:def", after_anchor: "7:ghi" } }],
-    [copy, { move_lines: { start_anchor: "1:abc", end_anchor: "2:def", after_anchor: "7:ghi", extra: true } }],
-  ]) assert.equal(readmap.request({ path: "a", edits }).kind, "uninterpreted");
+    [{ ...copy, set_line: { anchor: "2:def", new_text: "x" } }, copy],
+  ]) {
+    const partial = readmap.request({ path: "same.ts", edits });
+    assert.deepEqual(partial, { ...request, incomplete: true });
+    const rendered = renderDiffPresentation(buildDiffPresentation(partial, undefined), 120, { layout: "unified" }).join("\n");
+    assert.match(rendered, /Copy same.ts 1:abc–2:def/);
+  }
+  assert.deepEqual(readmap.request({ path: "same.ts", edits: [{ extra: true, copy_lines: { ...copy.copy_lines, tag: 0 } }] }), request);
 });
 
 test("transfer previews contain the supplied targets but do not invent copied source text", () => {

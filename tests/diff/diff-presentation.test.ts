@@ -408,6 +408,15 @@ test("conflicting target evidence remains call-scoped raw instead of assigning a
   assert.equal(onlySection(conflictingResultPath).kind, "hunks");
 });
 
+test("a complete patch accepts stacked context anchors and trailing blank lines", () => {
+  const text = "*** Begin Patch\n*** Update File: view.ts\n@@ class Parent\n@@ method()\n-a\n+b\n*** End Patch\n\n";
+  const section = onlySection(onlyUnit(buildDiffPresentation({ kind: "change.patch", text, format: "codex" }, undefined).units));
+  assert.equal(section.kind, "hunks");
+  assert.equal(section.target?.path, "view.ts");
+  assert.match(section.hunks[0]?.anchor ?? "", /class Parent.*method/);
+  assert.deepEqual(cellLines(section, "after").map(cell => cell.text), ["b"]);
+});
+
 test("same-path operations stay separate ordered sections", () => {
   const request: RequestView = {
     kind: "change.patch",

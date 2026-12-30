@@ -144,9 +144,9 @@ click the bracketed controls to open the parts you want to see:
 
 - **Show command** or **Show source** opens a shell command or
   JavaScript/TypeScript source. Both start collapsed by default.
-- **Show full result** and **Collapse result** switch between a preview and all
-  content returned by the tool. Multi-operation cards use **Show full results**
-  and **Collapse results**.
+- **Show full result** and **Collapse result** switch between a preview and the
+  full formatted result. Multi-operation cards use **Show full results** and
+  **Collapse results**.
 - **Show full arguments** opens the complete arguments on cards with a general
   argument preview; **Collapse arguments** returns to the preview.
 - **Show reported changes**, when present, opens a matching change report that was
@@ -169,13 +169,18 @@ You may see repeated entries when Tool Views can’t confirm that two cards
 represent the same call.
 
 Select a call with ↑/↓ and press Enter. Use ←/→ to switch between arguments,
-source/diff and result. Scroll with ↑/↓. Press Esc to return to the list and
-again to close it. Inspection is read-only. Native images stay in the transcript.
+source/diff and result. In the list or an open view, use ↑/↓ for one line,
+Space or Page Down for the next page, and `b` or Page Up for the previous page.
+Home and End jump to the top and bottom. Press Esc to return to the list and
+again to close it.
 
-Expanding a result shows everything the tool returned, but cannot recover content
-the tool itself truncated. Requests and previews are labeled separately from
-reported changes; they do not establish which edits were applied. Warnings, errors
-and partial-application information remain visible.
+For the original text, details and structured content supplied to a card, open
+its result in the inspector. Inspection is read-only. Native images stay in the
+transcript. Neither inspection nor expansion can recover text the tool cut off.
+
+**Patch request** shows what the caller asked to change. **Applied patch**
+means the tool confirmed the change. A preview can show the same diff without
+changing a file. Check individual file reports for partial failures.
 
 ## Customize
 
@@ -187,9 +192,12 @@ See [settings](docs/settings.md) for defaults, configuration files and save beha
 
 Tool Views runs on its own. You don’t need a separate transcript extension.
 
-- If a host passes a copy of a call and Tool Views can’t link it to a saved
-  request, you can still inspect the supplied arguments and result in a general
-  view when they belong together.
+- When Pi reopens a session without a tool declaration, Tool Views can still
+  format a recognizable request or result. A copy of a call can use its own
+  arguments and output without borrowing a stored result.
+- A script can show a child command’s exit code even if Pi omitted the command
+  text. If another extension displays its own saved preview instead of mounting
+  a tool card, that extension controls what appears there.
 - When calls share an ID, the host can send output to the wrong card. Tool
   Views omits disputed output and timing. If Pi saves a unique result for a
   confirmed direct call, the card picks it up even if the host missed the

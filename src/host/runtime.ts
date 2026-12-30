@@ -285,9 +285,9 @@ export class ToolViewsRuntime {
       this.timer.unref();
     }));
     this.stops.push(this.pi.on("session_compact", (_event, ctx) => this.reconcile(this.affected(this.refresh(ctx)))));
-    this.stops.push(this.pi.on("session_tree", (_event, ctx) => {
+    this.stops.push(this.pi.on("session_tree", (event, ctx) => {
       this.source.clearDirectReports();
-      this.refresh(ctx);
+      this.refresh(ctx, event.oldLeafId !== event.newLeafId ? "navigate" : undefined);
       this.reconcile(this.activeRows);
     }));
     this.stops.push(this.pi.on("session_shutdown", event => {
@@ -462,11 +462,11 @@ export class ToolViewsRuntime {
     let frame = state.frame;
     const { binding } = state;
     if (frame.kind === "attributed" && !frame.result && !frame.isPartial && binding?.kind === "child"
-        && binding.source.arguments !== undefined && binding.parent.resultEntryId !== undefined) {
+        && binding.parent.resultEntryId !== undefined) {
       const parent = this.preparations.capture(binding.parent, this.source.branch.readResult);
       const child = binding.source;
       // Capture now, but do not project the parent and all its children at mount.
-      frame = { ...frame, get recordedOutcome() { return parent.cell()?.activity.get(child)?.outcome; } };
+      frame = { ...frame, get recordedView() { return parent.cell()?.activity.get(child); } };
     }
 
     const changed = row.publish(frame, state.edition, frame.kind === "attributed" ? prepared : undefined,
@@ -532,12 +532,12 @@ export class ToolViewsRuntime {
     this.reconcile(this.affected(before ?? this.refresh(ctx)));
   }
 
-  private refresh(ctx: ExtensionContext, turn?: TurnEndEvent): BranchUpdate {
+  private refresh(ctx: ExtensionContext, cause?: TurnEndEvent | "navigate"): BranchUpdate {
     this.ensure(ctx);
     const { branch } = this.source;
     let update: BranchUpdate;
     try {
-      update = branch.refresh(ctx.sessionManager, this.source.rechecks());
+      update = branch.refresh(ctx.sessionManager, this.source.rechecks(), cause === "navigate");
       this.lastDiagnostic = undefined;
     } catch (error) {
       this.lastDiagnostic = error instanceof Error ? error.message : "Session source lookup is unavailable.";
@@ -549,7 +549,7 @@ export class ToolViewsRuntime {
       this.resetObservations();
       this.preparations.reset();
     }
-    const invalidated = this.source.reconcile(turn?.messageEntryId);
+    const invalidated = this.source.reconcile(cause === "navigate" ? undefined : cause?.messageEntryId);
     if (invalidated.size) for (const [key, entry] of this.retainedObservations) {
       const source = entry.source.deref();
       if (!source || invalidated.has("parentKey" in source ? source.parentKey : key)) this.forgetObservations(key);

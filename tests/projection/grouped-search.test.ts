@@ -35,16 +35,16 @@ test("grouped structural search locations are corroborated while pagination and 
 	assert.equal(result.content[0]?.kind === "text" && result.content[0].text, text);
 });
 
-test("only uniquely corroborated groups normalize; conflicting, missing and ungrouped results stay original", () => {
-	const details = { groupByFile: true, matchCount: 2, matchLocations: [{ file: "a.ts", line: 4 }, { file: "b.ts", line: 5 }] };
-	for (const text of ["a.ts (1): L4:1\nb.ts (1): L6:3", "a.ts (1): L4:1\na.ts (1): L4:1\nb.ts (1): L5:3",
-		"a.ts (1): L4:1", "a.ts:4:1: source text\nb.ts:5:3: other source"]) {
-		assert.deepEqual(projection.result(supplied(text, details), request).parts, [{ kind: "original-content" }]);
+test("a missing or disputed group cannot disqualify another file", () => {
+	const text = "a.ts (1): L4:1\nb.ts (1): L5:3";
+	for (const b of [{ file: "b.ts", line: 6 }, { file: "b.ts" }, {}]) {
+		const details = { groupByFile: true, matchLocations: [{ file: "a.ts", line: 4 }, b] };
+		const parts = projection.result(supplied(text, details), request).parts;
+		assert.ok(parts.some(p => p.kind === "locations" && p.items[0]?.line === 4));
+		assert.ok(parts.some(p => p.kind === "text" && p.text.includes("b.ts (1): L5:3") || p.kind === "locations" && p.items[0]?.line === 5));
 	}
-	const ungrouped = { ...details, groupByFile: false };
-	assert.deepEqual(projection.result(supplied("a.ts:4:1: source text", ungrouped), request).parts, [{ kind: "original-content" }]);
-	assert.deepEqual(projection.result(supplied("a.ts (1): L4:1\nb.ts (1): L5:3", { ...details, matchCount: 3 }), request).parts,
-		[{ kind: "original-content" }]);
+	const ungrouped = supplied("a.ts:4:1: source text", { groupByFile: false });
+	assert.deepEqual(projection.result(ungrouped, request).parts, [{ kind: "original-content" }]);
 });
 
 test("grouped results preserve other content blocks and expose pagination even without a text footer", () => {

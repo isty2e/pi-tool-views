@@ -30,7 +30,7 @@ function sample() {
 	return { payload, result, footer };
 }
 
-test("ranked identifier search retains reported facts, order, extra fields and trailing output", () => {
+test("ranked search shows matches, order, coverage and trailing output without machine annotations", () => {
 	const { payload, result, footer } = sample();
 	const view = projection.result(result, request);
 	const part = view.parts[0];
@@ -38,9 +38,6 @@ test("ranked identifier search retains reported facts, order, extra fields and t
 	if (part?.kind !== "ranked-files") return;
 	assert.deepEqual(part.items.map(item => [item.path, item.score, item.hits, item.firstLine1, item.lastLine1]),
 		payload.results.map(item => [item.file, item.score, item.hits, item.startLine, item.endLine]));
-	assert.deepEqual(part.items[0]?.extra, { annotations: { fanIn: 0 }, suggestedNext: { tool: "module_report", path: "src/app.ts" } });
-	assert.deepEqual(part.items[1]?.extra, { future: { kind: "extra" } });
-	assert.deepEqual(part.extra, { futureCoverage: "retained" });
 	assert.deepEqual(part.coverage, { files: 4, truncated: true });
 	assert.deepEqual(view.parts[1], { kind: "text", text: footer });
 	assert.equal(result.content[0]?.kind === "text" && result.content[0].text.includes(JSON.stringify(payload)), true);
@@ -49,27 +46,92 @@ test("ranked identifier search retains reported facts, order, extra fields and t
 	assert.match(lines, /src\/app\.ts.*L1–3.*score 1\.09/);
 	assert.match(lines, /src\/app\.ts.*L6/);
 	assert.match(lines, /results may be incomplete/);
-	assert.match(lines, /suggestedNext/);
+	assert.doesNotMatch(lines, /suggestedNext|annotations|future/);
+	const details = { ...(result.details as Record<string, Json>), warning: "incidental" };
+	assert.deepEqual(projection.result({ ...result, details, structuredContent: { debug: true } }, request), view);
 	assert.ok(rankedSearchLines(part, 24, { bold: (value: string) => value } as Theme, "/home/user")
 		.every(line => visibleWidth(line) <= 24));
 });
 
-test("unavailable, empty, partial, conflicting and unrecognized results stay original", () => {
+test("each reported file keeps its own facts when another field or channel is absent", () => {
+	const { result, payload, footer } = sample();
+	const original = result.content[0];
+	assert.ok(original?.kind === "text");
+	const hits = payload.results.map(hit => Object.entries(hit));
+	for (const field of ["file", "hits", "score", "startLine", "endLine"]) {
+		const partial = { results: [Object.fromEntries(hits[0]!.filter(([key]) => key !== field)), payload.results[1]] };
+		const text = original.text.replace(JSON.stringify(payload), JSON.stringify(partial));
+		const view = projection.result({ content: [{ kind: "text", text }, { kind: "text", text: "independent" }], isError: false }, request);
+		const part = view.parts[0];
+		assert.ok(part?.kind === "ranked-files", field);
+		assert.equal(part.items[0]?.path, "src/app.ts");
+		assert.equal(part.items[0]?.firstLine1, 1);
+		if (field === "endLine") assert.equal(part.items[0]?.lastLine1, undefined);
+		assert.equal(part.items[1]?.firstLine1, 6);
+		assert.deepEqual(view.parts.slice(1), [{ kind: "text", text: footer }, { kind: "original-content", indexes: [1] }]);
+	}
+	const uneven = original.text.replace("2 hit(s), line 1", "line 1");
+	const kept = projection.result({ content: [{ kind: "text", text: uneven }], isError: false }, request).parts;
+	assert.ok(kept.some(p => p.kind === "ranked-files" && p.items.some(hit => hit.firstLine1 === 6)));
+	assert.ok(kept.some(p => p.kind === "text" && p.text.includes("line 1") && !p.text.includes("annotations")));
+	const text = JSON.stringify({ results: [{ file: "a.ts", hits: 0, debug: true }, {}, { file: "b.ts", startLine: 5 }] });
+	const part = projection.result({ content: [{ kind: "text", text }], isError: false }, request).parts[0];
+	assert.ok(part?.kind === "ranked-files");
+	const shown = rankedSearchLines(part, 120, { bold: (s: string) => s } as Theme, "").join("\n");
+	assert.match(shown, /1\. a\.ts \(0 hit\(s\)\)[\s\S]*3\. b\.ts \(L5\)/);
+	assert.doesNotMatch(shown, /undefined|NaN|score|debug|Index covers|Top 2/);
+});
+
+test("ranked results without a text copy still show files and real zero values", () => {
+	const report = { results: [{ file: "src/a.ts", score: 0, debug: true }] };
+	const view = projection.result({ content: [], isError: false, structuredContent: report }, request);
+	const part = view.parts.find(p => p.kind === "ranked-files");
+	assert.ok(part);
+	assert.deepEqual(part.items, [{ rank: 1, path: "src/a.ts", score: 0 }]);
+});
+
+test("search phrasing does not hide a usable payload or reveal annotations", () => {
+	const { result, payload } = sample();
+	const report = { ...payload, query: "ADD" };
+	const text = "Best files for ADD:\nOnly local files included\n\n" + JSON.stringify(report, null, 2) + "\nfooter";
+	const view = projection.result({ ...result, content: [{ kind: "text", text }] }, request);
+	const part = view.parts.find(p => p.kind === "ranked-files");
+	assert.equal(part?.query, "ADD");
+	assert.equal(part?.items.length, 2);
+	assert.ok(view.parts.some(p => p.kind === "text" && p.text.includes("Only local files included")));
+	assert.ok(view.parts.some(p => p.kind === "text" && p.text.includes("footer")));
+	assert.ok(!view.parts.some(p => p.kind === "original-content"));
+	const empty = projection.result({ content: [], details: { results: [] }, isError: false }, request);
+	assert.ok(empty.parts.some(p => p.kind === "text" && p.text.includes("No matches")));
+});
+
+test("a ranked search failure is not a successful lookup with zero matches", () => {
+	for (const report of [{ results: [], available: false, reason: "index offline" },
+		{ results: [], error: { message: "index offline" } }]) {
+		const parts = projection.result({ content: [{ kind: "text", text: JSON.stringify(report) }], isError: false }, request).parts;
+		assert.ok(parts.some(p => p.kind === "notice" && p.text.includes("index offline")));
+		assert.ok(!parts.some(p => p.kind === "text" && p.text === "No matches"));
+	}
+	const failed = projection.result({ content: [], isError: true, details: { results: [] } }, request);
+	assert.ok(!failed.parts.some(p => p.kind === "text" && p.text === "No matches"));
+});
+
+test("a shorter ranked payload does not consume a file found only in the text summary", () => {
+	const { result, payload } = sample();
+	const original = result.content[0];
+	assert.ok(original?.kind === "text");
+	const text = original.text.replace(JSON.stringify(payload), JSON.stringify({ results: [payload.results[0]] }));
+	const parts = projection.result({ content: [{ kind: "text", text }], isError: false }, request).parts;
+	assert.ok(parts.some(p => p.kind === "ranked-files" && p.items[0]?.firstLine1 === 1));
+	assert.ok(parts.some(p => p.kind === "text" && p.text.includes("line 6") || p.kind === "ranked-files" && p.items.some(hit => hit.firstLine1 === 6)));
+});
+
+test("cut-off data stays readable, and reported hits keep the producer query", () => {
 	const { result } = sample();
 	const original = result.content[0];
-	assert.equal(original?.kind, "text");
-	if (original?.kind !== "text") return;
-	const cases: SuppliedToolResult[] = [
-		{ ...result, isError: true },
-		{ ...result, structuredContent: { warning: "additional information" } },
-		{ ...result, details: { available: false, query: "add", hint: "still building" } },
-		{ ...result, details: { available: true, query: "add", count: 0 } },
-		{ ...result, details: { ...(result.details as Record<string, Json>), warning: "partial" } },
-		{ ...result, details: { ...(result.details as Record<string, Json>), coverage: { files: 5, truncated: true } } },
-		{ ...result, content: [{ kind: "text", text: original.text.replace("score 1.09", "score 1.10") }] },
-		{ ...result, content: [{ kind: "text", text: original.text.slice(0, original.text.indexOf("\n\n{" ) + 5) }] },
-		{ ...result, content: [...result.content, { kind: "text", text: "warning" }] },
-	];
-	for (const candidate of cases) assert.deepEqual(projection.result(candidate, request).parts, [{ kind: "original-content" }]);
-	assert.deepEqual(projection.result(result, projection.request({ query: "other" })).parts, [{ kind: "original-content" }]);
+	assert.ok(original?.kind === "text");
+	const text = original.text.slice(0, original.text.indexOf("\n\n{") + 5);
+	assert.deepEqual(projection.result({ ...result, content: [{ kind: "text", text }] }, request).parts, [{ kind: "original-content" }]);
+	const other = projection.result(result, projection.request({ query: "other" }));
+	assert.equal(other.parts.find(p => p.kind === "ranked-files")?.query, "add");
 });

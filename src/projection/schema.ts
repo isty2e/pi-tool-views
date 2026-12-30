@@ -11,6 +11,35 @@ export function parseJson(raw: string): Json | undefined {
 	}
 }
 
+export function leadingObject(text: string): { readonly value: JsonObject; readonly start: number; readonly end: number } | undefined {
+	const start = text.search(/\S/);
+	if (start < 0 || text[start] !== "{") return undefined;
+	const stack: string[] = [];
+	let quoted = false;
+	let escaped = false;
+	for (let index = start; index < text.length; index++) {
+		const char = text[index]!;
+		if (quoted) {
+			if (escaped) escaped = false;
+			else if (char === "\\") escaped = true;
+			else if (char === '"') quoted = false;
+			continue;
+		}
+		if (char === '"') quoted = true;
+		else if (char === "{" || char === "[") stack.push(char);
+		else if (char === "}" || char === "]") {
+			if (stack.pop() !== (char === "}" ? "{" : "[")) return undefined;
+			if (!stack.length) {
+				try {
+					const value = object(JSON.parse(text.slice(start, index + 1)));
+					return value ? { value, start, end: index + 1 } : undefined;
+				} catch { return undefined; }
+			}
+		}
+	}
+	return undefined;
+}
+
 export function reconstructArray<T extends Json>(
 	raw: Json | undefined,
 	itemSchema: Schema,
@@ -60,6 +89,10 @@ export function object(value: unknown): JsonObject | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
 		? value as JsonObject
 		: undefined;
+}
+
+export function nonblank(...values: (Json | undefined)[]): string | undefined {
+	return values.find((value): value is string => typeof value === "string" && value.trim().length > 0);
 }
 
 export function string(value: Json | undefined): string | undefined {

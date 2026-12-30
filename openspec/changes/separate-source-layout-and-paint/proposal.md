@@ -1,5 +1,7 @@
 # Proposal
 
+> This proposal describes the earlier source cache. See the [current preview contract](../../specs/tool-cards/spec.md#requirement-result-preview-and-expansion).
+
 ## Why
 
 Searching a long session can render thousands of tool cards, including reads

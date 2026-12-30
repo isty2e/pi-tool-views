@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { keybindings } from "../host/render-context.ts";
+import { clickControl } from "./controls.ts";
 import type { Theme, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { buildDiffPresentation } from "../../src/diff/index.ts";
@@ -42,6 +43,19 @@ const replacements: RequestView = { kind: "change.replacements", requestedEdits:
   { path: "b.ts", oldText: "secondBefore", newText: "secondAfter" },
   { path: "a.ts", oldText: "thirdBefore", newText: "thirdAfter" },
 ] };
+
+test("a partial edit preview never claims an exact count or expands the entire input", () => {
+  const f = fixture({ ...replacements, incomplete: true });
+  const text = plain(f.row.callComponent.render(120)).join("\n");
+  assert.match(text, /partial preview/);
+  assert.match(text, /firstAfter/);
+  assert.match(text, /secondAfter/);
+  assert.doesNotMatch(text, /3 operations|2 files|opaque original input/);
+  f.replaceResult({ parts: [{ kind: "diff", origin: "reported", representations: { numbered: "+1 changed" } }] });
+  const updated = plain(f.row.callComponent.render(120)).join("\n");
+  assert.doesNotMatch(updated, /partial preview|3 operations|2 files/);
+  f.row.retire();
+});
 
 test("same-file compound titles retain their target and secondary count in both title modes and result phases", () => {
   const request: RequestView = { kind: "change.replacements", requestedEdits: [
@@ -151,15 +165,11 @@ test("confirmed aggregate keeps each requested diff beside its file", (context) 
     setSettings({ diffMode });
     const call = plain(row.callComponent.render(100)).join("\n");
     const result = plain(row.resultComponent.render(100)).join("\n");
-    assert.ok(call.indexOf("Edit a.ts") < call.indexOf("firstAfter"));
-    assert.ok(call.indexOf("firstAfter") < call.indexOf("Edit b.ts"));
-    assert.ok(call.indexOf("Edit b.ts") < call.indexOf("secondAfter"));
-    assert.ok(call.indexOf("secondAfter") < call.lastIndexOf("Edit a.ts"));
-    assert.ok(call.lastIndexOf("Edit a.ts") < call.indexOf("thirdAfter"));
-    assert.ok(!call.includes("Reported changes"));
+    assert.deepEqual(call.match(/[ab]\.ts|(?:first|second|third)(?:Before|After)/g), [
+      "a.ts", "firstBefore", "firstAfter", "b.ts", "secondBefore", "secondAfter", "a.ts", "thirdBefore", "thirdAfter",
+    ]);
     assert.ok(result.includes("Applied 3 edit(s) successfully."));
-    assert.ok(result.includes("[Show reported changes]"));
-    assert.ok(!result.includes("firstAfter"));
+    assert.doesNotMatch(result, /(?:first|second|third)(?:Before|After)/);
     assert.ok(row.inspectionLines("source", 100).join("\n").includes("firstAfter"));
   }
 });
@@ -172,18 +182,19 @@ test("reported changes can be revealed and are cleared on result replacement", (
     { kind: "text", text: "Applied 3 edit(s) successfully." },
   ] };
   const f = fixture(replacements, view);
-  let lines = plain(f.row.resultComponent.render(100));
-  const y = lines.findIndex(line => line === "[Show reported changes]");
-  assert.ok(y >= 0);
-  f.row.resultComponent.handleMouse({ type: "click", button: "left", x: 0, y, screenX: 0, screenY: y,
-    width: 100, height: lines.length, shift: false, ctrl: false, alt: false });
-  lines = plain(f.row.resultComponent.render(100));
-  assert.ok(lines.some(line => line.includes("secondAfter")));
-  assert.ok(lines.includes("[Hide reported changes]"));
+  const output = () => plain(f.row.resultComponent.render(100)).join("\n");
+  const preview = output();
+  assert.doesNotMatch(preview, /secondAfter/);
+  clickControl(f.row, "result", "resultFull", 100);
+  assert.match(output(), /secondAfter/);
   assert.ok(plain(f.row.callComponent.render(100)).join("\n").includes("firstAfter"));
+  clickControl(f.row, "result", "resultFull", 100);
+  assert.equal(output(), preview);
+  clickControl(f.row, "result", "resultFull", 100);
   f.replaceResult({ parts: [{ kind: "text", text: "Replacement result" }] });
-  assert.ok(!plain(f.row.resultComponent.render(100)).includes("Reported changes"));
-  assert.ok(plain(f.row.resultComponent.render(100)).includes("Replacement result"));
+  assert.match(output(), /Replacement result/);
+  assert.doesNotMatch(output(), /(?:first|second|third)(?:Before|After)/);
+  assert.ok(!f.row.render("result", 100).buttons.some(button => button.choice === "resultFull"));
 });
 
 test("unconfirmed or additional changes remain visible beside the requested previews", () => {
@@ -368,13 +379,9 @@ test("a complete same-file inline diff stays available without duplicating edit 
   let lines = plain(f.row.resultComponent.render(100));
   assert.ok(lines.includes("Replaced 2 occurrences in alpha.txt"));
   assert.ok(!lines.some(line => line.includes("beta two")));
-  const y = lines.findIndex(line => line === "[Show reported changes]");
-  assert.ok(y >= 0);
-  f.row.resultComponent.handleMouse({ type: "click", button: "left", x: 0, y, screenX: 0, screenY: y,
-    width: 100, height: lines.length, shift: false, ctrl: false, alt: false });
+  clickControl(f.row, "result", "resultFull", 100);
   lines = plain(f.row.resultComponent.render(100));
-  assert.ok(lines.some(line => line.includes("beta two")));
-  assert.ok(lines.findIndex(line => line.includes("Replaced 2")) < lines.findIndex(line => line.includes("beta two")));
+  assert.match(lines.join("\n"), /Replaced 2 occurrences in alpha\.txt[\s\S]*beta two/);
   assert.ok(f.row.inspectionLines("source", 100).some(line => line.includes("beta two")));
 });
 
@@ -401,20 +408,23 @@ test("compound edits use compact preview labels and separate the shared result w
   const f = fixture(replacements, resultView);
   const call = plain(f.row.callComponent.render(100));
   const result = plain(f.row.resultComponent.render(100));
-  assert.deepEqual(call.filter(line => line.startsWith("Edit ")), ["Edit a.ts · preview", "Edit b.ts · preview", "Edit a.ts · preview"]);
-  assert.ok(!call.includes("Requested changes"));
-  assert.ok(!call.includes("a.ts") && !call.includes("b.ts"));
-  assert.deepEqual(result.slice(0, 2), ["", "Result"]);
-  assert.ok(!result.includes("Reported changes"));
-  assert.equal(result.filter(line => line === "aggregate receipt").length, 1);
-  const source = plain(f.row.inspectionLines("source", 100));
-  const marker = source.indexOf("Result");
-  assert.ok(marker > 0 && source[marker - 1] === "" && !source.includes("Reported changes"));
+  const requested = call.slice(2).filter(Boolean);
+  assert.deepEqual(requested.map(line => line.match(/[ab]\.ts|(?:first|second|third)(?:Before|After)/)?.[0]), [
+    "a.ts", "firstBefore", "firstAfter", "b.ts", "secondBefore", "secondAfter", "a.ts", "thirdBefore", "thirdAfter",
+  ]);
   const parts = plain(f.row.parts.result.render(100));
-  assert.equal(parts[0], "Result");
+  const [heading, file, removed, added] = parts;
+  assert.ok(heading?.trim());
+  assert.match(file!, /a\.ts/);
+  assert.match(removed!, /- beforeReported/);
+  assert.match(added!, /\+ afterReported/);
+  assert.deepEqual(result.slice(0, -1), ["", ...parts]);
+  assert.equal(parts.filter(line => line === "aggregate receipt").length, 1);
+  const source = plain(f.row.inspectionLines("source", 100));
+  assert.deepEqual(source, [...call.slice(2), "", ...parts.slice(0, 4)]);
   assert.deepEqual(plain(f.row.inspectionLines("result", 100)), ["aggregate receipt"]);
   f.replaceResult({ parts: [{ kind: "query-results", items: [] }] });
-  assert.ok(!plain(f.row.resultComponent.render(100)).includes("Result"));
+  assert.deepEqual(plain(f.row.parts.result.render(100)), []);
 });
 
 test("pending edits have no preview suffix and uniquely reported diffs are not labelled preview", () => {
@@ -427,7 +437,7 @@ test("pending edits have no preview suffix and uniquely reported diffs are not l
     unified: "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+reported\n",
   } }] });
   const lines = plain(f.row.callComponent.render(100));
-  assert.deepEqual(lines.filter(line => line.startsWith("Edit ")), ["Edit a.ts", "Edit b.ts · preview"]);
+  assert.deepEqual(lines.filter(line => line.startsWith("Edit ")), ["Edit a.ts · applied", "Edit b.ts"]);
   assert.ok(lines.includes("+  reported") || lines.some(line => line.includes("reported")));
 });
 
@@ -488,6 +498,30 @@ test("competing single and multiple inputs cannot pick an unsupported web target
   }
 });
 
+test("sources without links and answers without a query stay visible without invented headings", () => {
+  const f = fixture({ kind: "web.search", input: { kind: "multiple", queries: ["A", "B"] } },
+    { parts: [{ kind: "query-results", items: [{ query: "B", sources: [{ title: "title only" }, { snippet: "snippet only" }] },
+      { answer: "unassigned answer" }] }] });
+  const calls = plain(f.row.callComponent.render(100)).join(" ");
+  assert.match(calls, /Search B\s+title only\s+snippet only/);
+  assert.doesNotMatch(calls, /undefined|unassigned answer/);
+  const body = plain(f.row.resultComponent.render(100)).join(" ");
+  assert.match(body, /unassigned answer/);
+  assert.doesNotMatch(body, /undefined|Search [AB]/);
+  f.row.retire();
+});
+
+test("competing single and multiple inputs cannot pick an unsupported web target", () => {
+  for (const request of [
+    { kind: "web.search", input: { kind: "both", query: "unused", queries: ["alternative"] } },
+    { kind: "web.fetch", targets: { kind: "both", url: "https://unused.test", urls: ["https://alternative.test"] } },
+  ] as const) {
+    const f = fixture(request);
+    assert.doesNotMatch(plain(f.row.callComponent.render(100)).join(" "), /unused|alternative/);
+    f.row.retire();
+  }
+});
+
 test("associated query results share the existing preview control without hiding requested headings", () => {
   const f = fixture({ kind: "web.search", input: { kind: "multiple", queries: ["first", "second", "third"] } },
     { parts: [{ kind: "query-results", responseId: "stored-id", items: [
@@ -498,10 +532,7 @@ test("associated query results share the existing preview control without hiding
   let lines = plain(f.row.callComponent.render(100));
   assert.deepEqual(lines.filter(line => line.startsWith("Search ")), ["Search first", "Search second", "Search third"]);
   assert.ok(!lines.includes("first line 19"));
-  const y = lines.findIndex(line => line === "[Show full results]");
-  assert.ok(y >= 0);
-  f.row.callComponent.handleMouse({ type: "click", button: "left", x: 0, y, screenX: 0, screenY: y,
-    width: 100, height: lines.length, shift: false, ctrl: false, alt: false });
+  clickControl(f.row, "call", "resultFull", 100);
   lines = plain(f.row.callComponent.render(100));
   assert.ok(lines.includes("first line 19"));
   assert.ok(lines.includes("genuine query error"));

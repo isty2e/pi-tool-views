@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { compileProjection } from "../../src/projection/index.ts";
-import { titleFacts } from "../../src/display/title.ts";
+import { toolView } from "../../src/tool-view.ts";
+import { titleFacts } from "../title.ts";
 import { parseNumbered } from "../../src/diff/formats.ts";
 import type { EffectiveDeclaration, Json, RequestView, ResultView, SuppliedToolResult } from "../../src/presentation.ts";
 
@@ -124,6 +125,13 @@ test("only a known start or a corroborated range can number a native read", () =
   assert.ok(blank.parts.some(part => part.kind === "coverage" && part.reason === "truncated"));
 });
 
+test("a recognized name alone does not establish native numbering for a declared read", () => {
+  const read = compileProjection(declaration({ path: string }, [], "Custom read"), "read");
+  const request = read.request({ path: "a.ts" });
+  assert.equal(request.kind, "source.lines");
+  assert.deepEqual(read.result(supplied("1\tline"), request).parts, [{ kind: "original-content" }]);
+});
+
 test("a saved action can outlive its arguments without authorizing an effect or a target", () => {
   const patch = compileProjection(declaration({ patch: string }, ["patch"]), "apply_patch");
   const launch = compileProjection(declaration({ cmd: string }, ["cmd"]), "exec_command");
@@ -131,9 +139,9 @@ test("a saved action can outlive its arguments without authorizing an effect or 
 
   assert.equal(label(patch.request(undefined, "recorded")).label, "Patch request");
   assert.equal(label(replacement.request(undefined, "recorded")).label, "Edit request");
-  assert.deepEqual(label(launch.request(undefined, "recorded")), { state: "complete", label: "Ran" });
+  assert.deepEqual(label(launch.request(undefined, "recorded")), { state: "unconfirmed", label: "Ran" });
   assert.equal(launch.request(undefined).kind, "uninterpreted");
-  assert.equal(compileProjection(undefined, "exec_command").request(undefined, "recorded").kind, "uninterpreted");
+  assert.deepEqual(compileProjection(undefined, "exec_command").request(undefined, "recorded"), { kind: "shell.launch", command: null });
 });
 
 test("a program needs a fixed execution role to survive loss of its entire input", () => {
@@ -180,13 +188,102 @@ test("only a permitted, inactive inspection switch establishes a shell launch", 
   assert.equal(shell(flag).request({ ...args, inspect: null }).kind, "shell.launch");
 });
 
-test("a completed launch with unresolved controls is neutral unless the call failed", () => {
+test("normal tool payloads keep their action and target with absent or uninformative declarations", () => {
+  for (const schema of [undefined, declaration({}, [])]) {
+    for (const [name, args, target] of [
+      ["grep", { pattern: "needle", debug: true }, "needle"], ["find", { pattern: "*.ts" }, "*.ts"],
+      ["ls", { path: "src" }, "src"], ["web_search", { queries: ["node", "bun"] }, "2 operations"],
+      ["fetch_content", { url: "https://example.org" }, "https://example.org"], ["view_image", { path: "a.png" }, "a.png"],
+    ] as const) {
+      const request = compileProjection(schema, name).request(args);
+      assert.equal(titleFacts(name, request, undefined, true, true, false, false, true).target, target);
+    }
+    const read = compileProjection(schema, "read");
+    const request = read.request({ path: "a.ts", offset: 8, limit: 2 });
+    assert.deepEqual(request, { kind: "source.lines", path: "a.ts", firstLine1: 8, lineLimit: 2 });
+    const report = read.result(supplied("first\nsecond"), request);
+    assert.equal(report.parts[0].kind, schema ? "original-content" : "source");
+    const stop = compileProjection(schema, "write_stdin");
+    assert.equal(stop.request({ session_id: 4, terminate: true, reason: "user", yield_time_ms: 0 }).kind, "session.terminate");
+    assert.equal(stop.request({ session_id: 4, terminate: true, chars: "y" }).kind, "session.unknown");
+  }
+});
+
+test("an invocation can supply a display role without a declaration or permission to read files", () => {
+  const patch = "*** Begin Patch\n*** Delete File: notes.ts\n*** End Patch";
+  const saved = compileProjection(undefined, "apply_patch");
+  const weak = compileProjection(declaration({ input: string }, ["input"]), "apply_patch");
+  for (const request of [saved.request(patch), saved.request({ input: patch })]) {
+    assert.equal(request.kind, "change.patch");
+    assert.deepEqual(request.fileContext, { kind: "unresolved" });
+  }
+  assert.deepEqual(weak.request({ input: patch }), { kind: "change.patch", text: patch, format: "codex" });
+  assert.deepEqual(saved.request(undefined, "recorded"), { kind: "recorded", action: "patch" });
+  assert.equal(saved.request({}, "recorded").kind, "uninterpreted");
+  assert.equal(saved.request({ input: "hello" }).kind, "uninterpreted");
+  assert.equal(saved.request({ patch, input: patch + "other" }).kind, "uninterpreted");
+  const unknown = compileProjection(undefined, "git_status");
+  assert.equal(unknown.request({ input: patch }).kind, "uninterpreted");
+  const files = { status: "success", result: { createdFiles: ["new.ts"], changedFiles: ["new.ts", "edited.ts"] } };
+  const result = { content: [], isError: false, details: files };
+  assert.deepEqual(saved.result(result).parts.find(part => part.kind === "changes")?.changes, [
+    { activity: "added", path: "new.ts" }, { activity: "changed", path: "edited.ts" },
+  ]);
+  assert.deepEqual(unknown.result(result).parts, [{ kind: "original-content" }]);
+});
+
+test("saved file reports cannot certify an unknown patch scope or lend one activity to other files", () => {
+  const patch = compileProjection(undefined, "apply_patch");
+  for (const request of [patch.request(undefined, "recorded"), patch.request({})]) {
+    const view = (details: Json, structuredContent?: Json) => {
+      const report = patch.result({ content: [], isError: false, details, ...(structuredContent && { structuredContent }) }, request);
+      const card = toolView({ name: "apply_patch", request, report, phase: "returned" });
+      assert.ok(card.family === "edit");
+      return card;
+    };
+    const created = { createdFiles: ["new.ts"] };
+    const both = { changedFiles: ["new.ts", "edited.ts"] };
+    const done = { status: "success" };
+    const single = view(done, created);
+    assert.equal(single.header.target, "new.ts");
+    assert.deepEqual(view({ ...done, changedFiles: ["new.ts"] }, created).header, single.header);
+    const mixed = view(done, both);
+    assert.equal(mixed.effect, "applied");
+    assert.notEqual(mixed.header.label, single.header.label);
+    for (const more of [{ committedPaths: ["edited.ts"] }, { files: [{ path: "edited.ts", status: "applied" }] },
+      { changes: [{ path: "edited.ts", displayDiff: "-1 before\n+1 after" }] }]) {
+      const result = view({ ...created, applied: true }, more);
+      assert.deepEqual(result.header, mixed.header);
+      assert.equal(result.files?.size, 2);
+    }
+    assert.deepEqual(view({ ...created, ...done }, { committedPaths: ["edited.ts"] }).header, mixed.header);
+    const files = view(both);
+    assert.equal(files.effect, "unknown");
+    assert.equal(files.header.state, "unconfirmed");
+    assert.deepEqual(files.files, mixed.files);
+    assert.equal(files.header.target, mixed.header.target);
+    assert.notEqual(files.header.label, mixed.header.label);
+    assert.deepEqual(view(created, { committedPaths: ["edited.ts"] }).header, files.header);
+    assert.notEqual(files.header.label, view({ applied: null, ...both }).header.label);
+    const added = view(created);
+    assert.deepEqual(added.header, { ...single.header, state: "unconfirmed" });
+    assert.notEqual(view({ changedFiles: ["new.ts"] }).header.label, view({ updatedFiles: ["new.ts"] }).header.label);
+    assert.equal(view({ ...created, applied: null }).effect, "unknown");
+    assert.equal(view({ ...created, applied: false }).effect, "not-applied");
+    assert.equal(view({ ...created, preview: true }).effect, "preview");
+    assert.equal(view({ ...created, status: "failed" }).header.state, "error");
+    assert.equal(view(created, { files: [{ path: "edited.ts", status: "failed" }] }).header.state, "partial");
+  }
+});
+
+test("a missing command retains the call scope; an unusable wait alone cannot hide the command or exit", () => {
   const launch = compileProjection(declaration({ cmd: string, yield_time_ms: { type: "number", minimum: -1, default: -1 } }, ["cmd"]), "exec_command");
   for (const request of [launch.request(undefined, "recorded"), launch.request({ cmd: "build" })]) {
     const title = (details: Json) => titleFacts("exec_command", request,
       launch.result({ content: [], isError: false, details }, request), true, true, false, false, true);
     const report = { exit_code: 7, wall_time_seconds: 1, output: "" };
-    assert.equal(title(report).state, "unconfirmed");
+    assert.deepEqual(title(report), { state: "error", label: "Run failed", detail: "exit 7",
+      ...(request.kind === "shell.launch" && request.command && { target: request.command }) });
     assert.equal(title({ ...report, failure_message: "refused" }).state, "error");
   }
 });
@@ -196,6 +293,7 @@ test("an uninterpreted launch cannot promote rejected output to a running proces
   const delivery = { content: [], isError: false, details: { session_id: 17, output: "hello" } };
   const rejected = launch.request({ cmd: 123 });
   const view = launch.result(delivery, rejected);
+  assert.deepEqual(launch.result({ ...delivery, details: { exit_code: 2 } }, rejected).process, { state: "exited", exitCode: 2 });
   assert.equal(view.output, null);
   assert.equal(titleFacts("exec_command", rejected, view, true, true, false, false, true).state, "complete");
 
@@ -221,10 +319,18 @@ test("replacement carriers use the same constructor without simulating execution
 
 test("malformed carriers are not repaired or allowed to erase an independent complete pair", () => {
   assert.deepEqual(replacement.request({ path: "a.ts", edits: [pair, { oldText: 4 }], ...top }), {
-    kind: "change.replacements", requestedEdits: [{ path: "a.ts", ...top }],
+    kind: "change.replacements", incomplete: true, requestedEdits: [{ path: "a.ts", ...pair }, { path: "a.ts", ...top }],
   });
-  assert.equal(replacement.request({ path: "a.ts", oldText: "x" }).kind, "uninterpreted");
-  assert.equal(replacement.request({ path: "a.ts", edits: [pair, { oldText: 4 }] }).kind, "uninterpreted");
+  assert.deepEqual(replacement.request({ path: "a.ts", oldText: "x" }), {
+    kind: "recorded", action: "edit", target: { path: "a.ts", partial: false },
+  });
+  assert.deepEqual(replacement.request({ path: "root.ts", edits: [{ path: "other.ts" }], dry_run: true }),
+    { kind: "recorded", action: "edit", intent: "preview" });
+  assert.deepEqual(compileProjection(undefined, "apply_patch").request({ path: "/workspace", apply: false }),
+    { kind: "recorded", action: "patch", intent: "preview" });
+  assert.deepEqual(replacement.request({ path: "a.ts", edits: [pair, { oldText: 4 }] }), {
+    kind: "change.replacements", incomplete: true, requestedEdits: [{ path: "a.ts", ...pair }],
+  });
 });
 
 const readDeclaration = declaration({
@@ -424,10 +530,10 @@ test("rewrite mode and reported effects are independent of the parameter's store
   const request = rewrite.request({ lang: "typescript", pattern: "foo()", rewrite: "bar()", apply: false });
   const effect = (a: Json, b: Json) => rewrite.result({ ...supplied("", { applied: a }), structuredContent: { applied: b } }, request);
   for (const flag of [true, false]) {
-    assert.equal(effect(null, flag).reportedApply, flag);
-    assert.equal(effect(flag, null).reportedApply, flag);
-    assert.equal(effect(flag, !flag).reportedApply, null);
-    assert.equal(effect("false", flag).reportedApply, null);
+    assert.equal(effect(null, flag).effect, flag ? "applied" : "preview");
+    assert.equal(effect(flag, null).effect, flag ? "applied" : "preview");
+    assert.equal(effect(flag, !flag).effect, "unknown");
+    assert.equal(effect("false", flag).effect, "unknown");
   }
   assert.equal(label(false, { applied: null }), "Processed rewrite");
   assert.equal(label(false, {}), "Previewed changes");

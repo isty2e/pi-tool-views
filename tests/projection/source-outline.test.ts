@@ -34,19 +34,19 @@ test("failed enclosing reads normalize a corroborated nested outline without hid
 		{ kind: "text", text: `${error}\n\nNested outline:` },
 		{ kind: "code-outline", path: "src/math.ts", items: [{ kind: "symbol", name: "calculate", symbolKind: "method",
 			detail: "(values: number[])", range: { firstLine1: 11, lastLine1: 16 }, children: [],
-			extra: { parentChain: ["Calculator"], read: { path: "/fixture/src/math.ts", offset: 11, limit: 6 } } }] },
+			containerName: "Calculator" }] },
 		{ kind: "text", text: footer },
 	]);
 	assert.equal(supplied.isError, true);
 });
 
-test("unknown outline items and invalid range data remain available in order", () => {
+test("a missing position does not hide a symbol or the following text", () => {
 	const view = projection.result(failure([method, { name: "other", startLine: 0, endLine: 1 }, "unknown"]), request);
 	const part = view.parts.find(item => item.kind === "code-outline");
 	assert.equal(part?.kind, "code-outline");
 	if (part?.kind !== "code-outline") return;
-	assert.deepEqual(JSON.parse(JSON.stringify(part.items[1])), { kind: "symbol", name: "other", children: [], extra: { startLine: 0, endLine: 1 } });
-	assert.deepEqual(part.items[2], { kind: "uninterpreted", value: "unknown" });
+	assert.deepEqual(part.items[1], { kind: "symbol", name: "other", children: [] });
+	assert.deepEqual(part.items[2], { kind: "text", text: "unknown" });
 });
 
 test("source content capture metadata remains attached to a normalized outline", () => {
@@ -56,19 +56,25 @@ test("source content capture metadata remains attached to a normalized outline",
 	assert.ok(view.parts.some(part => part.kind === "code-outline"));
 });
 
-test("conflicting, missing, malformed or mixed outlines retain original output", () => {
+test("nested outlines use the returned body, not a duplicate details object", () => {
 	const original = failure();
 	const text = original.content[0];
 	assert.ok(text?.kind === "text");
 	if (text?.kind !== "text") return;
-	const variants = [
-		failure([], { content: [{ kind: "text", text: `${error}${footer}` }] }),
+	for (const supplied of [
+		failure([method], { details: {}, structuredContent: { debug: true } }),
+		failure([method], { content: [...original.content, { kind: "text", text: "extra" }] }),
 		failure([method], { details: { ...metadata, line: 12 } }),
 		failure([method], { content: [{ kind: "text", text: text.text.replace("calculate", "other") }] }),
+	]) {
+		const view = projection.result(supplied, request);
+		assert.ok(view.parts.some(part => part.kind === "code-outline"));
+		if (supplied.content.length > 1) assert.deepEqual(view.parts.at(-1), { kind: "original-content", indexes: [1] });
+	}
+	const variants = [
+		failure([], { content: [{ kind: "text", text: `${error}${footer}` }] }),
 		failure([method], { content: [{ kind: "text", text: text.text.slice(0, text.text.indexOf("Nested outline:") + 18) }] }),
-		failure([method], { content: [...original.content, { kind: "text", text: "extra" }] }),
 		failure([method], { isError: false }),
-		failure([method], { structuredContent: { extra: true } }),
 	];
 	for (const candidate of variants) assert.deepEqual(projection.result(candidate, request).parts, [{ kind: "original-content" }]);
 });

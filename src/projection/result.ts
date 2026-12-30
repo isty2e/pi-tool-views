@@ -1,22 +1,18 @@
 import { isDeepStrictEqual } from "node:util";
-import { applicationFacts, shellCallOnly } from "../presentation.ts";
-import { editReceipt } from "./edit-receipt.ts";
-import { codeEnvelope, codeFooter, resultMetadata } from "./result-metadata.ts";
+import { applicationFacts, hasResultContent } from "../presentation.ts";
+import { editContent } from "./edit-receipt.ts";
+import { codeEnvelope, codeFooter, reportedOutcome, resultMetadata } from "./result-metadata.ts";
 import { searchTextParts } from "./search-text.ts";
 import { fileListParts } from "./file-list.ts";
 import { anchoredRead } from "./anchored-read.ts";
-import { anchoredDiffIdentifiers } from "./anchored-diff.ts";
-import { anchorSectionRemainder } from "./anchored-lines.ts";
+import { changeReports, previewReport, remainingContent, suppliedDiffs } from "./changes.ts";
 import type {
-	ApplicationOutcome,
 	ContentCaptureObservation,
 	EffectiveDeclaration,
 	TargetCoverageObservation,
 	Json,
 	JsonObject,
-	ProcessObservation,
 	QueryObservation,
-	ReportedChange,
 	RequestView,
 	ResultPart,
 	ResultView,
@@ -26,17 +22,15 @@ import type {
 	SuppliedToolResult,
 } from "../presentation.ts";
 import type { ResultFamily } from "./request.ts";
-import { embeddedUnifiedSpans } from "../diff/formats.ts";
+import { selectDiff } from "../diff/formats.ts";
 import { structuredCodeParts } from "./structured-code.ts";
 import { groupedSearchParts } from "./grouped-search.ts";
 import { rankedSearchParts } from "./ranked-search.ts";
 import { sourceOutlineParts } from "./source-outline.ts";
-import { arrayItem, description, hasPhrase, hasType, object, propertyEntries, schemaProperty, stringAt, uniqueProperty } from "./schema.ts";
+import { arrayItem, description, hasPhrase, hasType, nonblank, object, parseJson, propertyEntries, schemaProperty, stringAt, uniqueProperty } from "./schema.ts";
 
 function originalContent(indexes?: readonly number[]): ResultPart {
-	if (!indexes || indexes.length === 0) return { kind: "original-content" };
-	const tuple = indexes as readonly [number, ...number[]];
-	return { kind: "original-content", indexes: tuple };
+	return { kind: "original-content", ...(indexes && { indexes }) };
 }
 
 function resultView(parts: readonly ResultPart[], extra: Omit<ResultView, "parts"> = {}): ResultView {
@@ -44,12 +38,11 @@ function resultView(parts: readonly ResultPart[], extra: Omit<ResultView, "parts
 	return { parts: nonempty as readonly [ResultPart, ...ResultPart[]], ...extra };
 }
 
-function withDetailsFallback(result: SuppliedToolResult, view: ResultView): ResultView {
-	return result.content.length || result.details === undefined ? view : { ...view, fallbackDetails: result.details };
-}
-
 export function originalResult(result: SuppliedToolResult): ResultView {
-	return withDetailsFallback(result, resultView([]));
+	const diffs = suppliedDiffs(result, resultObjects(result)).filter(part => selectDiff(part.representations));
+	if (!diffs.length) return withDiagnostics(resultView([]), result);
+	const remaining = remainingContent(result, diffs);
+	return withDiagnostics(resultView(remaining.length ? [...diffs, originalContent(remaining)] : diffs), result);
 }
 
 function allText(content: readonly SuppliedContent[]): readonly string[] | undefined {
@@ -74,12 +67,18 @@ function nativeTextRead(declaration: EffectiveDeclaration): boolean {
 		&& propertyEntries(object(declaration.input.schema)).some(([_key, property]) => hasPhrase(description(property), "path to the file to read"));
 }
 
-function reportedSourceSelection(result: SuppliedToolResult, request: RequestView | undefined): SourceSelection | undefined {
-	if (request?.kind !== "source.symbol" && request?.kind !== "source.enclosing") return undefined;
+function sourceDetails(result: SuppliedToolResult, request: Extract<RequestView, { kind: "source.symbol" | "source.enclosing" }>) {
 	const details = object(result.details);
 	if (!details) return undefined;
 	if (request.kind === "source.enclosing" && details.line !== undefined && details.line !== request.line1) return undefined;
 	if (details.path !== undefined && details.path !== request.path) return undefined;
+	return details;
+}
+
+function reportedSourceSelection(result: SuppliedToolResult, request: RequestView | undefined): SourceSelection | undefined {
+	if (request?.kind !== "source.symbol" && request?.kind !== "source.enclosing") return undefined;
+	const details = sourceDetails(result, request);
+	if (!details) return undefined;
 	const name = stringAt(details, "name"), kind = stringAt(details, "kind");
 	const symbol = name?.trim() || kind?.trim() ? { ...(name?.trim() ? { name } : {}), ...(kind?.trim() ? { kind } : {}) } : undefined;
 	const positive = (value: Json | undefined): number | undefined => typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
@@ -88,7 +87,7 @@ function reportedSourceSelection(result: SuppliedToolResult, request: RequestVie
 	const corroboratedFailure = details.found === false && request.kind === "source.enclosing" && details.line === request.line1
 		&& Boolean(name?.trim()) && Boolean(kind?.trim()) && first !== undefined && end !== undefined
 		&& first <= request.line1 && request.line1 <= end && outerStart === first && outerEnd === end;
-	if (!(details.found === true || (details.found === false && object(details.selection)) || corroboratedFailure)) return undefined;
+	if (details.found === false && !object(details.selection) && !corroboratedFailure) return undefined;
 	const last = first !== undefined && end !== undefined && end < first ? undefined : end;
 	const range = first !== undefined || last !== undefined
 		? { ...(first === undefined ? {} : { firstLine1: first }), ...(last === undefined ? {} : { lastLine1: last }) } : undefined;
@@ -107,7 +106,7 @@ function reportedSourceSelection(result: SuppliedToolResult, request: RequestVie
 function locatedSourceResult(result: SuppliedToolResult, request: RequestView | undefined, selection: SourceSelection | undefined): ResultView | undefined {
 	if (result.isError || (request?.kind !== "source.symbol" && request?.kind !== "source.enclosing")) return undefined;
 	const details = object(result.details);
-	if (!details || details.found !== true || details.truncated === true || object(details.truncation)?.truncated === true) return undefined;
+	if (!details || details.found === false || details.truncated === true || object(details.truncation)?.truncated === true) return undefined;
 	const start = selection?.range?.firstLine1, end = selection?.range?.lastLine1;
 	const kind = selection?.symbol?.kind, name = selection?.symbol?.name;
 	if (typeof start !== "number" || !Number.isSafeInteger(start) || start < 1
@@ -163,7 +162,7 @@ function beforeLineBreak(text: string): string {
 
 function sourceResult(
 	result: SuppliedToolResult,
-	declaration: EffectiveDeclaration,
+	declaration: EffectiveDeclaration | undefined,
 	request: RequestView | undefined,
 	selection: SourceSelection | undefined,
 ): ResultView | undefined {
@@ -172,8 +171,8 @@ function sourceResult(
 	const anchored = anchoredRead(result, request);
 	if (anchored) return resultView(anchored);
 	if (request?.kind === "source.lines" && request.lineEncoding !== undefined) return undefined;
-	const native = nativeTextRead(declaration);
-	if (result.isError || (!native && !schemaAllowsString(declaration.outputSchema))) return undefined;
+	const native = declaration ? nativeTextRead(declaration) : request?.kind === "source.lines";
+	if (result.isError || (!native && !schemaAllowsString(declaration?.outputSchema))) return undefined;
 	const texts = allText(result.content);
 	if (!texts || texts.length !== 1) return undefined;
 	const text = texts[0];
@@ -249,26 +248,20 @@ function captureFacts(
 		const candidate = details;
 		const truncation = object(candidate.truncation);
 		const fullOutputPath = nonblank(candidate.full_output_path, candidate.fullOutputPath);
-		if (truncation && typeof truncation.truncated === "boolean") {
-			return {
-				producerTruncated: truncation.truncated,
-				...(truncation.truncated === true && nonNegativeInteger(truncation.totalBytes) && nonNegativeInteger(truncation.outputBytes)
-					&& truncation.totalBytes >= truncation.outputBytes ? { omittedBytes: truncation.totalBytes - truncation.outputBytes } : {}),
-				...(fullOutputPath === undefined ? {} : { fullOutputPath }),
-			};
-		}
 		const output = stringAt(candidate, "output");
 		const contentLinked = output !== undefined && textMatches(content, output).length > 0;
 		const explicitlyContentScoped = typeof candidate.content_truncated === "boolean"
 			|| typeof candidate.contentTruncated === "boolean";
-		if (!contentLinked && !explicitlyContentScoped) return undefined;
+		const nested = typeof truncation?.truncated === "boolean" ? truncation.truncated : undefined;
+		if (nested === undefined && !contentLinked && !explicitlyContentScoped) return undefined;
 		const logPath = nonblank(candidate.log_path, candidate.logPath);
+		const omittedBytes = truncation?.truncated === true && nonNegativeInteger(truncation.totalBytes)
+			&& nonNegativeInteger(truncation.outputBytes) && truncation.totalBytes >= truncation.outputBytes
+			? truncation.totalBytes - truncation.outputBytes : candidate.omittedBytes ?? candidate.omitted_bytes;
+		const truncated = candidate.content_truncated === true || candidate.contentTruncated === true || (contentLinked && candidate.truncated === true);
 		const capture: ContentCaptureObservation = {
-			...((candidate.content_truncated === true || candidate.contentTruncated === true || (contentLinked && candidate.truncated === true))
-				? { producerTruncated: true }
-				: {}),
-			...(nonNegativeInteger(candidate.omitted_bytes) ? { omittedBytes: candidate.omitted_bytes } : {}),
-			...(nonNegativeInteger(candidate.omittedBytes) ? { omittedBytes: candidate.omittedBytes } : {}),
+			...(truncated ? { producerTruncated: true } : nested !== undefined ? { producerTruncated: nested } : {}),
+			...(nonNegativeInteger(omittedBytes) ? { omittedBytes } : {}),
 			...(fullOutputPath === undefined ? {} : { fullOutputPath }),
 			...(logPath === undefined ? {} : { logPath }),
 		};
@@ -277,14 +270,18 @@ function captureFacts(
 	return undefined;
 }
 
-function hasFailureMessage(candidate: JsonObject): boolean {
-	return [candidate.failure_message, candidate.failureMessage].some(value => typeof value === "string" && value.trim().length > 0);
+function failureMessage(candidate: JsonObject): boolean {
+	return candidate.error === true || !!nonblank(candidate.error, object(candidate.error)?.message, candidate.failure_message, candidate.failureMessage);
+}
+
+function shellFailure(candidate: JsonObject): boolean {
+	return failureMessage(candidate) || reportedOutcome(candidate.status) === "reported-failure";
 }
 
 function reportedFailure(family: ResultFamily, objects: readonly JsonObject[]): true | undefined {
-	if ((family === "shell" || family === "session") && objects.some(hasFailureMessage)) return true;
+	if ((family === "shell" || family === "session") && objects.some(shellFailure)) return true;
 	if ((family === "web" || family === "web-fetch") && objects.some(candidate => candidate.error === true
-		|| (typeof candidate.error === "string" && candidate.error.trim().length > 0))) return true;
+		|| nonblank(candidate.error, object(candidate.error)?.message))) return true;
 	return undefined;
 }
 
@@ -311,7 +308,7 @@ function inSessionScope(id: number | null | undefined, target: number | null | u
 }
 
 export function scopedShellFailure(result: SuppliedToolResult, requestedId: number | undefined): boolean {
-	return shellChannels(result).some(({ fields, id }) => inSessionScope(id, requestedId) && hasFailureMessage(fields));
+	return shellChannels(result).some(({ fields, id }) => inSessionScope(id, requestedId) && shellFailure(fields));
 }
 
 function shellReports(family: "shell" | "session", request: RequestView | undefined, result: SuppliedToolResult) {
@@ -325,7 +322,7 @@ function shellReports(family: "shell" | "session", request: RequestView | undefi
 	// Diagnostics belong to individual channels. Process facts require agreement across them.
 	const local = channels.flatMap(({ fields, id }) => inSessionScope(id, target) ? [fields] : []);
 	const canObserveProcess = family === "shell"
-		? request === undefined || (request.kind === "shell.launch" && !shellCallOnly(request))
+		? request === undefined || request.kind === "shell.launch"
 		: request?.kind === "session.poll" || request?.kind === "session.send" || request?.kind === "session.terminate";
 	const bound = canObserveProcess && reportedId !== null && (reportedId === undefined || reportedId === target);
 
@@ -333,12 +330,13 @@ function shellReports(family: "shell" | "session", request: RequestView | undefi
 		: channels.some(({ fields }) => fields.output !== undefined) ? null : undefined;
 	const producerFailure = reportedFailure(family, local);
 	const callSucceeded = !result.isError && !producerFailure;
-	return { local, processTarget: bound ? { sessionId: reportedId } : undefined, output, producerFailure, callSucceeded };
+	const processTarget = bound ? { sessionId: reportedId } : canObserveProcess && family === "shell" ? null : undefined;
+	return { local, processTarget, output, producerFailure, callSucceeded };
 }
 
-function processObservation(reports: ReturnType<typeof shellReports>): ProcessObservation | undefined {
+function processObservation(reports: ReturnType<typeof shellReports>): ResultView["process"] {
 	const { local, processTarget, output, producerFailure, callSucceeded } = reports;
-	if (!processTarget) return undefined;
+	if (!processTarget) return processTarget;
 	const { sessionId } = processTarget;
 
 	let exitCode: number | undefined;
@@ -346,8 +344,8 @@ function processObservation(reports: ReturnType<typeof shellReports>): ProcessOb
 	for (const candidate of local) {
 		const code = processInteger(candidate.exit_code, candidate.exitCode);
 		const reportedSignal = nonblank(candidate.signal);
-		if (code === null || (exitCode !== undefined && code !== undefined && exitCode !== code)) return undefined;
-		if (signal && reportedSignal && signal !== reportedSignal) return undefined;
+		if (code === null || (exitCode !== undefined && code !== undefined && exitCode !== code)) return null;
+		if (signal && reportedSignal && signal !== reportedSignal) return null;
 		exitCode ??= code;
 		signal ??= reportedSignal;
 	}
@@ -356,15 +354,19 @@ function processObservation(reports: ReturnType<typeof shellReports>): ProcessOb
 	const inactive = local.some(candidate => candidate.running === false);
 	const exited = exitCode !== undefined || signal !== undefined
 		|| (!producerFailure && local.some(candidate => candidate.status === "exited" || candidate.state === "exited"));
-	if (running && (inactive || exited)) return undefined;
+	if (running && (inactive || exited)) return null;
 	if (exited) return { state: "exited", ...(exitCode === undefined ? {} : { exitCode }), ...(signal ? { signal } : {}) };
 	if (running) return { state: "active", ...(sessionId === undefined ? {} : { sessionId }) };
 
 	// Only a successful call can imply continuation without an explicit process report.
-	if (!callSucceeded || sessionId === undefined || inactive || local.some(candidate => nonblank(candidate.status, candidate.state))) return undefined;
+	if (!callSucceeded) return undefined;
+	if (inactive) return null;
+	if (sessionId === undefined) return undefined;
+	const states = local.flatMap(candidate => [candidate.status, candidate.state]).filter(value => value != null);
+	if (states.length) return states.every(value => value === "completed" || value === "complete") ? undefined : null;
 	const chunk = local.some(candidate => nonblank(candidate.chunkId) !== undefined && nonNegativeInteger(candidate.originalTokenCount)
 		&& typeof candidate.wallTimeSeconds === "number" && Number.isFinite(candidate.wallTimeSeconds) && candidate.wallTimeSeconds >= 0);
-	return output != null || chunk ? { state: "active", sessionId } : undefined;
+	return output != null || chunk ? { state: "active", sessionId } : null;
 }
 
 function reportedValue<T extends string | boolean>(
@@ -374,14 +376,14 @@ function reportedValue<T extends string | boolean>(
 	for (const candidate of objects) {
 		const value = candidate[key];
 		if (value === undefined) continue;
-		if (value === null) { agreed ??= null; continue; }
+		if (value === null || key === "output" && !isValue(value)) { agreed ??= null; continue; }
 		if (!isValue(value) || (agreed != null && value !== agreed)) return null;
 		agreed = value;
 	}
 	return agreed;
 }
 
-function terminationReceipt(objects: readonly JsonObject[], process: ProcessObservation | undefined): ResultView["termination"] {
+function terminationReceipt(objects: readonly JsonObject[], process: ResultView["process"]): ResultView["termination"] {
 	const receipts = objects.map(candidate => candidate.termination).filter(value => value !== undefined);
 	const first = receipts[0];
 	if (first !== "requested" && first !== "already-exited") return undefined;
@@ -392,12 +394,6 @@ function terminationReceipt(objects: readonly JsonObject[], process: ProcessObse
 function resultObjects(result: SuppliedToolResult): readonly JsonObject[] {
 	const candidates = [object(result.structuredContent), object(result.details)].filter((candidate): candidate is JsonObject => candidate !== undefined);
 	return candidates;
-}
-
-function patchRepresentation(value: string): "codex" | "unified" | undefined {
-	if (value.startsWith("*** Begin Patch")) return "codex";
-	if (value.startsWith("diff --git ") || value.startsWith("--- ") || value.startsWith("@@ ") || /^Index: [^\r\n]+\r?\n={3,}\r?\n--- [^\r\n]+\r?\n\+\+\+ /.test(value)) return "unified";
-	return undefined;
 }
 
 function targetCoverageObservation(family: ResultFamily, objects: readonly JsonObject[], request: RequestView | undefined): TargetCoverageObservation | undefined {
@@ -420,10 +416,16 @@ function targetCoverageObservation(family: ResultFamily, objects: readonly JsonO
 		} else {
 			const counts = object(candidate.outcomeCounts);
 			if (!counts || !("filesChecked" in candidate)) continue;
-			const outcomes = new Set(["clean", "findings", "unsupported", "unavailable", "failed", "too_large", "inconclusive"]);
-			if (Object.entries(counts).some(([key, value]) => !outcomes.has(key) || !nonNegativeInteger(value))) return undefined;
+			const outcomes = ["clean", "findings", "unsupported", "unavailable", "failed", "too_large", "inconclusive"];
 			if (!nonNegativeInteger(counts.clean) || !nonNegativeInteger(counts.findings) || !nonNegativeInteger(candidate.filesChecked)) return undefined;
-			if (Object.values(counts).reduce<number>((sum, value) => sum + (typeof value === "number" ? value : 0), 0) > candidate.filesChecked) return undefined;
+			let total = 0;
+			for (const key of outcomes) {
+				const value = counts[key];
+				if (value === undefined) continue;
+				if (!nonNegativeInteger(value)) return undefined;
+				total += value;
+			}
+			if (total > candidate.filesChecked) return undefined;
 			completedTargets = counts.clean + counts.findings;
 			attemptedTargets = candidate.filesChecked;
 		}
@@ -434,207 +436,101 @@ function targetCoverageObservation(family: ResultFamily, objects: readonly JsonO
 	return observation;
 }
 
-function diffPart(objects: readonly JsonObject[]): ResultPart | undefined {
-	for (const candidate of objects) {
-		const numbered = stringAt(candidate, "diff");
-		const patch = stringAt(candidate, "patch");
-		const format = patch === undefined ? undefined : patchRepresentation(patch);
-		const preview = candidate.preview === true || candidate.origin === "preview";
-		const origin = preview ? "preview" : "reported";
-		if (numbered && patch) {
-			if (!format) return undefined;
-			return {
-				kind: "diff",
-				representations: format === "codex" ? { numbered, codex: patch } : { numbered, unified: patch },
-				origin,
-			};
-		}
-		if (numbered) return { kind: "diff", representations: { numbered }, origin };
-		if (patch && format) {
-			return { kind: "diff", representations: format === "codex" ? { codex: patch } : { unified: patch }, origin };
-		}
-	}
-	return undefined;
+function applicationEffect(objects: readonly JsonObject[], request: RequestView | undefined,
+	empty = false, preview = false): ResultView["effect"] {
+	const applied = reportedValue(objects, "applied", value => typeof value === "boolean");
+	if (applied === null) return "unknown";
+	if (applied) return "applied";
+	if (preview && applied === undefined || (applied === false || empty) && request && "intent" in request && request.intent === "preview") return "preview";
+	return applied === false ? "not-applied" : empty ? "no-changes" : undefined;
 }
 
-function fileDiffParts(objects: readonly JsonObject[]): ResultPart[] {
-	for (const candidate of objects) {
-		if (!Array.isArray(candidate.changes)) continue;
-		const counts = new Map<string, number>();
-		for (const value of candidate.changes) {
-			const path = stringAt(object(value) ?? {}, "path");
-			if (path) counts.set(path, (counts.get(path) ?? 0) + 1);
-		}
-		const entries = candidate.changes.flatMap((value) => {
-			const change = object(value);
-			if (!change || typeof change.kind !== "string" || !["add", "update", "delete"].includes(change.kind)) return [];
-			const path = stringAt(change, "path");
-			const numbered = stringAt(change, "displayDiff");
-			const moveTo = stringAt(change, "moveTo");
-			if (!path || !numbered || (change.moveTo !== undefined && !moveTo)) return [];
-			const preview = change.preview === true || change.origin === "preview" || candidate.preview === true || candidate.origin === "preview";
-			return [{ path, numbered, preview, ...(moveTo === undefined ? {} : { moveTo }) }];
-		});
-		return entries.map((entry) => ({
-			kind: "diff" as const, origin: entry.preview ? "preview" as const : "reported" as const,
-			path: entry.path, ...(entry.moveTo === undefined ? {} : { moveTo: entry.moveTo }),
-			...(counts.get(entry.path)! > 1 ? { ambiguousAssociation: true as const } : {}),
-			representations: { numbered: entry.numbered },
+function editResult(family: "replacement" | "patch", result: SuppliedToolResult, request?: RequestView): ResultView {
+	const objects = resultObjects(result).flatMap(channel => {
+		const nested = object(channel.result);
+		if (!nested) return [channel];
+		return [channel, previewReport(channel) ? { ...nested, preview: true } : nested];
+	});
+	const change = changeReports(objects);
+	const diffs = suppliedDiffs(result, objects);
+	const remaining = remainingContent(result, diffs, request);
+	const parts: ResultPart[] = [...diffs, ...change.diffs, ...change.parts];
+	const { callOutcome, canFold } = applicationFacts(change.parts);
+	const reported = parts.some(part => part.kind === "diff" && part.origin === "reported");
+	const preview = !reported && !change.files.size && !change.empty && callOutcome !== "reported-complete"
+		&& (objects.some(previewReport) || parts.some(part => part.kind === "diff" && part.origin === "preview"));
+	const effect = applicationEffect(change.actual, request, change.empty && !reported, preview);
+
+	const limited = !canFold || effect === "not-applied" || effect === "no-changes";
+	const reason = result.isError && !hasResultContent(result.content) && nonblank(result.details);
+	const failure = objects.some(failureMessage);
+	const notes = diagnosticParts(reason ? [...objects, { error: reason }] : objects, [],
+		limited ? "limited" : result.isError || failure ? "failure" : "errors");
+	const clean = !failure && !notes.length && !result.isError && !limited && (!effect || effect === "applied")
+		&& !(request && "intent" in request && request.intent === "preview")
+		&& !(request?.kind === "change.replacements" && request.incomplete)
+		&& !objects.some(candidate => [candidate.status, candidate.outcome].some(value => value !== undefined && !reportedOutcome(value))
+			|| candidate.partial === true || candidate.truncated === true || object(candidate.truncation)?.truncated === true || previewReport(candidate));
+	const { body, complete } = editContent(result, request, { family, objects, parts, remaining, clean });
+	const extra = notes.filter(note => note.kind !== "notice" || !change.parts.some(p => p.kind === "notice" && p.text === note.text)
+		&& !remaining.some(index => {
+			const block = result.content[index];
+			return block?.kind === "text" && block.text.includes(note.text);
 		}));
-	}
-	return [];
-}
-
-function cleanEditResult(objects: readonly JsonObject[], reports: readonly ResultPart[]): boolean {
-	return applicationFacts(reports).canFold && !objects.some(candidate => {
-		return [candidate.status, candidate.outcome].some(value => value !== undefined && !reportedOutcome(value))
-			|| candidate.partial === true || candidate.truncated === true || object(candidate.truncation)?.truncated === true
-			|| candidate.error === true || (typeof candidate.error === "string" && candidate.error.length > 0)
-			|| candidate.warning === true || (typeof candidate.warning === "string" && candidate.warning.length > 0)
-			|| candidate.preview === true || candidate.origin === "preview";
+	return resultView([...parts, ...body, ...extra], {
+		...(failure && { reportedFailure: true }),
+		...(change.files.size && { fileOutcomes: change.files }),
+		...(effect && { effect }),
+		...(complete && { completeEditReceipt: true }),
 	});
 }
 
-function replacementReceipt(result: SuppliedToolResult, request: RequestView | undefined): string | undefined {
-	if (request?.kind !== "change.replacements" || !request.requestedEdits.length
-		|| result.content.length !== 1 || result.content[0]?.kind !== "text") return undefined;
-	const paths = [...new Set(request.requestedEdits.map(edit => edit.path))];
-	const path = paths.length === 1 ? paths[0] : undefined;
-	if (!path) return undefined;
-	const text = result.content[0].text;
-	const message = text.replace(/\r?\n$/, "");
-	return message === `Edited ${path}.` || message === `Successfully replaced ${request.requestedEdits.length} block(s) in ${path}.`
-		? text : undefined;
-}
+const saveErrorFields = ["fullOutputError", "full_output_error"] as const;
+const errors = ["failure_message", "failureMessage", "error", "errors"] as const;
+const warnings = ["warning", "warnings"] as const;
+const explanations = ["reason", "message"] as const;
+const sessionNotes = [...explanations, "note", "diagnostics"] as const;
 
-function compactEditReceipt(result: SuppliedToolResult, request: RequestView | undefined): string | undefined {
-	if (request?.kind !== "change.replacements" || request.requestedEdits.length < 2
-		|| result.content.length !== 1 || result.content[0]?.kind !== "text") return undefined;
-	const text = result.content[0].text;
-	const headline = /^Applied (\d+) edit\(s\) successfully\.(\r?\n)/.exec(text);
-	if (!headline || Number(headline[1]) !== request.requestedEdits.length) return undefined;
-	let offset = headline[0].length;
-	for (let index = 0; index < request.requestedEdits.length; index++) {
-		const expected = `${index + 1}. Edited ${request.requestedEdits[index]!.path}.`;
-		if (!text.startsWith(expected, offset)) return undefined;
-		offset += expected.length;
-		const ending = text.startsWith("\r\n", offset) ? "\r\n" : text[offset] === "\n" ? "\n" : "";
-		if (!ending && (index < request.requestedEdits.length - 1 || offset !== text.length)) return undefined;
-		if (index < request.requestedEdits.length - 1) offset += ending.length;
-	}
-	return headline[0].slice(0, -headline[2]!.length) + text.slice(offset);
-}
-
-function patchReceiptParts(result: SuppliedToolResult, request: RequestView | undefined): readonly ResultPart[] | undefined {
-	if (request?.kind !== "change.patch" || result.content.length !== 1 || result.content[0]?.kind !== "text") return undefined;
-	const data = object(object(result.details)?.result), paths = data?.changedFiles;
-	if (!Array.isArray(paths) || !paths.length || !paths.every(path => typeof path === "string")) return undefined;
-	const text = result.content[0].text;
-	const header = /^Applied patch successfully(\r?\n)Changed files: (\d+)(?:\r?\n|$)/.exec(text);
-	if (!header || Number(header[2]) !== paths.length) return undefined;
-	const boundary = "Applied patch successfully".length + header[1]!.length;
-	return [{ kind: "text", text: text.slice(0, boundary), role: "receipt" }, { kind: "text", text: text.slice(boundary) }];
-}
-
-function embeddedEditReceipt(result: SuppliedToolResult, request: RequestView | undefined, parts: readonly ResultPart[]): boolean {
-	if (request?.kind !== "change.replacements" || request.requestedEdits.length < 2
-		|| result.content.length !== 1 || parts.length !== 2 || parts[0]?.kind !== "text"
-		|| parts[1]?.kind !== "diff" || parts[1].placement !== "inline") return false;
-	const match = /^Replaced (\d+) occurrences in ([^\r\n]+)\r?\n$/.exec(parts[0].text);
-	return !!match && Number(match[1]) === request.requestedEdits.length
-		&& request.requestedEdits.every(edit => edit.path === match[2]);
-}
-
-function reportedOutcome(value: Json | undefined): ApplicationOutcome | undefined {
-	if (typeof value !== "string") return undefined;
-	if (["partial", "partial_failure", "incomplete"].includes(value)) return "reported-partial";
-	if (["failed", "failure", "error"].includes(value)) return "reported-failure";
-	if (["completed", "complete", "success", "succeeded"].includes(value)) return "reported-complete";
-	return undefined;
-}
-
-function reportedPaths(value: Json | undefined): string[] {
-	return Array.isArray(value) ? value.filter((path): path is string => typeof path === "string" && !!path.trim()) : [];
-}
-
-function changeReports(objects: readonly JsonObject[]): ResultPart[] {
-	const changes: ReportedChange[] = [];
-	const outcomes = new Set<ApplicationOutcome>();
-	const seen = new Set<string>();
-	for (const candidate of objects) {
-		for (const activity of ["added", "updated", "deleted", "moved"] as const) {
-			const paths = reportedPaths(candidate[activity + "Files"])
-				.concat(activity === "moved" ? [] : reportedPaths(candidate[activity]));
-			for (const path of paths) {
-				const key = activity + ":" + path;
-				if (!seen.has(key)) changes.push({ path, activity });
-				seen.add(key);
+// A diagnostic has a role in a particular report. Unclaimed fields stay in inspection.
+function diagnosticParts(objects: readonly JsonObject[], body: readonly SuppliedContent[],
+	scope: "errors" | "failure" | "limited" | "session"): ResultPart[] {
+	const parts: ResultPart[] = [];
+	const seen = new Map<string, number>();
+	const collect = (severity: "error" | "warning" | "info", fields: readonly string[]) => {
+		for (const candidate of objects) for (const field of fields) {
+			const value = candidate[field];
+			if (value == null) continue;
+			// Two channels can repeat a list. Keep repeated entries within the list itself.
+			const counts = Array.isArray(value) ? new Map<string, number>() : undefined;
+			for (const item of Array.isArray(value) ? value : [value]) {
+				const text = nonblank(item, object(item)?.message);
+				if (!text || body.some(block => block.kind === "text" && block.text.includes(text))) continue;
+				const count = (counts?.get(text) ?? 0) + 1;
+				counts?.set(text, count);
+				if (count <= (seen.get(text) ?? 0)) continue;
+				seen.set(text, count);
+				parts.push({ kind: "notice", severity, text, origin: "producer" });
 			}
 		}
-		for (const field of [candidate.status, candidate.outcome]) {
-			const outcome = reportedOutcome(field);
-			if (outcome) outcomes.add(outcome);
-		}
-	}
-	const partial = objects.some(candidate => candidate.partialFailure === true);
-	if (partial && !outcomes.has("reported-failure")) {
-		outcomes.delete("reported-complete");
-		outcomes.add("reported-partial");
-	}
-	if (!outcomes.size) return changes.length ? [{ kind: "changes", changes }] : [];
-	return [...outcomes].map((outcome, index) => ({ kind: "changes", changes: index === 0 ? changes : [],
-		application: { scope: { kind: "call" }, outcome,
-			...(partial && outcome === "reported-failure" ? { partialEffects: true } : {}) } }));
-}
-
-function nonblank(...values: (Json | undefined)[]): string | undefined {
-	return values.find((value): value is string => typeof value === "string" && value.trim().length > 0);
-}
-
-const notices = [
-	["error", ["failure_message", "failureMessage", "error"]],
-	["warning", ["warning", "warnings"]],
-	["info", ["reason", "note", "diagnostics"]],
-] as const;
-const noticeFields = new Set<string>(notices.flatMap(([, fields]) => fields));
-
-const saveErrorFields = ["fullOutputError", "full_output_error"] as const;
-
-// These fields describe the invocation, its transport or its receipts, not additional diagnostics.
-const processFields = new Set<string>([
-	"command", "cmd", "cwd", "workdir", "shell", "login", "tty", "pty", "cols", "rows", "timeout", "timeout_ms", "on_exit",
-	"chars", "chars_b64", "binary", "input", "stdin", "data", "terminate", "yield_time_ms", "yield_until", "max_output_tokens", "max_output_bytes",
-	"session_id", "sessionId", "operation", "output", "status", "state", "running", "exit_code", "exitCode", "signal", "termination",
-	"chunk_id", "chunkId", "original_token_count", "originalTokenCount", "wall_time_seconds", "wallTimeSeconds", "output_bytes_total",
-	"tool_time_utc", "completion_delivery", "wait_mode", "wait_status", "effective_wait_ms",
-	"truncation", "truncated", "content_truncated", "contentTruncated", "omitted_bytes", "omittedBytes",
-	"full_output_path", "fullOutputPath", "log_path", "logPath", ...saveErrorFields,
-]);
-
-function diagnosticParts(objects: readonly JsonObject[], body: readonly SuppliedContent[], scope: "process" | "change"): ResultPart[] {
-	const parts: ResultPart[] = [];
-	const seen = new Set<string>();
-	for (const [severity, fields] of notices) {
-		for (const candidate of objects) for (const field of fields) {
-			const text = nonblank(candidate[field]);
-			if (!text || seen.has(text) || body.some(item => item.kind === "text" && item.text.includes(text))) continue;
-			parts.push({ kind: "notice", severity, text, origin: "producer" });
-			seen.add(text);
-		}
-	}
-
-	for (const [index, candidate] of objects.entries()) {
-		const extra = Object.entries(candidate).filter(([field, value]) => {
-			if (value === null || processFields.has(field)) return false;
-			if (scope === "change" && (!noticeFields.has(field) || typeof value !== "object")) return false;
-			if (typeof value === "string" && (noticeFields.has(field) || !value.trim()
-				|| body.some(item => item.kind === "text" && item.text === value))) return false;
-			if (typeof value === "object" && !Object.keys(value).length) return false;
-			return !objects.some((other, earlier) => earlier < index && isDeepStrictEqual(other[field], value));
-		});
-		if (extra.length) parts.push({ kind: "structured-data", value: Object.fromEntries(extra) });
-	}
+	};
+	collect("error", errors);
+	if (scope === "session" || scope === "limited") collect("warning", warnings);
+	if (scope === "session") collect("info", sessionNotes);
+	else if (scope !== "errors") collect("info", explanations);
 	return parts;
+}
+
+function withDiagnostics(view: ResultView, result: SuppliedToolResult, family?: ResultFamily): ResultView {
+	const limited = family === "code" && view.parts.some(part => part.kind === "coverage" && part.reason === "truncated");
+	const failed = result.isError || view.reportedFailure;
+	if (!limited && (!failed || !family && hasResultContent(result.content))) return view;
+	const objects = resultObjects(result);
+	const reason = failed && !hasResultContent(result.content) && nonblank(result.details);
+	const notes = diagnosticParts(reason ? [...objects, { error: reason }] : objects, result.content,
+		limited ? "limited" : failed ? "failure" : "errors").filter(note => note.kind !== "notice"
+			|| !view.parts.some(part => part.kind === "notice" && part.text === note.text));
+	if (!notes.length) return view;
+	return { ...view, parts: [...view.parts, ...notes] };
 }
 
 function processCapture(family: "shell" | "session", body: readonly SuppliedContent[], details: JsonObject | undefined,
@@ -664,48 +560,33 @@ function shellResult(family: "shell" | "session", result: SuppliedToolResult, re
 	const termination = processTarget && request?.kind === "session.terminate" && callSucceeded
 		? terminationReceipt(local, process) : undefined;
 
-	const hasContent = result.content.some(item => item.kind !== "text" || item.text.length > 0);
+	const hasContent = hasResultContent(result.content);
 	const body: readonly SuppliedContent[] = !hasContent && output != null ? [{ kind: "text", text: output }] : result.content;
 	const details = object(result.details);
-	const plainDetails = details ? undefined : result.details;
 	const capture = processCapture(family, body, details, local);
-	const parts = diagnosticParts(local, body, "process");
+	const failed = !callSucceeded || process?.state === "exited" && (process.signal || (process.exitCode ?? 0) !== 0);
+	const reason = result.isError && !hasContent && nonblank(result.details);
+	const parts = diagnosticParts(reason ? [...local, { error: reason }] : local, body,
+		family === "session" ? "session" : failed ? "limited" : "errors");
 	if (hasContent) parts.push(originalContent());
 	else if (output) parts.push({ kind: "text", text: output });
-	else if (plainDetails != null && !parts.some(part => part.kind === "notice" && part.text === plainDetails)) {
-		parts.push({ kind: "structured-data", value: plainDetails });
+	const textBody = body.flatMap(item => item.kind === "text" && item.text ? [item.text] : []);
+	for (const field of ["stdout", "stderr", "code"]) {
+		if (field === "stdout" && textBody.length || field === "code" && !failed) continue;
+		const texts = new Set(local.map(fields => nonblank(fields[field])));
+		for (const text of texts) if (text && !textBody.some(line => line.includes(text.trim()))) {
+			parts.push({ kind: "text", text: field + ": " + text });
+		}
 	}
 
 	return resultView(parts, {
 		...(producerFailure && { reportedFailure: producerFailure }),
-		...(process && { process }),
+		...(process !== undefined && { process }),
 		...(termination && { termination }),
 		...(output === undefined ? {} : { output }),
 		...(outputReceipt && { outputReceipt }),
 		...(capture && { contentCapture: capture }),
 	});
-}
-
-function embeddedDiffParts(result: SuppliedToolResult, indexes: readonly number[]): readonly ResultPart[] | undefined {
-	const parts: ResultPart[] = [];
-	let found = false;
-	for (const index of indexes) {
-		const content = result.content[index];
-		const spans = content?.kind === "text" ? embeddedUnifiedSpans(content.text) : [];
-		if (content?.kind !== "text" || spans.length === 0) {
-			parts.push(originalContent([index]));
-			continue;
-		}
-		found = true;
-		let offset = 0;
-		for (const span of spans) {
-			if (span.start > offset) parts.push({ kind: "text", text: content.text.slice(offset, span.start) });
-			parts.push({ kind: "diff", origin: "reported", placement: "inline", representations: { unified: content.text.slice(span.start, span.end) } });
-			offset = span.end;
-		}
-		if (offset < content.text.length) parts.push({ kind: "text", text: content.text.slice(offset) });
-	}
-	return found ? parts : undefined;
 }
 
 function queryResultsField(declaration: EffectiveDeclaration): string | undefined {
@@ -717,50 +598,56 @@ function queryResultsField(declaration: EffectiveDeclaration): string | undefine
 	})?.[0];
 }
 
-function queryResults(result: SuppliedToolResult, field: string): { readonly part: ResultPart; readonly consumed: readonly number[] } | undefined {
-	const decoded = result.content.map(content => {
-		if (content.kind !== "text") return undefined;
-		try { return object(JSON.parse(content.text)); } catch { return undefined; }
-	});
-	const root = [object(result.structuredContent), object(result.details), ...decoded]
-		.find(candidate => candidate !== undefined && Array.isArray(candidate[field])
-			&& candidate[field].some(item => nonblank(object(item)?.query) !== undefined));
-	if (!root) return undefined;
+function queryReport(root: JsonObject, field: string): Extract<ResultPart, { kind: "query-results" }> | undefined {
+	if (!Array.isArray(root[field])) return undefined;
 	const items: QueryObservation[] = [];
-	let incomplete = Object.keys(root).some(key => ![field, "responseId", "fetchId"].includes(key))
-		|| ["responseId", "fetchId"].some(key => root[key] !== undefined && root[key] !== null && stringAt(root, key) === undefined);
-	for (const value of root[field] as readonly Json[]) {
+	for (const value of root[field]) {
 		const item = object(value);
-		const query = item && nonblank(item.query);
-		if (query === undefined || !item) { incomplete = true; continue; }
-		if (Object.keys(item).some(key => !["query", "answer", "error", "results"].includes(key))) incomplete = true;
-		const answer = stringAt(item, "answer"), error = stringAt(item, "error");
-		if ((item.answer !== undefined && answer === undefined) || (item.error !== undefined && item.error !== null && error === undefined)
-			|| (item.results !== undefined && !Array.isArray(item.results))) incomplete = true;
-		const sources = Array.isArray(item.results) ? item.results.flatMap(sourceValue => {
-			const source = object(sourceValue);
-			const url = source && stringAt(source, "url");
-			if (!source || !url?.trim()) { incomplete = true; return []; }
-			if (Object.keys(source).some(key => !["url", "title", "snippet"].includes(key))) incomplete = true;
-			const title = stringAt(source, "title"), snippet = stringAt(source, "snippet");
-			if ((source.title !== undefined && title === undefined) || (source.snippet !== undefined && snippet === undefined)) incomplete = true;
-			return [{ url, ...(title === undefined ? {} : { title }), ...(snippet === undefined ? {} : { snippet }) }];
+		if (!item) continue;
+		const query = nonblank(item.query), answer = nonblank(item.answer), error = nonblank(item.error, object(item.error)?.message);
+		const sources = Array.isArray(item.results) ? item.results.flatMap(entry => {
+			const source = object(entry);
+			const url = nonblank(source?.url), title = nonblank(source?.title), snippet = nonblank(source?.snippet);
+			return url || title || snippet ? [{ ...(url && { url }), ...(title && { title }), ...(snippet && { snippet }) }] : [];
 		}) : undefined;
-		items.push({ query, ...(answer === undefined ? {} : { answer }), ...(error === undefined ? {} : { error }),
-			...(sources && (sources.length || (Array.isArray(item.results) && item.results.length === 0)) ? { sources } : {}) });
+		const reported = sources && (sources.length || Array.isArray(item.results) && item.results.length === 0);
+		if (query || answer || error || reported) items.push({ ...(query && { query }), ...(answer && { answer }),
+			...(error && { error }), ...(reported && { sources }) });
 	}
-	if (!items.length) return undefined;
 	const responseId = nonblank(root.responseId), fetchId = nonblank(root.fetchId);
-	const serialized = JSON.stringify(root);
-	// Keep unclassified fields and producer prose alongside the normalized records.
-	const consumed = incomplete ? [] : decoded.flatMap((value, index) => value && JSON.stringify(value) === serialized ? [index] : []);
-	return { part: { kind: "query-results", items, ...(responseId === undefined ? {} : { responseId }),
-		...(fetchId === undefined ? {} : { fetchId }) }, consumed };
+	return { kind: "query-results", items, ...(responseId && { responseId }), ...(fetchId && { fetchId }) };
+}
+
+function queryResults(result: SuppliedToolResult, candidates: readonly JsonObject[], field: string, consumed: Set<number>) {
+	const parts: ResultPart[] = [];
+	const shared = candidates.flatMap(root => queryReport(root, field) ?? []);
+	if (shared.length === 2 && isDeepStrictEqual(shared[0], shared[1])) shared.pop();
+	parts.push(...shared);
+	const decoded: JsonObject[] = [];
+	for (const [index, content] of result.content.entries()) {
+		if (content.kind !== "text") continue;
+		const root = object(parseJson(content.text));
+		if (!root) continue;
+		const report = queryReport(root, field);
+		if (!report) continue;
+		consumed.add(index);
+		decoded.push(root);
+		if (!shared.some(p => isDeepStrictEqual(p.items, report.items) && (!report.responseId || report.responseId === p.responseId)
+			&& (!report.fetchId || report.fetchId === p.fetchId))) parts.push(report);
+	}
+	parts.push(...diagnosticParts(decoded, result.content.filter((_, i) => !consumed.has(i)), "errors"));
+	const reports = [...candidates, ...decoded];
+	const failed = reportedFailure("web", reports);
+	const explicitlyEmpty = reports.some(root => Array.isArray(root[field]) && !root[field].length);
+	if (explicitlyEmpty && !result.isError && !failed && !parts.some(p => p.kind === "notice" || p.kind === "query-results" && p.items.length)) {
+		parts.unshift({ kind: "text", text: "No results" });
+	}
+	return { parts, failed };
 }
 
 function makeResult(
 	family: ResultFamily,
-	declaration: EffectiveDeclaration,
+	declaration: EffectiveDeclaration | undefined,
 	result: SuppliedToolResult,
 	request?: RequestView,
 	queryField?: string,
@@ -769,13 +656,8 @@ function makeResult(
 	const parts: ResultPart[] = [];
 	const consumed = new Set<number>();
 	const sourceSelection = family === "source" ? reportedSourceSelection(result, request) : undefined;
-	if (family === "web" && queryField !== undefined) {
-		const queries = queryResults(result, queryField);
-		if (queries) {
-			parts.push(queries.part);
-			for (const index of queries.consumed) consumed.add(index);
-		}
-	}
+	const queries = family === "web" && queryField !== undefined ? queryResults(result, candidates, queryField, consumed) : undefined;
+	if (queries) for (const part of queries.parts) parts.push(part);
 
 	if (family === "search" && request?.kind === "search.symbols") {
 		const ranked = rankedSearchParts(result, request);
@@ -793,7 +675,7 @@ function makeResult(
 	}
 
 	if (family === "source") {
-		const outline = sourceOutlineParts(result, request, sourceSelection);
+		const outline = sourceOutlineParts(result, request);
 		if (outline) {
 			const capture = captureFacts(family, result.content, object(result.details));
 			return resultView(outline, { ...(sourceSelection ? { sourceSelection } : {}), ...(capture ? { contentCapture: capture } : {}) });
@@ -820,90 +702,39 @@ function makeResult(
 		if (listing) return resultView(listing, capture ? { contentCapture: capture } : {});
 	}
 
-	const edit = family === "replacement" || family === "patch";
-	const reports = edit || request?.kind === "change.write" ? changeReports(candidates) : undefined;
-	const clean = reports && !result.isError && cleanEditResult(candidates, reports);
-	if (request?.kind === "change.write" && clean && result.content.length === 1
-		&& result.content[0]?.kind === "text" && result.content[0].text === `Successfully wrote to ${request.path}`) {
-		return resultView([...reports, { kind: "text", text: result.content[0].text, role: "receipt" }]);
-	}
-
-	if (edit) {
-		const diff = diffPart(candidates);
-		if (diff) {
-			const identifiers = diff.kind === "diff" ? anchoredDiffIdentifiers(result, diff) : [];
-			parts.push(diff.kind === "diff" && identifiers.length ? { ...diff, lineIdentifiers: identifiers } : diff);
-			if (diff.kind === "diff") {
-				const representations = diff.representations;
-				for (const representation of [representations.numbered, representations.unified, representations.codex]) {
-					if (representation) for (const index of textMatches(result.content, representation)) consumed.add(index);
-				}
-			}
-		}
-		if (!diff) parts.push(...fileDiffParts(candidates));
-	}
-	if (reports) {
-		parts.push(...reports);
-		parts.push(...diagnosticParts(candidates, result.content, "change"));
-	}
-
 	const targetCoverage = targetCoverageObservation(family, candidates, request);
-	const failure = reportedFailure(family, candidates);
-	const reportedApply = request && "intent" in request ? reportedValue(candidates, "applied", value => typeof value === "boolean") : undefined;
+	const failure = queries ? queries.failed : reportedFailure(family, candidates);
 
 	const capture = captureFacts(family, result.content, object(result.details));
 
 	const remaining = result.content.flatMap((_item, index) => consumed.has(index) ? [] : [index]);
-	let completeEditReceipt: true | undefined;
-	if (remaining.length > 0 || !result.content.length) {
-		const compact = clean && remaining.length === 1 && remaining[0] === 0
-			? compactEditReceipt(result, request) ?? replacementReceipt(result, request) : undefined;
-		if (compact !== undefined && /^Applied \d+ edit\(s\) successfully\.(?:\r?\n)?$/.test(compact)) completeEditReceipt = true;
-		const embedded = compact === undefined && edit
-			&& !parts.some(part => part.kind === "diff") ? embeddedDiffParts(result, remaining) : undefined;
-		const patch = clean && compact === undefined && family === "patch" && remaining.length === 1 && remaining[0] === 0
-			? patchReceiptParts(result, request) : undefined;
-		if (patch) parts.push(...patch);
-		else if (embedded) {
-			const receipt = clean && embeddedEditReceipt(result, request, embedded);
-			if (receipt) completeEditReceipt = true;
-			parts.push(...embedded.map(part => receipt && part.kind === "text" ? { ...part, role: "receipt" as const } : part));
-		}
-		else {
-			const remainder = compact === undefined && family === "replacement" && remaining.length === 1 && remaining[0] === 0
-				? anchorSectionRemainder(result, request, parts) : undefined;
-			if (remainder !== undefined) {
-				if (remainder) parts.push({ kind: "text", text: remainder });
-			} else {
-				const receipt = compact === undefined && family === "replacement" && remaining.length === 1 && remaining[0] === 0 && clean
-					? editReceipt(result, request, parts) : undefined;
-				if (receipt) parts.push(receipt);
-				else parts.push(compact === undefined ? remaining.length === result.content.length ? originalContent() : originalContent(remaining)
-					: { kind: "text", text: compact, role: "receipt" });
-			}
-		}
-	}
-	if (parts.length === 0) parts.push(originalContent());
+	if (remaining.length || !result.content.length) parts.push(originalContent(remaining.length === result.content.length ? undefined : remaining));
+	const effect = request && "intent" in request ? applicationEffect(candidates, request) : undefined;
 	return resultView(parts, {
 		...(capture === undefined ? {} : { contentCapture: capture }),
 		...(targetCoverage === undefined ? {} : { targetCoverage }),
 		...(failure === undefined ? {} : { reportedFailure: failure }),
-		...(reportedApply === undefined ? {} : { reportedApply }),
+		...(effect && { effect }),
 		...(sourceSelection === undefined ? {} : { sourceSelection }),
-		...(completeEditReceipt === undefined ? {} : { completeEditReceipt }),
 	});
 }
 
-export function compileResult(family: ResultFamily, declaration: EffectiveDeclaration): (result: SuppliedToolResult, request?: RequestView) => ResultView {
-	if (family === "shell" || family === "session") return (result, request) => shellResult(family, result, request);
+export function compileResult(family: ResultFamily, declaration: EffectiveDeclaration | undefined,
+	fixedLaunch = false): (result: SuppliedToolResult, request?: RequestView) => ResultView {
+	if (family === "shell" || family === "session") return (result, request) => {
+		const explicitExit = fixedLaunch && request?.kind === "uninterpreted"
+			&& resultObjects(result).some(row => typeof processInteger(row.exit_code, row.exitCode) === "number");
+		return shellResult(family, result, explicitExit ? undefined : request);
+	};
 
-	const queryField = queryResultsField(declaration);
+	if (family === "replacement" || family === "patch") return (result, request) => editResult(family, result, request);
+	const queryField = declaration && queryResultsField(declaration);
 	return (result, request) => {
 		const view = makeResult(family, declaration, result, request, queryField);
-		const projected = withDetailsFallback(result, resultMetadata(view, result, codeEnvelope(result, request)));
+		const projected = withDiagnostics(resultMetadata(view, result, codeEnvelope(result, request)), result, family);
 		if (family === "source" && (request?.kind === "source.symbol" || request?.kind === "source.enclosing")) {
-			const details = object(result.details);
-			const warnings = typeof details?.found === "boolean" && Array.isArray(details.warnings)
+			const details = sourceDetails(result, request);
+			const warnings = Array.isArray(details?.warnings)
 				? details.warnings.filter((value): value is string => typeof value === "string" && value.length > 0) : [];
 			const text = result.content.flatMap(item => item.kind === "text" ? [item.text] : []).join("\n");
 			const alreadyReported = details?.found === false && warnings.length > 0 && text.includes(`Warnings: ${warnings.join("; ")}`);
@@ -917,7 +748,7 @@ export function compileResult(family: ResultFamily, declaration: EffectiveDeclar
 		const withRequestSource = (part: ResultPart): ResultPart => {
 			if (part.kind !== "source") return part;
 			const path = part.path ?? request.path;
-			const firstLine1 = nativeTextRead(declaration) ? nativeStart(request) : null;
+			const firstLine1 = !declaration || nativeTextRead(declaration) ? nativeStart(request) : null;
 			const numberable = path === request.path && firstLine1 !== null && part.source.firstLine1 === undefined
 				&& !/\r(?!\n)/.test(part.source.text) && (part.source.text !== "" || projected.parts.some(item => item.kind === "coverage"));
 			return { ...part, path, source: numberable ? { ...part.source, firstLine1 } : part.source };

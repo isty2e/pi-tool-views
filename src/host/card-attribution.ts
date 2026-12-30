@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { toJson } from "../json.ts";
 import type { EffectiveDeclaration, Json, SuppliedToolResult } from "../presentation.ts";
-import type { ActivityOutcome } from "../projection/code-cell.ts";
+import type { ToolView } from "../tool-view.ts";
 import type { CardEvidence, Invocation, Progress, ReplayCandidate } from "./invocation-continuity.ts";
 import { compatibleSample, jsonDigest, type DirectReport, type Sample } from "./result.ts";
 
@@ -31,7 +31,7 @@ function owner(binding: Invocation): DisplayOwner {
 export type CardFrame =
   | { readonly kind: "hidden" }
   | ({ readonly kind: "ordinary" } & Supply)
-  | ({ readonly kind: "attributed"; readonly invocation: DisplayOwner; readonly recordedOutcome?: ActivityOutcome | undefined } & Supply);
+  | ({ readonly kind: "attributed"; readonly invocation: DisplayOwner; readonly recordedView?: ToolView | undefined } & Supply);
 
 export type CardObservation =
   | { readonly kind: "refresh" }

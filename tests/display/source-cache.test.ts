@@ -60,7 +60,7 @@ test("result previews agree with full styled output across the gutter, both join
   }
 });
 
-test("result reflow reuses the ends until a miss and the full preparation thereafter", () => {
+test("reflow and window changes reuse a complete preparation", () => {
   initTheme("dark", false);
   const text = ["a very long first line".repeat(10), ...Array(126).fill("abcde"), "tail"].join("\n");
   const raw = { text, firstLine1: 1 };
@@ -79,7 +79,6 @@ test("result reflow reuses the ends until a miss and the full preparation therea
     }
 
     const initial = draw(120, 12);
-    assert.equal(initial.paint.lines.length, 14);
     assert.equal(draw(gutter + 5, 7), initial);
     assert.equal(draw(18, 5, "tail"), initial);
     assert.equal(reads, 1);
@@ -88,15 +87,57 @@ test("result reflow reuses the ends until a miss and the full preparation therea
     if (miss === "limit") draw(120, 13);
     if (miss === "window") draw(120, 12, "head");
     if (miss === "full") draw(120, null);
-    assert.equal(reads, 2);
+    assert.equal(reads, 1);
     draw(110, 3);
     draw(7, null);
     draw(80, 12);
-    assert.equal(reads, 2);
+    assert.equal(reads, 1);
   }
 });
 
-test("promoting a styled preview restores the entire multiline highlight without re-reading the source", () => {
+test("a minified result defers coloring without cutting the visible text or losing full syntax", () => {
+  initTheme("dark", false);
+  const text = JSON.stringify({ data: "x".repeat(36_000) });
+  const part = { kind: "source", path: "data.json", source: { text } } as const;
+  const first = layoutResultSource(part, 80, false, theme, new PreviewEdges(12, "head"));
+  assert.equal(first.retained?.paint.lines[0], text);
+  const full = layoutResultSource(part, 80, false, theme, undefined, first.retained);
+  assert.deepEqual(full.retained?.paint.lines, highlightCode(text, "json"));
+});
+
+test("a long plain source preview measures only its visible head and can still expand", () => {
+  const part = { kind: "source", source: { text: "line\n".repeat(900) + "last" } } as const;
+  const first = layoutResultSource(part, 80, false, theme, new PreviewEdges(12, "head"));
+  assert.ok(first.retained && first.retained.paint.columns.length < 900);
+  const full = layoutResultSource(part, 80, false, theme, undefined, first.retained);
+  assert.equal(full.lines.length, 901);
+  assert.match(full.lines.at(-1)!, /last/);
+});
+
+test("a head preview keeps the full gutter but defers coloring the rest until disclosure", () => {
+  initTheme("dark", false);
+  const rows = ["/* comment", ...Array.from({ length: 1200 }, (_, i) => "line " + i), "*/", "const tail = 4;"];
+  const part = { kind: "source", path: "a.ts", source: { text: rows.join("\n"), firstLine1: 4,
+    lineIdentifiers: rows.map((_, i) => i === 500 ? "wide-label" : String(i)) } } as const;
+  const full = prepareSource(part.source, part.path, true, theme);
+  const edges = new PreviewEdges(12, "head");
+  const first = layoutResultSource(part, 80, true, theme, edges);
+  assert.ok(first.retained && first.retained.paint.lines.length < rows.length);
+  assert.deepEqual(first.lines.slice(0, 12), layoutSource(full, 80, theme).slice(0, 12));
+  const resized = layoutResultSource(part, 23, true, theme, new PreviewEdges(12, "head"), first.retained);
+  assert.equal(resized.retained, first.retained);
+  assert.deepEqual(resized.lines.slice(0, 12), layoutSource(full, 23, theme).slice(0, 12));
+  const larger = layoutResultSource(part, 80, true, theme, new PreviewEdges(200, "head"), resized.retained);
+  assert.deepEqual(larger.lines.slice(0, 200), layoutSource(full, 80, theme).slice(0, 200));
+  for (const mode of ["tail", "head-tail"] as const) {
+    const window = new PreviewEdges(6, mode);
+    const tail = layoutResultSource(part, 50, true, theme, window, larger.retained);
+    assert.deepEqual(clipRows(tail.lines, 6, mode, tail.lines.length + window.skipped), clipRows(layoutSource(full, 50, theme), 6, mode));
+  }
+  assert.deepEqual(layoutResultSource(part, 50, true, theme, undefined, larger.retained).lines, layoutSource(full, 50, theme));
+});
+
+test("a split window and expansion share a complete multiline highlight", () => {
   initTheme("dark", false);
   const text = ["/*", "한글 👩‍💻", "", "\ud800", "*/", ...Array.from({ length: 120 }, (_, i) => `const n${i} = ${i};`), ""].join("\n");
   const raw = { text, firstLine1: 97, lineIdentifiers: text.split("\n").map((_, i) => i === 50 ? "long-label" : String(i)) };
@@ -107,7 +148,6 @@ test("promoting a styled preview restores the entire multiline highlight without
     const edges = new PreviewEdges(2, "head-tail");
     const { retained, lines } = layoutResultSource(part, 120, true, theme, edges);
     assert.ok(retained);
-    assert.equal(retained.paint.lines.length, 4);
     assert.deepEqual(clipRows(lines, 2, "head-tail", lines.length + edges.skipped),
       clipRows(layoutSource(expected, 120, theme), 2, "head-tail"));
 

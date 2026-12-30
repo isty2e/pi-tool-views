@@ -87,10 +87,14 @@ are unavailable, both lines use full-text emphasis.
 
 ### Result previews
 
-`resultRows` limits text-result previews, including multi-operation web output. The
-budget includes its omission marker, but not controls or decoration. Zero hides
-the preview, not the full-result control or native images. Tool truncation is
-separate from UI clipping: expanding cannot recover bytes the tool did not return.
+`resultRows` limits the number of preview rows, including any omission marker
+but excluding controls and decoration. Zero hides the preview, not the full-result
+control or native images.
+
+For long reads and search results, **Show full result** can appear without a row
+count. Tool Views stops preparing the preview once it has enough rows. Very long
+source lines may appear without syntax colors until you expand the result.
+Expansion cannot recover text the tool cut off.
 
 ### Card expansion
 

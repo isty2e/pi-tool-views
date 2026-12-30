@@ -40,7 +40,6 @@ const objectKeys = new Set([...annotations, "type", "properties", "required", "a
 const constraintKeys = [...annotations, ...compositions, "type", "const", "enum",
 	"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength"];
 const scalarKeys = new Set([...constraintKeys, "format", "contentEncoding", "contentMediaType"]);
-const checkedKeys = new Set([...constraintKeys, "minItems", "maxItems"]);
 
 function everyNode(field: Schema, test: (node: Schema) => boolean): boolean {
 	if (!test(field)) return false;
@@ -172,8 +171,6 @@ export function sourceString(field: Schema | undefined, role: "text" | "program"
 		(node.const === undefined && node.enum === undefined) || !possible(node, "string"));
 }
 
-type ConstraintMatch = boolean | "unknown";
-
 function allowsLiteral(field: Schema, matches: (literal: Json) => boolean): boolean {
 	return (field.const === undefined || matches(field.const)) && (!Array.isArray(field.enum) || field.enum.some(matches));
 }
@@ -181,25 +178,12 @@ function allowsLiteral(field: Schema, matches: (literal: Json) => boolean): bool
 // Evaluate role-specific constraints inside each branch before counting matches.
 export function accepts(field: Schema, value: Json, matchesRole?: (node: Schema) => boolean): boolean {
 	const same = (literal: Json) => literal === value;
-	return matchConstraints(field, value, node => (!matchesRole || matchesRole(node)) && allowsLiteral(node, same)) === true;
+	return matchConstraints(field, value, node => (!matchesRole || matchesRole(node)) && allowsLiteral(node, same));
 }
 
-// A compatible option can corroborate a call without establishing its value or choosing a oneOf branch.
-export function compatibleOption(field: Schema, value: Json): boolean {
-	const kind = kindOf(value);
-	const container = kind === "array" || kind === "object";
-	const compatible = (literal: Json) => container ? kindOf(literal) === kind : literal === value;
-	return matchConstraints(field, value, node => {
-		if (!allowsLiteral(node, compatible)) return false;
-		if (container && (node.const !== undefined || Array.isArray(node.enum))) return "unknown";
-		return Object.keys(node).every(key => checkedKeys.has(key)) ? true : "unknown";
-	}) !== false;
-}
-
-function matchConstraints(field: Schema, value: Json, check: (node: Schema) => ConstraintMatch): ConstraintMatch {
+function matchConstraints(field: Schema, value: Json, check: (node: Schema) => boolean): boolean {
 	if (!includesType(field.type, kindOf(value), value)) return false;
-	let match = check(field);
-	if (match === false) return false;
+	if (!check(field)) return false;
 	if (Array.isArray(value)) {
 		if ((typeof field.minItems === "number" && value.length < field.minItems)
 			|| (typeof field.maxItems === "number" && value.length > field.maxItems)) return false;
@@ -218,18 +202,13 @@ function matchConstraints(field: Schema, value: Json, check: (node: Schema) => C
 	for (const key of compositions) {
 		const branches = field[key];
 		if (!Array.isArray(branches)) continue;
-		let confirmed = 0, possible = 0;
-		for (const branch of branches) {
+		const matches = branches.filter(branch => {
 			const child = object(branch);
-			const verdict = child ? matchConstraints(child, value, check) : branch === true;
-			if (verdict === true) confirmed++;
-			if (verdict !== false) possible++;
-		}
-		if (key === "allOf" ? possible !== branches.length : possible === 0) return false;
-		if (key === "oneOf" && confirmed > 1) return false;
-		if (key === "anyOf" ? confirmed === 0 : confirmed !== possible) match = "unknown";
+			return child ? matchConstraints(child, value, check) : branch === true;
+		}).length;
+		if (key === "allOf" ? matches !== branches.length : key === "oneOf" ? matches !== 1 : !matches) return false;
 	}
-	return match;
+	return true;
 }
 
 function neutral(control: Control | undefined, value: Json): boolean {
@@ -245,28 +224,26 @@ export function directObject(schema: Schema): boolean {
 		&& Object.keys(schema).every(key => objectKeys.has(key));
 }
 
-// Return only explicit, active controls. In particular a default cannot satisfy required,
-// and an omitted wait differs from a supplied zero when checking an exclusive stop.
+// Only options that determine this action can make the action ambiguous.
 export function activeControls(schema: Schema | undefined, args: JsonObject, controls: ReadonlyMap<string, Control>): JsonObject | undefined {
 	if (schema && !directObject(schema)) return undefined;
 	if (schema?.required !== undefined && (!Array.isArray(schema.required)
-		|| schema.required.some(key => typeof key !== "string" || !Object.hasOwn(args, key)))) return undefined;
+		|| schema.required.some(key => typeof key === "string" && controls.has(key) && !Object.hasOwn(args, key)))) return undefined;
 
 	for (const [key, raw] of Object.entries(schemaProperties(schema) ?? {})) {
 		const control = controls.get(key);
-		if (raw === false) continue;
+		if (!control || raw === false) continue;
 		const field = object(raw);
-		if (control && !scalar(field, control)) return undefined;
-		if (!field || isDisplayIntent(key, field, args[key])) continue;
+		if (!scalar(field, control)) return undefined;
 		if (args[key] == null && !defaultsMatch(schema, field, value => neutral(control, value) && accepts(field, value))) return undefined;
 	}
 
 	const active: Record<string, Json> = {};
 	for (const [key, value] of Object.entries(args)) {
-		const field = schemaProperty(schema, key);
-		if (schema ? isDisplayIntent(key, field, value) : key === "displaySummary" && (value === null || typeof value === "string")) continue;
 		const control = controls.get(key);
-		if (!control || (schema && (!field || !accepts(field, value)))) return undefined;
+		if (!control) continue;
+		const field = schemaProperty(schema, key);
+		if (schema && (!field || !accepts(field, value))) return undefined;
 		if (value === null) continue;
 		if (typeof value !== scalarKind(control) || (typeof value === "number" && (!Number.isFinite(value) || value < 0))) return undefined;
 		active[key] = value;

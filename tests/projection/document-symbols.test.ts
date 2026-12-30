@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { outlineLines } from "../../src/display/outline.ts";
-import { structuredLines } from "../../src/display/structured.ts";
 import type { EffectiveDeclaration, Json, SuppliedToolResult } from "../../src/presentation.ts";
 import { compileProjection } from "../../src/projection/index.ts";
 
@@ -50,7 +49,7 @@ test("document symbols reuse the outline model and keep reported LSP location an
 	assert.ok(view.parts.some(part => part.kind === "text" && part.text === "\nproducer footer"));
 });
 
-test("nested symbols keep hierarchy while unknown properties and malformed positions remain visible", () => {
+test("nested symbols keep their hierarchy through missing coordinates and metadata", () => {
 	const result = reported({ operation: "documentSymbol", ok: true, status: "success", filePath: "/workspace/a.ts",
 		result: [{ name: "Calculator", kind: 5, range: { start: { line: 9, character: 0 }, end: { line: 15, character: 1 } },
 			children: [{ name: "calculate", kind: 6, range: { start: { line: -1, character: 0 }, end: { line: 12, character: 1 } },
@@ -66,11 +65,10 @@ test("nested symbols keep hierarchy while unknown properties and malformed posit
 	const child = parent.children[0];
 	assert.ok(child?.kind === "symbol");
 	assert.equal(child.range, undefined);
-	assert.equal(child.extra?.warning, "position unavailable");
-	assert.ok(child.extra?.range);
-	assert.deepEqual(parent.children[1], { kind: "uninterpreted", value: { opaque: "unrecognized" } });
+	assert.equal(parent.children.length, 1);
+	assert.match(outlineLines(group, 100, theme, "/home").join(" "), /calculate.*position unavailable/);
 	assert.ok(view.parts.some(part => part.kind === "notice" && part.text.includes("unsupported")));
-	assert.ok(view.parts.some(part => part.kind === "structured-data" && structuredLines(part.value, 200).join("\n").includes("index incomplete")));
+	assert.doesNotMatch(JSON.stringify(view.parts), /customWarning|opaque|unrecognized/);
 });
 
 test("empty and failed document-symbol responses retain their explanation and original result", () => {
@@ -90,10 +88,8 @@ test("unattributable symbols stay in order without inheriting a fabricated file 
 		result: [{ name: "before", kind: 12 }, { name: "unknown target", location: { uri: 42 } }, { name: "after", kind: 12 }] });
 	const view = projection.result(output, request);
 	assert.equal(view.reportedFailure, true);
-	const groups = view.parts.filter(part => part.kind === "code-outline" || (part.kind === "structured-data" && structuredLines(part.value, 200).join("\n").includes("unknown target")));
-	assert.equal(groups.length, 3);
-	assert.equal(groups[0]?.kind, "code-outline");
-	assert.equal(groups[1]?.kind, "structured-data");
-	assert.equal(groups[2]?.kind, "code-outline");
+	const groups = view.parts.filter(part => part.kind === "code-outline");
+	assert.deepEqual(groups.map(group => group.path), ["/workspace/a.ts", undefined, "/workspace/a.ts"]);
+	assert.ok(groups[1] && outlineLines(groups[1], 100, theme, "/home").join(" ").includes("unknown target"));
 	assert.ok(view.parts.some(part => part.kind === "notice" && part.severity === "error" && part.text.includes("failure")));
 });

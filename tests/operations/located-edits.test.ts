@@ -3,7 +3,7 @@ import test from "node:test";
 import { buildDiffPresentation, renderDiffPresentation } from "../../src/diff/index.ts";
 import { buildOperationPresentation } from "../../src/operations.ts";
 import { parseNumbered } from "../../src/diff/formats.ts";
-import { titleFacts } from "../../src/display/title.ts";
+import { titleFacts } from "../title.ts";
 import type { RequestView, ResultView } from "../../src/presentation.ts";
 
 test("a located replacement retains an unknown before side and renders its supplied anchor", () => {

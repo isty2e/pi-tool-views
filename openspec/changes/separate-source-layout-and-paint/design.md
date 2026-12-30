@@ -1,5 +1,9 @@
 # Design
 
+> Historical design. The [current preview contract](../../specs/tool-cards/spec.md#requirement-result-preview-and-expansion)
+> and [resize sequence](../../../architecture/views/tool-cards.c4) supersede the
+> whole-block highlighting, compressed storage and exact hidden-row counts below.
+
 ## Context
 
 See [the proposal](proposal.md) and the `resizeSourcePreview` sequence in

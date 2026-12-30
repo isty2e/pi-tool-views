@@ -1,6 +1,12 @@
 import type { ChangedLinePair, DiffBlock, DiffCell, DiffHunk, DiffSection } from "./model.ts";
-import type { RequestView } from "../presentation.ts";
+import type { DiffRepresentations, RequestView } from "../presentation.ts";
 import { locationLabel } from "../location-label.ts";
+
+export function patchRepresentation(value: string): "codex" | "unified" | undefined {
+  if (value.trimStart().startsWith("*** Begin Patch")) return "codex";
+  if (value.startsWith("diff --git ") || value.startsWith("--- ") || value.startsWith("@@ ") || /^Index: [^\r\n]+\r?\n={3,}\r?\n--- [^\r\n]+\r?\n\+\+\+ /.test(value)) return "unified";
+  return undefined;
+}
 
 interface PatchLine {
   readonly text: string;
@@ -115,6 +121,68 @@ function parseRange(value: string): { readonly start: number; readonly count: nu
 
 const unifiedHunk = /^@@ -(\d+(?:,\d+)?) \+(\d+(?:,\d+)?) @@(?: ?(.*))?$/;
 
+function readUnifiedHunk(lines: readonly PatchLine[], index: number) {
+  const match = unifiedHunk.exec(lines[index]!.text);
+  if (match === null) return undefined;
+  const oldRange = parseRange(match[1]!);
+  const newRange = parseRange(match[2]!);
+  if (oldRange === undefined || newRange === undefined) return undefined;
+  if ((oldRange.count > 0 && oldRange.start < 1) || (newRange.count > 0 && newRange.start < 1)) return undefined;
+
+  let oldLine1 = oldRange.start;
+  let newLine1 = newRange.start;
+  let oldRead = 0;
+  let newRead = 0;
+  const records: RowRecord[] = [];
+  index += 1;
+
+  while (true) {
+    const body = lines[index]?.text;
+    if (body === "\\ No newline at end of file") {
+      if (!setNoNewline(records)) return undefined;
+      index += 1;
+      continue;
+    }
+    if (oldRead === oldRange.count && newRead === newRange.count) break;
+    if (body === undefined) return undefined;
+
+    const marker = body[0];
+    const content = body.slice(1);
+    if (marker === " " && oldRead < oldRange.count && newRead < newRange.count) {
+      records.push({ kind: "context", text: content, oldLine1, newLine1 });
+      oldRead += 1;
+      newRead += 1;
+      oldLine1 += 1;
+      newLine1 += 1;
+    } else if (marker === "-" && oldRead < oldRange.count) {
+      records.push({ kind: "remove", text: content, oldLine1 });
+      oldRead += 1;
+      oldLine1 += 1;
+    } else if (marker === "+" && newRead < newRange.count) {
+      records.push({ kind: "add", text: content, newLine1 });
+      newRead += 1;
+      newLine1 += 1;
+    } else return undefined;
+    index += 1;
+  }
+
+  const hunk = makeHunk(records, match[3]);
+  return hunk && { hunk, next: index };
+}
+
+function unifiedReport(text: string): ParsedPatch | undefined {
+  if (!text.startsWith("@@ ")) return parseUnified(text);
+  const lines = patchLines(text);
+  const hunks: DiffHunk[] = [];
+  for (let index = 0; index < lines.length;) {
+    const parsed = readUnifiedHunk(lines, index);
+    if (!parsed) return undefined;
+    hunks.push(parsed.hunk);
+    index = parsed.next;
+  }
+  return { sections: [{ kind: "hunks", hunks }] };
+}
+
 export function parseUnified(text: string): ParsedPatch | undefined {
   const lines = patchLines(text);
   const sections: DiffSection[] = [];
@@ -197,53 +265,10 @@ export function parseUnified(text: string): ParsedPatch | undefined {
     while (index < lines.length) {
       const metadata = lines[index]!.text;
       if (metadata.startsWith("@@ ")) {
-        const match = unifiedHunk.exec(metadata);
-        if (match === null) return undefined;
-        const oldRange = parseRange(match[1]!);
-        const newRange = parseRange(match[2]!);
-        if (oldRange === undefined || newRange === undefined) return undefined;
-        if ((oldRange.count > 0 && oldRange.start < 1) || (newRange.count > 0 && newRange.start < 1)) return undefined;
-
-        let oldLine1 = oldRange.start;
-        let newLine1 = newRange.start;
-        let oldRead = 0;
-        let newRead = 0;
-        const records: RowRecord[] = [];
-        index += 1;
-
-        while (true) {
-          const body = lines[index]?.text;
-          if (body === "\\ No newline at end of file") {
-            if (!setNoNewline(records)) return undefined;
-            index += 1;
-            continue;
-          }
-          if (oldRead === oldRange.count && newRead === newRange.count) break;
-          if (body === undefined) return undefined;
-
-          const marker = body[0];
-          const content = body.slice(1);
-          if (marker === " " && oldRead < oldRange.count && newRead < newRange.count) {
-            records.push({ kind: "context", text: content, oldLine1, newLine1 });
-            oldRead += 1;
-            newRead += 1;
-            oldLine1 += 1;
-            newLine1 += 1;
-          } else if (marker === "-" && oldRead < oldRange.count) {
-            records.push({ kind: "remove", text: content, oldLine1 });
-            oldRead += 1;
-            oldLine1 += 1;
-          } else if (marker === "+" && newRead < newRange.count) {
-            records.push({ kind: "add", text: content, newLine1 });
-            newRead += 1;
-            newLine1 += 1;
-          } else return undefined;
-          index += 1;
-        }
-
-        const hunk = makeHunk(records, match[3]);
-        if (hunk === undefined) return undefined;
-        hunks.push(hunk);
+        const parsed = readUnifiedHunk(lines, index);
+        if (!parsed) return undefined;
+        hunks.push(parsed.hunk);
+        index = parsed.next;
         continue;
       }
 
@@ -293,6 +318,12 @@ export function parseUnified(text: string): ParsedPatch | undefined {
 
 const codexHeader = /^\*\*\* (Update|Add|Delete) File: (.+)$/;
 
+/** A saved input may end in the middle of the first change. Only a complete header supplies a path. */
+export function firstPatchPath(text: string): string | undefined {
+  const first = /^\*\*\* Begin Patch\r?\n([^\r\n]+)\r?\n/.exec(text.trimStart());
+  return first && codexHeader.exec(first[1]!)?.[2] || undefined;
+}
+
 export function parseRequestedPatch(request: Extract<RequestView, { readonly kind: "change.patch" }>): ParsedPatch | undefined {
   if (request.format === "codex") return parseCodex(request.text);
   if (request.format === "unified") return parseUnified(request.text);
@@ -300,7 +331,7 @@ export function parseRequestedPatch(request: Extract<RequestView, { readonly kin
 }
 
 export function parseCodex(text: string): ParsedPatch | undefined {
-  const lines = patchLines(text);
+  const lines = patchLines(text.trim());
   if (lines[0]?.text !== "*** Begin Patch" || lines.at(-1)?.text !== "*** End Patch") return undefined;
 
   const sections: DiffSection[] = [];
@@ -326,10 +357,15 @@ export function parseCodex(text: string): ParsedPatch | undefined {
     const hunks: DiffHunk[] = [];
     if (action === "Update") {
       while (index < end && lines[index]!.text.startsWith("@@")) {
-        const hunkHeader = lines[index]!.text;
-        const anchor = hunkHeader === "@@" ? undefined : hunkHeader.slice(2).replace(/\s@@$/, "").trim();
-        if (hunkHeader !== "@@" && !hunkHeader.endsWith("@@") && !/^@@ .+/.test(hunkHeader)) return undefined;
-        index += 1;
+        const anchors: string[] = [];
+        while (index < end && lines[index]!.text.startsWith("@@")) {
+          const header = lines[index++]!.text;
+          if (header === "@@") continue;
+          if (!header.endsWith("@@") && !/^@@ .+/.test(header)) return undefined;
+          const value = header.slice(2).replace(/\s@@$/, "").trim();
+          if (value) anchors.push(value);
+        }
+        const anchor = anchors.join(" · ");
         const records: RowRecord[] = [];
 
         while (index < end && !lines[index]!.text.startsWith("@@") && codexHeader.exec(lines[index]!.text) === null) {
@@ -403,20 +439,19 @@ function numberedRecord(line: string, hashWidth?: number): RowRecord | undefined
   const line1 = Number(match[2]);
   if (!Number.isSafeInteger(line1) || line1 < 1) return undefined;
   const kind = match[1] === "+" ? "add" : match[1] === "-" ? "remove" : "context";
-  return {
-    kind,
-    text: match[3]!,
-    ...(kind === "remove" ? { oldLine1: line1 } : kind === "add" ? { newLine1: line1 } : { oldLine1: line1, newLine1: line1 }),
-  };
+  return { kind, text: match[3]!, ...(kind === "add" ? { newLine1: line1 } : { oldLine1: line1 }) };
 }
 
-function oldContextPositions(records: readonly RowRecord[]): readonly RowRecord[] {
+// Pi numbers context on the old side; hashline numbers it on the new side.
+function contextPositions(records: readonly RowRecord[], missing: "oldLine1" | "newLine1"): readonly RowRecord[] {
+  const skip = missing === "oldLine1" ? "add" : "remove";
   let consumed = 0;
   let start: number | undefined;
   for (const record of records) {
-    if (record.kind === "add") continue;
-    if (record.oldLine1 !== undefined) {
-      const candidate = record.oldLine1 - consumed;
+    if (record.kind === skip) continue;
+    const number = record[missing];
+    if (number !== undefined) {
+      const candidate = number - consumed;
       if (!Number.isSafeInteger(candidate) || candidate < 1 || (start !== undefined && start !== candidate)) return records;
       start = candidate;
     }
@@ -425,10 +460,50 @@ function oldContextPositions(records: readonly RowRecord[]): readonly RowRecord[
   if (start === undefined || !Number.isSafeInteger(start + consumed)) return records;
   let offset = 0;
   return records.map(record => {
-    if (record.kind === "add") return record;
+    if (record.kind === skip) return record;
     const line1 = start + offset++;
-    return record.kind === "context" && record.oldLine1 === undefined ? { ...record, oldLine1: line1 } : record;
+    return record.kind === "context" ? { ...record, [missing]: line1 } : record;
   });
+}
+
+export function selectDiff(values: DiffRepresentations) {
+  for (const format of ["unified", "numbered", "codex"] as const) {
+    const text = values[format];
+    if (text === undefined) continue;
+    const parsed = format === "unified" ? unifiedReport(text) : format === "numbered" ? parseNumbered(text) : parseCodex(text);
+    if (parsed) return { text, parsed };
+  }
+  return undefined;
+}
+
+// Pi can elide context and number it on just one side. Only changed rows describe the edit.
+function* changedRows(sections: readonly DiffSection[]) {
+  for (const section of sections) {
+    if (section.kind !== "hunks" || !section.hunks.length) return false;
+    for (const hunk of section.hunks) for (const block of hunk.blocks) {
+      if (block.kind === "context" || block.kind === "gap") continue;
+      if (block.kind !== "change") return false;
+      for (const pair of block.pairs) yield { pair, target: section.target, activity: section.activity, anchor: hunk.anchor };
+    }
+  }
+  return true;
+}
+
+export function sameChanges(left: readonly DiffSection[], right: readonly DiffSection[]): boolean {
+  const compatible = <T>(a?: T, b?: T) => a === undefined || b === undefined || a === b;
+  const sameCell = (a?: DiffCell, b?: DiffCell) => a?.text === b?.text && compatible(a?.lineEnding, b?.lineEnding) && compatible(a?.line1, b?.line1);
+  const a = changedRows(left), b = changedRows(right);
+  let matched = false;
+  for (;;) {
+    const l = a.next(), r = b.next();
+    if (l.done && r.done) return matched && l.value && r.value;
+    if (l.done || r.done) return false;
+    const x = l.value, y = r.value;
+    if (x.target && y.target && (x.target.path !== y.target.path || x.target.moveTo !== y.target.moveTo)) return false;
+    if (!compatible(x.activity, y.activity) || !compatible(x.anchor || undefined, y.anchor || undefined)) return false;
+    if (!sameCell(x.pair.before, y.pair.before) || !sameCell(x.pair.after, y.pair.after)) return false;
+    matched = true;
+  }
 }
 
 export function parseNumbered(text: string): ParsedPatch | undefined {
@@ -446,10 +521,11 @@ export function parseNumbered(text: string): ParsedPatch | undefined {
   let oldLast: number | undefined;
   let newLast: number | undefined;
   let hasChange = false;
+  let sectionChanged = false;
 
   const flushRows = (): void => {
     if (records.length === 0) return;
-    const hunk = makeHunk(hashWidth === undefined ? records : oldContextPositions(records));
+    const hunk = makeHunk(contextPositions(records, hashWidth === undefined ? "newLine1" : "oldLine1"));
     if (hunk !== undefined) blocks.push(...hunk.blocks);
     records.length = 0;
   };
@@ -462,9 +538,11 @@ export function parseNumbered(text: string): ParsedPatch | undefined {
     }
     oldLast = undefined;
     newLast = undefined;
+    sectionChanged = false;
   };
 
   for (const line of lines) {
+    if (!line.text) { flushSection(); continue; }
     if (/^\s+\.\.\.$/.test(line.text)) {
       flushRows();
       blocks.push({ kind: "gap" });
@@ -475,7 +553,6 @@ export function parseNumbered(text: string): ParsedPatch | undefined {
 
     const row = numberedRecord(line.text, hashWidth);
     if (row === undefined) return undefined;
-    if (row.kind !== "context") hasChange = true;
 
     const oldNumber = row.oldLine1;
     const newNumber = row.newLine1;
@@ -496,8 +573,16 @@ export function parseNumbered(text: string): ParsedPatch | undefined {
 
     if (oldNumber !== undefined) oldLast = oldNumber;
     else if (row.kind === "context" && oldLast !== undefined) oldLast++;
-    if (newNumber !== undefined) newLast = newNumber;
-    records.push(row);
+    // Before the first change in a region, plain context anchors both line counters.
+    const positioned = !sectionChanged && row.kind === "context" && oldNumber !== undefined
+      ? { ...row, newLine1: oldNumber } : row;
+    if (positioned.newLine1 !== undefined) newLast = positioned.newLine1;
+    else if (row.kind === "context" && newLast !== undefined) newLast++;
+    if (row.kind !== "context") {
+      sectionChanged = true;
+      hasChange = true;
+    }
+    records.push(positioned);
   }
 
   flushSection();

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { structuredLines } from "../../src/display/structured.ts";
 import type { EffectiveDeclaration, Json, SuppliedToolResult } from "../../src/presentation.ts";
 import { compileProjection } from "../../src/projection/index.ts";
 
@@ -36,27 +35,27 @@ test("hover retains supplied markup and its actual UTF-16 range without inventin
 	assert.equal(output.content[0]?.kind === "text" && output.content[0].text, JSON.stringify(root) + "\nproducer footer");
 });
 
-test("mixed hover contents retain order, markup kind, source language and unknown values", () => {
+test("mixed hover contents show available text and markup without a raw object fallback", () => {
 	const view = projection.result(reported({ operation: "hover", ok: true, status: "success", filePath: "/workspace/a.ts",
 		result: { contents: ["**description**", { language: "typescript", value: "const x = 1;" },
-			{ kind: "plaintext", value: "actual text", warning: "partial detail" }, { future: "unknown item" }, ["unexpected nesting"]] } }), request);
-	const items = view.parts.filter(part => ["markup", "source", "structured-data"].includes(part.kind));
-	assert.equal(items.length, 6);
+			{ kind: "plaintext", value: "actual text", internalId: 382 }, { future: "unknown item" }, { value: "no format" }] } }), request);
+	const items = view.parts;
+	assert.equal(items.length, 4);
 	assert.deepEqual(items[0], { kind: "markup", format: "markdown", text: "**description**" });
 	assert.deepEqual(items[1], { kind: "source", source: { text: "const x = 1;", language: "typescript" } });
 	assert.deepEqual(items[2], { kind: "markup", format: "plaintext", text: "actual text" });
-	assert.ok(items[3]?.kind === "structured-data" && structuredLines(items[3].value, 100).join("\n").includes("partial detail"));
-	assert.ok(items[4]?.kind === "structured-data" && structuredLines(items[4].value, 100).join("\n").includes("unknown item"));
-	assert.deepEqual(items[5], { kind: "structured-data", value: ["unexpected nesting"] });
+	assert.deepEqual(items[3], { kind: "markup", format: "plaintext", text: "no format" });
 });
 
-test("missing or inconsistent hover positions remain unassigned and reported failures remain visible", () => {
+test("a broken endpoint cannot hide the start, hover, or producer error", () => {
 	const reversed = { start: { line: 4, character: 5 }, end: { line: 4, character: 1 } };
 	const view = projection.result(reported({ operation: "hover", ok: false, status: "error", filePath: "/workspace/a.ts",
 		result: { contents: { kind: "plaintext", value: "partial answer" }, range: reversed }, errors: ["lookup incomplete"] }), request);
 	assert.equal(view.reportedFailure, true);
-	assert.ok(!view.parts.some(part => part.kind === "locations"));
-	assert.ok(view.parts.some(part => part.kind === "structured-data" && structuredLines(part.value, 100).join("\n").includes("range")));
+	const position = view.parts.find(part => part.kind === "locations")?.items[0];
+	assert.equal(position?.line, 4);
+	assert.equal(position?.endExclusive, undefined);
+	assert.ok(view.parts.some(part => part.kind === "markup" && part.text === "partial answer"));
 	assert.ok(view.parts.some(part => part.kind === "notice" && part.text === "lookup incomplete"));
 	const noPath = projection.result(reported({ operation: "hover", status: "success", result: {
 		contents: "detail", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
